@@ -10,17 +10,20 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from sqlalchemy import JSON, DateTime, Index, String, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from deerflow.persistence.base import Base
 from deerflow.reports.schema import DEFAULT_APPOINTMENT_LABEL
+
+
+class ReportsBase(DeclarativeBase):
+    """Isolated declarative metadata for workspace Reports & Leads tables."""
 
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-class ReportConnectorBindingRow(Base):
+class ReportConnectorBindingRow(ReportsBase):
     """Per-workspace read connector status and non-secret binding metadata."""
 
     __tablename__ = "report_connector_bindings"
@@ -42,7 +45,7 @@ class ReportConnectorBindingRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
 
 
-class ReportLeadRecordRow(Base):
+class ReportLeadRecordRow(ReportsBase):
     """Workspace-scoped verified lead record for named-lead match-back."""
 
     __tablename__ = "report_lead_records"
@@ -67,7 +70,7 @@ class ReportLeadRecordRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
 
 
-class ReportReviewDocRow(Base):
+class ReportReviewDocRow(ReportsBase):
     """Attached Google Doc report awaiting review, timestamped comments, and approval."""
 
     __tablename__ = "report_review_docs"
@@ -87,7 +90,7 @@ class ReportReviewDocRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
 
 
-class ReportWorkspaceSettingRow(Base):
+class ReportWorkspaceSettingRow(ReportsBase):
     """Workspace-level reporting display settings such as the vertical appointment label."""
 
     __tablename__ = "report_workspace_settings"

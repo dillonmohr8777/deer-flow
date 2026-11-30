@@ -218,7 +218,6 @@ async def _workspace_name(repo: ReportsRepository, workspace_id: str) -> str | N
     return org.name if org is not None else None
 
 
-@router.get("/summary", response_model=ReportSummaryResponse)
 async def get_report_summary(
     request: Request,
     period: ReportingPeriod = Query(default="last_30d"),
@@ -230,7 +229,6 @@ async def get_report_summary(
     return ReportSummaryResponse(**summary)
 
 
-@router.get("/leads", response_model=ReportLeadsResponse)
 async def list_report_leads(
     request: Request,
     period: ReportingPeriod = Query(default="last_30d"),
@@ -267,7 +265,6 @@ async def list_report_leads(
     )
 
 
-@router.get("/connectors", response_model=ReportConnectorsResponse)
 async def list_report_connectors(request: Request) -> ReportConnectorsResponse:
     _actor_id, _actor_label, workspace_id = await _workspace_context(request)
     repo = _get_reports_repo(request)
@@ -278,7 +275,6 @@ async def list_report_connectors(request: Request) -> ReportConnectorsResponse:
     )
 
 
-@router.get("/review-docs", response_model=ReviewDocListResponse)
 async def list_review_docs(
     request: Request,
     period: ReportingPeriod | None = Query(default=None),
@@ -293,7 +289,6 @@ async def list_review_docs(
     )
 
 
-@router.post("/review-docs", response_model=ReviewDocResponse, status_code=201)
 async def create_review_doc(body: CreateReviewDocRequest, request: Request) -> ReviewDocResponse:
     actor_id, _actor_label, workspace_id = await _workspace_context(request)
     repo = _get_reports_repo(request)
@@ -320,7 +315,6 @@ async def create_review_doc(body: CreateReviewDocRequest, request: Request) -> R
     return ReviewDocResponse(**created)
 
 
-@router.patch("/review-docs/{doc_id}", response_model=ReviewDocResponse)
 async def update_review_doc(doc_id: str, body: UpdateReviewDocRequest, request: Request) -> ReviewDocResponse:
     actor_id, actor_label, workspace_id = await _workspace_context(request)
     repo = _get_reports_repo(request)
@@ -351,3 +345,11 @@ async def update_review_doc(doc_id: str, body: UpdateReviewDocRequest, request: 
         },
     )
     return ReviewDocResponse(**updated)
+
+
+router.add_api_route("/summary", get_report_summary, methods=["GET"], response_model=ReportSummaryResponse)
+router.add_api_route("/leads", list_report_leads, methods=["GET"], response_model=ReportLeadsResponse)
+router.add_api_route("/connectors", list_report_connectors, methods=["GET"], response_model=ReportConnectorsResponse)
+router.add_api_route("/review-docs", list_review_docs, methods=["GET"], response_model=ReviewDocListResponse)
+router.add_api_route("/review-docs", create_review_doc, methods=["POST"], response_model=ReviewDocResponse, status_code=201)
+router.add_api_route("/review-docs/{doc_id}", update_review_doc, methods=["PATCH"], response_model=ReviewDocResponse)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+import weakref
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,6 +15,7 @@ from deerflow.persistence.reports.model import (
     ReportConnectorBindingRow,
     ReportLeadRecordRow,
     ReportReviewDocRow,
+    ReportsBase,
     ReportWorkspaceSettingRow,
 )
 from deerflow.reports.connectors import (
@@ -96,6 +99,8 @@ def _review_doc_to_dict(row: ReportReviewDocRow) -> dict[str, Any]:
 class ReportsRepository:
     """Strictly workspace-scoped read/write repository for Reports & Leads."""
 
+    _initialized_binds: weakref.WeakSet[Any] = weakref.WeakSet()
+
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
@@ -104,8 +109,28 @@ class ReportsRepository:
     ) -> None:
         self.session_factory = session_factory
         self.connector_registry = connector_registry or DEFAULT_CONNECTOR_REGISTRY
+        self._schema_lock = asyncio.Lock()
+
+    async def ensure_tables(self) -> None:
+        """Idempotently create workspace Reports & Leads tables once per engine."""
+        bind = self.session_factory.kw.get("bind")
+        if bind is not None and bind in self._initialized_binds:
+            return
+        async with self._schema_lock:
+            if bind is not None and bind in self._initialized_binds:
+                return
+            if bind is not None:
+                async with bind.begin() as conn:
+                    await conn.run_sync(ReportsBase.metadata.create_all)
+                self._initialized_binds.add(bind)
+                return
+            async with self.session_factory() as session:
+                conn = await session.connection()
+                await conn.run_sync(ReportsBase.metadata.create_all)
+                await session.commit()
 
     async def get_appointment_label(self, workspace_id: str) -> str:
+        await self.ensure_tables()
         async with self.session_factory() as session:
             row = await session.get(ReportWorkspaceSettingRow, workspace_id)
             if row and row.appointment_label.strip():
@@ -113,6 +138,7 @@ class ReportsRepository:
         return DEFAULT_APPOINTMENT_LABEL
 
     async def set_appointment_label(self, workspace_id: str, label: str, *, updated_by: str | None = None) -> str:
+        await self.ensure_tables()
         cleaned = label.strip()
         if not cleaned or len(cleaned) > 80:
             raise ValueError("appointment_label must be between 1 and 80 characters")
@@ -145,6 +171,7 @@ class ReportsRepository:
         detail: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> ConnectorHealthSnapshot:
+        await self.ensure_tables()
         if connector_key not in VALID_CONNECTOR_KEYS:
             raise ValueError(f"Unsupported connector_key: {connector_key}")
         if status not in VALID_CONNECTOR_STATUSES:
@@ -198,6 +225,7 @@ class ReportsRepository:
         return await adapter.check_health(workspace_id, binding, now=now)
 
     async def list_connectors(self, workspace_id: str, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        await self.ensure_tables()
         async with self.session_factory() as session:
             rows = (await session.scalars(select(ReportConnectorBindingRow).where(ReportConnectorBindingRow.workspace_id == workspace_id))).all()
         by_key: dict[str, ConnectorBindingContext] = {
@@ -234,6 +262,7 @@ class ReportsRepository:
         match_confidence: MatchConfidence = "unverified",
         notes: str = "",
     ) -> dict[str, Any]:
+        await self.ensure_tables()
         category: LeadCategory = validate_lead_category(lead_type)
         if source_connector not in VALID_CONNECTOR_KEYS:
             raise ValueError(f"Unsupported source_connector: {source_connector}")
@@ -277,6 +306,7 @@ class ReportsRepository:
         offset: int = 0,
         now: datetime | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
+        await self.ensure_tables()
         if period not in VALID_PERIODS:
             raise ValueError(f"Unsupported reporting period: {period}")
         if lead_type is not None:
@@ -370,6 +400,7 @@ class ReportsRepository:
         period: ReportingPeriod | None = None,
         status: ReviewDocStatus | None = None,
     ) -> list[dict[str, Any]]:
+        await self.ensure_tables()
         if period is not None and period not in VALID_PERIODS:
             raise ValueError(f"Unsupported reporting period: {period}")
         if status is not None and status not in VALID_REVIEW_DOC_STATUSES:
@@ -384,6 +415,7 @@ class ReportsRepository:
         return [_review_doc_to_dict(row) for row in rows]
 
     async def get_review_doc(self, workspace_id: str, doc_id: str) -> dict[str, Any] | None:
+        await self.ensure_tables()
         async with self.session_factory() as session:
             row = (
                 await session.execute(
@@ -404,6 +436,7 @@ class ReportsRepository:
         period_key: ReportingPeriod,
         created_by: str,
     ) -> dict[str, Any]:
+        await self.ensure_tables()
         cleaned_title = title.strip()
         if not cleaned_title:
             raise ValueError("Review document title is required")
@@ -441,6 +474,7 @@ class ReportsRepository:
         status: ReviewDocStatus | None = None,
         comment: str | None = None,
     ) -> dict[str, Any] | None:
+        await self.ensure_tables()
         cleaned_comment = comment.strip() if comment is not None else ""
         if status is None and not cleaned_comment:
             raise ValueError("Provide a status update or a non-empty comment")

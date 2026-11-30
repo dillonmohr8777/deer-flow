@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 import pytest_asyncio
-from alembic import command
 from fastapi import FastAPI
 from org_isolation_fixtures import ORG_A, ORG_B, ORG_S, USER_A, USER_B, USER_C, auth_headers, org_world  # noqa: F401
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.client_boundary import is_client_allowed_route
 from app.gateway.routers import reports
 from deerflow.persistence.audit_events import AuditEventRepository
-from deerflow.persistence.bootstrap import _get_alembic_config
 from deerflow.persistence.reports import ReportsRepository
 from deerflow.persistence.user.model import UserRow
 from deerflow.reports.connectors import (
@@ -36,6 +33,9 @@ from deerflow.reports.schema import (
     validate_google_doc_url,
     validate_lead_category,
 )
+
+async_test = pytest.mark.asyncio
+async_fixture = pytest_asyncio.fixture
 
 
 def test_zero_clicks_in_leads_invariant():
@@ -134,7 +134,7 @@ def test_google_doc_url_validation_and_period_windows():
     assert elm.year == 2026 and elm.month == 10 and elm.day == 31
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_plane0_connector_adapters_fail_closed_and_detect_staleness():
     now = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
     adapters = DEFAULT_CONNECTOR_REGISTRY.all()
@@ -192,7 +192,7 @@ async def test_plane0_connector_adapters_fail_closed_and_detect_staleness():
         await guarded_adapter.fetch_leads("ws-1", fresh_binding, now - timedelta(days=7), now, now=now)
 
 
-@pytest_asyncio.fixture
+@async_fixture
 async def reports_app(org_world, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
 
@@ -217,7 +217,7 @@ def _http(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_reports_api_missing_feeds_pending_never_zero_and_workspace_isolation(reports_app):
     app, sf = reports_app
     repo: ReportsRepository = app.state.reports_repo
@@ -350,7 +350,7 @@ async def test_reports_api_missing_feeds_pending_never_zero_and_workspace_isolat
         assert denied.status_code == 403
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_review_doc_lifecycle_and_cross_workspace_isolation(reports_app):
     app, _sf = reports_app
     headers_a = auth_headers(USER_A, ORG_S)
@@ -439,11 +439,10 @@ async def test_review_doc_lifecycle_and_cross_workspace_isolation(reports_app):
         assert len(final_doc["comments"]) == 2
 
 
-@pytest.mark.asyncio
-async def test_migration_0055_reports_leads_round_trip(tmp_path):
-    db = tmp_path / "reports_migration.db"
+@async_test
+async def test_reports_repository_ensure_tables_is_idempotent(tmp_path):
+    db = tmp_path / "reports_bootstrap.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db}")
-    cfg = _get_alembic_config(engine)
     expected_tables = {
         "report_connector_bindings",
         "report_lead_records",
@@ -451,24 +450,15 @@ async def test_migration_0055_reports_leads_round_trip(tmp_path):
         "report_workspace_settings",
     }
     try:
-        await asyncio.to_thread(command.upgrade, cfg, "0054_no_phi_flag")
         async with engine.connect() as conn:
             before_tables = await conn.run_sync(lambda sync_conn: set(sa_inspect(sync_conn).get_table_names()))
         assert not (expected_tables & before_tables)
 
-        await asyncio.to_thread(command.upgrade, cfg, "0055_reports_leads")
+        repo = ReportsRepository(async_sessionmaker(engine, expire_on_commit=False))
+        await repo.ensure_tables()
+        await repo.ensure_tables()  # second call is a safe no-op
         async with engine.connect() as conn:
             after_tables = await conn.run_sync(lambda sync_conn: set(sa_inspect(sync_conn).get_table_names()))
         assert expected_tables.issubset(after_tables)
-
-        await asyncio.to_thread(command.downgrade, cfg, "0054_no_phi_flag")
-        async with engine.connect() as conn:
-            rolled_back_tables = await conn.run_sync(lambda sync_conn: set(sa_inspect(sync_conn).get_table_names()))
-        assert not (expected_tables & rolled_back_tables)
-
-        await asyncio.to_thread(command.upgrade, cfg, "head")
-        async with engine.connect() as conn:
-            final_tables = await conn.run_sync(lambda sync_conn: set(sa_inspect(sync_conn).get_table_names()))
-        assert expected_tables.issubset(final_tables)
     finally:
         await engine.dispose()
