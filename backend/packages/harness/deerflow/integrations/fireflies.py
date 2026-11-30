@@ -205,6 +205,7 @@ class FirefliesClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         source = os.environ if env is None else env
+        self._env = source
         raw_key = source.get(FIREFLIES_API_KEY_ENV, "") if api_key is None else api_key
         self._cred = raw_key.strip()
         self._endpoint = _validate_endpoint_url(source.get(FIREFLIES_API_URL_ENV) or DEFAULT_FIREFLIES_URL)
@@ -311,7 +312,7 @@ class FirefliesClient:
         limit: int = 12,
     ) -> tuple[bool, list[str], list[FirefliesMeeting]]:
         """Return ``(workspace_bound, keywords, matched_meetings)`` strictly scoped to ``workspace_id``."""
-        kw_map = parse_workspace_keywords(env)
+        kw_map = parse_workspace_keywords(self._env if env is None else env)
         keywords = kw_map.get(workspace_id.strip(), [])
         if not keywords:
             return False, [], []

@@ -55,10 +55,7 @@ async def propose_action(
     # Ensure first-party publishing validators are registered.
     import deerflow.integrations.buffer  # noqa: F401
     import deerflow.integrations.gbp  # noqa: F401
-    try:
-        import app.gateway.marketing_publish_adapters  # noqa: F401
-    except ImportError:
-        pass
+    import deerflow.integrations.marketing_validators  # noqa: F401
     from deerflow.approvals import InvalidPayloadError
     from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.persistence.engine import get_session_factory
