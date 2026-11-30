@@ -68,7 +68,64 @@ export function isDryRunReceipt(approval: Approval): boolean {
   );
 }
 
-export type PayloadField = { key: string; label: string; multiline: boolean };
+/** Human-readable status badge label accounting for publishing provider receipts. */
+export function approvalStatusLabel(approval: Approval): string {
+  if (isReadyToSend(approval)) {
+    return "Ready to send";
+  }
+  if (isDryRunReceipt(approval)) {
+    return "Dry run verified";
+  }
+  if (approval.action_type === "gbp_post") {
+    const execState =
+      typeof approval.execution_result?.state === "string"
+        ? approval.execution_result.state.toLowerCase()
+        : "";
+    const rawProviderState =
+      typeof approval.execution_result?.google_state === "string"
+        ? approval.execution_result.google_state
+        : typeof approval.execution_result?.post_state === "string"
+          ? approval.execution_result.post_state
+          : "";
+    const postState = rawProviderState.toUpperCase();
+    if (execState === "rejected" || postState === "REJECTED") {
+      return "Rejected by Google";
+    }
+    if (
+      execState === "processing" ||
+      execState === "submitted" ||
+      postState === "PROCESSING"
+    ) {
+      return "Processing on Google";
+    }
+    if (approval.status === "executed") {
+      return postState === "LIVE" || execState === "published"
+        ? "Published"
+        : "Submitted";
+    }
+  }
+  if (
+    approval.action_type === "portal_publish" &&
+    approval.status === "executed"
+  ) {
+    return "Published in portal";
+  }
+  if (
+    (approval.action_type === "buffer_post" ||
+      approval.action_type === "gbp_review_reply") &&
+    approval.status === "executed"
+  ) {
+    return "Published";
+  }
+  return STATUS_LABEL[approval.status];
+}
+
+export type PayloadField = {
+  key: string;
+  label: string;
+  multiline: boolean;
+  aliases?: readonly string[];
+};
 
 /** Which payload keys get their own input; anything else edits as JSON. */
 export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
@@ -85,7 +142,12 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
         { key: "service", label: "Platform", multiline: false },
         { key: "text", label: "Post text", multiline: true },
         { key: "mode", label: "Schedule mode", multiline: false },
-        { key: "due_at", label: "Scheduled time (UTC ISO)", multiline: false },
+        {
+          key: "due_at",
+          label: "Scheduled time (UTC ISO)",
+          multiline: false,
+          aliases: ["dueAt"],
+        },
       ];
     case "gbp_post":
       return [
@@ -93,13 +155,36 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
           key: "summary",
           label: "GBP post text (no phone numbers, emails, or URLs)",
           multiline: true,
+          aliases: ["text"],
         },
-        { key: "topic_type", label: "Post type", multiline: false },
-        { key: "cta_action", label: "Button action", multiline: false },
-        { key: "cta_url", label: "Button URL", multiline: false },
+        {
+          key: "topic_type",
+          label: "Post type",
+          multiline: false,
+          aliases: ["topicType"],
+        },
+        {
+          key: "cta_action",
+          label: "Button action",
+          multiline: false,
+          aliases: ["ctaAction"],
+        },
+        {
+          key: "cta_url",
+          label: "Button URL",
+          multiline: false,
+          aliases: ["ctaUrl"],
+        },
       ];
     case "gbp_review_reply":
-      return [{ key: "comment", label: "Owner review reply", multiline: true }];
+      return [
+        {
+          key: "comment",
+          label: "Owner review reply",
+          multiline: true,
+          aliases: ["text"],
+        },
+      ];
     default:
       return null;
   }

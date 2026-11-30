@@ -314,6 +314,47 @@ async def test_gbp_post_adapter_live_publish_and_single_claim_fence():
 
 
 @async_test
+async def test_gbp_post_adapter_settles_processing_and_rejected_states_distinctly():
+    def _make_handler(google_state: str):
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if "oauth2.googleapis.com/token" in str(request.url):
+                return _token_ok_response()
+            if request.method == "POST" and f"/{LOC_ALPHA}/localPosts" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={"name": f"{LOC_ALPHA}/localPosts/post_state", "state": google_state},
+                )
+            return httpx.Response(404)
+
+        return _handler
+
+    proc_adapter = GbpPostPublishAdapter(
+        client_factory=lambda: GbpClient(env=_live_gbp_env(), transport=_mock_gbp_transport(_make_handler("PROCESSING"))),
+        env_getter=_live_gbp_env,
+        claim_execution=_one_shot_claimer(LOC_ALPHA),
+    )
+    proc_res = await proc_adapter.execute(
+        {"id": "act-proc", "organization_id": "ws_alpha", "target": LOC_ALPHA, "payload": {"summary": "Processing update."}}
+    )
+    assert proc_res.status == "approved"
+    assert proc_res.detail["state"] == "processing"
+    assert proc_res.detail["google_state"] == "PROCESSING"
+
+    rej_adapter = GbpPostPublishAdapter(
+        client_factory=lambda: GbpClient(env=_live_gbp_env(), transport=_mock_gbp_transport(_make_handler("REJECTED"))),
+        env_getter=_live_gbp_env,
+        claim_execution=_one_shot_claimer(LOC_ALPHA),
+    )
+    rej_res = await rej_adapter.execute(
+        {"id": "act-rej", "organization_id": "ws_alpha", "target": LOC_ALPHA, "payload": {"summary": "Rejected update."}}
+    )
+    assert rej_res.status == "failed"
+    assert rej_res.detail["state"] == "rejected"
+    assert rej_res.detail["google_state"] == "REJECTED"
+    assert "REJECTED" in (rej_res.error or "")
+
+
+@async_test
 async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub_secrets():
     def _timeout_handler(request: httpx.Request) -> httpx.Response:
         if "oauth2.googleapis.com/token" in str(request.url):

@@ -33,11 +33,9 @@ import boardStyles from "../board/board.module.css";
 
 import {
   STATUS_FILTERS,
-  STATUS_LABEL,
   TYPE_LABEL,
+  approvalStatusLabel,
   fieldsFor,
-  isDryRunReceipt,
-  isReadyToSend,
   statusTone,
   targetLabel,
 } from "./approvals-data";
@@ -196,19 +194,7 @@ export function ApprovalsBody() {
                       <span>{row.agent_name ?? "Agent"}</span>
                     </span>
                     <StatusTag tone={statusTone(row.status)}>
-                      {isReadyToSend(row)
-                        ? "Ready to send"
-                        : isDryRunReceipt(row)
-                          ? "Dry run verified"
-                          : row.action_type === "portal_publish" &&
-                              row.status === "executed"
-                            ? "Published in portal"
-                            : (row.action_type === "buffer_post" ||
-                                  row.action_type === "gbp_post" ||
-                                  row.action_type === "gbp_review_reply") &&
-                                row.status === "executed"
-                              ? "Published"
-                              : STATUS_LABEL[row.status]}
+                      {approvalStatusLabel(row)}
                     </StatusTag>
                   </button>
                 </li>
@@ -259,7 +245,15 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   const [target, setTarget] = useState(approval.target);
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
-      (fields ?? []).map((f) => [f.key, asText(approval.payload[f.key])]),
+      (fields ?? []).map((f) => {
+        const presentKey = [f.key, ...(f.aliases ?? [])].find(
+          (k) => k in approval.payload,
+        );
+        return [
+          f.key,
+          presentKey ? asText(approval.payload[presentKey]) : "",
+        ];
+      }),
     ),
   );
   const [json, setJson] = useState(() =>
@@ -271,17 +265,32 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   let parseError: string | null = null;
   if (fields) {
     // Keep keys the form doesn't show (e.g. thread_ts, loop) so an edit never drops them,
+    // resolve accepted alias keys cleanly when saving so validators never see conflicting aliases,
     // and avoid injecting empty optional keys that weren't present on the original payload.
     const nextPayload: Record<string, unknown> = { ...approval.payload };
     for (const field of fields) {
       const val = values[field.key] ?? "";
-      if (field.key in approval.payload) {
-        if (val === "" && (approval.action_type === "buffer_post" || approval.action_type === "gbp_post")) {
-          delete nextPayload[field.key];
-        } else {
+      const allKeys = [field.key, ...(field.aliases ?? [])];
+      const presentKey = allKeys.find((k) => k in approval.payload);
+      if (presentKey) {
+        if (
+          val === "" &&
+          (approval.action_type === "buffer_post" ||
+            approval.action_type === "gbp_post")
+        ) {
+          for (const k of allKeys) {
+            delete nextPayload[k];
+          }
+        } else if (val !== asText(approval.payload[presentKey])) {
+          for (const alias of field.aliases ?? []) {
+            delete nextPayload[alias];
+          }
           nextPayload[field.key] = val;
         }
       } else if (val.trim() !== "") {
+        for (const alias of field.aliases ?? []) {
+          delete nextPayload[alias];
+        }
         nextPayload[field.key] = val;
       }
     }
@@ -339,19 +348,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
           ) : null}
         </div>
         <StatusTag tone={statusTone(approval.status)}>
-          {isReadyToSend(approval)
-            ? "Ready to send"
-            : isDryRunReceipt(approval)
-              ? "Dry run verified"
-              : approval.action_type === "portal_publish" &&
-                  approval.status === "executed"
-                ? "Published in portal"
-                : (approval.action_type === "buffer_post" ||
-                      approval.action_type === "gbp_post" ||
-                      approval.action_type === "gbp_review_reply") &&
-                    approval.status === "executed"
-                  ? "Published"
-                  : STATUS_LABEL[approval.status]}
+          {approvalStatusLabel(approval)}
         </StatusTag>
       </header>
 
@@ -504,10 +501,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         </div>
       ) : approval.decided_at ? (
         <p className={boardStyles.muted}>
-          {approval.action_type === "portal_publish" &&
-          approval.status === "executed"
-            ? "Published in portal"
-            : STATUS_LABEL[approval.status]}{" "}
+          {approvalStatusLabel(approval)}{" "}
           {new Date(approval.decided_at).toLocaleString()}
         </p>
       ) : null}

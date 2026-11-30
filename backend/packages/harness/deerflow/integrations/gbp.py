@@ -1247,7 +1247,15 @@ class GbpClient:
             )
         state = str(data.get("state") or "").strip() or None
         search_url = str(data.get("searchUrl") or "").strip() or None
-        receipt_state = "published" if (state or "").upper() in {"LIVE", ""} else state.lower()
+        normalized_state = (state or "").upper()
+        if normalized_state == "LIVE":
+            receipt_state = "published"
+        elif normalized_state == "PROCESSING":
+            receipt_state = "processing"
+        elif normalized_state == "REJECTED":
+            receipt_state = "rejected"
+        else:
+            receipt_state = "submitted"
         return GbpPostResult(
             location_name=request.location_name,
             topic_type=request.topic_type,

@@ -463,15 +463,31 @@ export function ControlPanelBody() {
     if (!pub) {
       return null;
     }
-    const readyCount = [pub.buffer, pub.gbp].filter(
-      (item) => item.configured && item.reachable && item.workspace_bound,
+    const items = [pub.buffer, pub.gbp];
+    const liveCount = items.filter(
+      (item) =>
+        item.configured &&
+        item.reachable &&
+        item.workspace_bound &&
+        !item.dry_run,
     ).length;
-    if (readyCount > 0) {
-      return `${readyCount} / 2 publishing live`;
+    const dryRunCount = items.filter(
+      (item) =>
+        item.configured &&
+        item.reachable &&
+        item.workspace_bound &&
+        item.dry_run,
+    ).length;
+    if (liveCount > 0 && dryRunCount > 0) {
+      return `${liveCount} publishing live · ${dryRunCount} dry-run ready`;
     }
-    const configuredCount = [pub.buffer, pub.gbp].filter(
-      (item) => item.configured,
-    ).length;
+    if (liveCount > 0) {
+      return `${liveCount} / 2 publishing live`;
+    }
+    if (dryRunCount > 0) {
+      return `${dryRunCount} / 2 dry-run ready`;
+    }
+    const configuredCount = items.filter((item) => item.configured).length;
     if (configuredCount > 0) {
       return `${configuredCount} / 2 APIs ready`;
     }

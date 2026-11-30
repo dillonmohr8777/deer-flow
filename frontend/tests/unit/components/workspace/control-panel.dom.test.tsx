@@ -303,7 +303,9 @@ describe("Client Control Panel", () => {
 
     const summary = screen.getByTestId("control-panel-summary");
     await waitFor(() => {
-      expect(within(summary).getByText("2 / 2 publishing live")).toBeTruthy();
+      expect(
+        within(summary).getByText("1 publishing live · 1 dry-run ready"),
+      ).toBeTruthy();
     });
 
     const reportingTab = screen.getByRole("tab", {
@@ -467,5 +469,77 @@ describe("Client Control Panel", () => {
     expect(firstCheck.hasAttribute("disabled")).toBe(true);
     fireEvent.click(firstCheck);
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it("distinguishes dry-run publishing readiness from live publishing in summary tile", async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/api/publishing/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspace_id: "ws-amp",
+            buffer: {
+              configured: true,
+              reachable: true,
+              dry_run: true,
+              workspace_bound: true,
+              bound_channel_ids: ["ch-1"],
+              channels: [
+                {
+                  id: "ch-1",
+                  service: "linkedin",
+                  name: "Demo",
+                  display_name: "Demo Co",
+                  is_queue_paused: false,
+                },
+              ],
+              missing_bound_channel_ids: [],
+              account_channel_count: 1,
+              error: null,
+            },
+            gbp: {
+              configured: true,
+              reachable: true,
+              dry_run: true,
+              workspace_bound: true,
+              bound_location_names: ["accounts/1/locations/2"],
+              locations: [
+                {
+                  name: "accounts/1/locations/2",
+                  title: "Demo Co",
+                  store_code: null,
+                  website_uri: null,
+                  primary_category: null,
+                  address: null,
+                },
+              ],
+              missing_bound_location_names: [],
+              account_location_count: 1,
+              error: null,
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/client-portal/clients")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], has_more: false }),
+      };
+    });
+
+    renderControlPanel("admin");
+    const summary = screen.getByTestId("control-panel-summary");
+    await waitFor(() => {
+      expect(within(summary).getByText("2 / 2 dry-run ready")).toBeTruthy();
+    });
+    expect(within(summary).queryByText("2 / 2 publishing live")).toBeNull();
   });
 });

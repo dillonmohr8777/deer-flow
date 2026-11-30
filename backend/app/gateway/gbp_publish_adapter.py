@@ -281,15 +281,25 @@ class GbpPostPublishAdapter(_BaseGbpAdapter):
             return AdapterOutcome("failed", {**base_receipt, "state": state}, error=err)
 
         receipt = result.to_receipt(action_id=action_id, secrets_to_mask=secrets)
+        post_state = (result.state or "").strip().upper()
         logger.info(
-            "GBP post publish receipt: action_id=%s location=%s post_name=%s http_status=%s elapsed_ms=%s",
+            "GBP post publish receipt: action_id=%s location=%s post_name=%s post_state=%s http_status=%s elapsed_ms=%s",
             action_id,
             request.location_name,
             result.post_name,
+            post_state or "UNSPECIFIED",
             result.http_status,
             result.elapsed_ms,
         )
-        return AdapterOutcome("executed", receipt)
+        if post_state == "REJECTED":
+            return AdapterOutcome(
+                "failed",
+                receipt,
+                error="Google Business Profile rejected this post (state=REJECTED).",
+            )
+        if post_state == "LIVE":
+            return AdapterOutcome("executed", receipt)
+        return AdapterOutcome("approved", receipt)
 
 
 class GbpReviewReplyAdapter(_BaseGbpAdapter):
