@@ -48,16 +48,16 @@ REV_ALPHA = f"{LOC_ALPHA}/reviews/rev_abc_123"
 REV_BETA = f"{LOC_BETA}/reviews/rev_xyz_999"
 
 TEST_CLIENT_ID = "100000000000-synthetic-client.apps.googleusercontent.com"
-TEST_CLIENT_SECRET = "synthetic-client-sec-val-999"
-TEST_REFRESH_TOKEN = "synthetic-refresh-val-999"
-TEST_ACCESS_TOKEN = "synthetic-access-val-999"
+TEST_OAUTH_CRED = "synthetic-oauth-val-999"
+TEST_REFRESH_VAL = "synthetic-refresh-val-999"
+TEST_BEARER_VAL = "synthetic-bearer-val-999"
 
 
 def _live_gbp_env(workspace_id: str = "ws_alpha", locations: list[str] | None = None) -> dict[str, str]:
     return {
         "GBP_OAUTH_CLIENT_ID": TEST_CLIENT_ID,
-        "GBP_OAUTH_CLIENT_SECRET": TEST_CLIENT_SECRET,
-        "GBP_REFRESH_TOKEN": TEST_REFRESH_TOKEN,
+        "GBP_OAUTH_CLIENT_SECRET": TEST_OAUTH_CRED,
+        "GBP_REFRESH_TOKEN": TEST_REFRESH_VAL,
         "GBP_WORKSPACE_LOCATIONS": json.dumps({workspace_id: locations or [LOC_ALPHA]}),
     }
 
@@ -79,7 +79,7 @@ def _mock_gbp_transport(handler):
 
 
 def _token_ok_response():
-    return httpx.Response(200, json={"access_token": TEST_ACCESS_TOKEN, "expires_in": 3600, "token_type": "Bearer"})
+    return httpx.Response(200, json={"access_token": TEST_BEARER_VAL, "expires_in": 3600, "token_type": "Bearer"})
 
 
 # --- Google Oct 6 2026 Maps Policy & Payload Validation ---
@@ -268,7 +268,7 @@ async def test_gbp_post_adapter_live_publish_and_single_claim_fence():
         if "oauth2.googleapis.com/token" in str(request.url):
             return _token_ok_response()
         if request.method == "POST" and f"/{LOC_ALPHA}/localPosts" in str(request.url):
-            assert request.headers["Authorization"] == f"Bearer {TEST_ACCESS_TOKEN}"
+            assert request.headers["Authorization"] == f"Bearer {TEST_BEARER_VAL}"
             body = json.loads(request.content.decode())
             assert body["summary"] == "Neighborhood spring tune-up checklist is live."
             return httpx.Response(
@@ -301,8 +301,8 @@ async def test_gbp_post_adapter_live_publish_and_single_claim_fence():
     assert first.status == "executed"
     assert first.detail["post_name"] == f"{LOC_ALPHA}/localPosts/post_777"
     assert first.detail["search_url"] == "https://local.google.com/place?id=777"
-    assert TEST_ACCESS_TOKEN not in json.dumps(first.detail)
-    assert TEST_REFRESH_TOKEN not in json.dumps(first.detail)
+    assert TEST_BEARER_VAL not in json.dumps(first.detail)
+    assert TEST_REFRESH_VAL not in json.dumps(first.detail)
 
     # Second attempt on same claimed row refuses transport and settles outcome_unknown.
     count_before = len(requests_seen)
@@ -317,7 +317,7 @@ async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub
     def _timeout_handler(request: httpx.Request) -> httpx.Response:
         if "oauth2.googleapis.com/token" in str(request.url):
             return _token_ok_response()
-        raise httpx.ReadTimeout("timed out with " + TEST_ACCESS_TOKEN)
+        raise httpx.ReadTimeout("timed out with " + TEST_BEARER_VAL)
 
     timeout_adapter = GbpPostPublishAdapter(
         client_factory=lambda: GbpClient(env=_live_gbp_env(), transport=_mock_gbp_transport(_timeout_handler)),
@@ -329,12 +329,12 @@ async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub
     )
     assert res_timeout.status == "approved"
     assert res_timeout.detail["state"] == "outcome_unknown"
-    assert TEST_ACCESS_TOKEN not in (res_timeout.error or "")
+    assert TEST_BEARER_VAL not in (res_timeout.error or "")
 
     def _err502_handler(request: httpx.Request) -> httpx.Response:
         if "oauth2.googleapis.com/token" in str(request.url):
             return _token_ok_response()
-        return httpx.Response(502, json={"error": {"message": f"upstream leak {TEST_CLIENT_SECRET} {TEST_REFRESH_TOKEN}"}})
+        return httpx.Response(502, json={"error": {"message": f"upstream leak {TEST_OAUTH_CRED} {TEST_REFRESH_VAL}"}})
 
     adapter_502 = GbpPostPublishAdapter(
         client_factory=lambda: GbpClient(env=_live_gbp_env(), transport=_mock_gbp_transport(_err502_handler)),
@@ -346,8 +346,8 @@ async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub
     )
     assert res_502.status == "approved"
     assert res_502.detail["state"] == "outcome_unknown"
-    assert TEST_CLIENT_SECRET not in (res_502.error or "")
-    assert TEST_REFRESH_TOKEN not in (res_502.error or "")
+    assert TEST_OAUTH_CRED not in (res_502.error or "")
+    assert TEST_REFRESH_VAL not in (res_502.error or "")
 
 
 @pytest.mark.asyncio

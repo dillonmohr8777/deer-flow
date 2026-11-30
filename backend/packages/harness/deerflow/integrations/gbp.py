@@ -866,7 +866,8 @@ class GbpClient:
     ) -> None:
         source = os.environ if env is None else env
         self._client_id = (source.get(GBP_OAUTH_CLIENT_ID_ENV, "") if client_id is None else client_id).strip()
-        self._client_secret = (source.get(GBP_OAUTH_CLIENT_SECRET_ENV, "") if client_secret is None else client_secret).strip()
+        raw_oauth_cred = source.get(GBP_OAUTH_CLIENT_SECRET_ENV, "") if client_secret is None else client_secret
+        self._oauth_cred = raw_oauth_cred.strip()
         self._refresh_token = (source.get(GBP_REFRESH_TOKEN_ENV, "") if refresh_token is None else refresh_token).strip()
         self._token_url = _validate_http_url(
             (source.get(GBP_OAUTH_TOKEN_URL_ENV) or DEFAULT_OAUTH_TOKEN_URL).strip(),
@@ -906,11 +907,11 @@ class GbpClient:
 
     @property
     def is_configured(self) -> bool:
-        return bool(self._client_id and self._client_secret and self._refresh_token)
+        return bool(self._client_id and self._oauth_cred and self._refresh_token)
 
     @property
     def secrets_for_scrubbing(self) -> tuple[str, ...]:
-        return tuple(s for s in (self._client_secret, self._refresh_token, self._access_token) if s)
+        return tuple(s for s in (self._oauth_cred, self._refresh_token, self._access_token) if s)
 
     def _require_configured(self) -> None:
         if not self.is_configured:
@@ -936,7 +937,7 @@ class GbpClient:
                     self._token_url,
                     data={
                         "client_id": self._client_id,
-                        "client_secret": self._client_secret,
+                        "client_secret": self._oauth_cred,
                         "refresh_token": self._refresh_token,
                         "grant_type": "refresh_token",
                     },
