@@ -157,6 +157,12 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
           multiline: false,
           aliases: ["dueAt"],
         },
+        {
+          key: "scheduling_type",
+          label: "Scheduling type",
+          multiline: false,
+          aliases: ["schedulingType"],
+        },
       ];
     case "gbp_post":
       return [
@@ -173,6 +179,12 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
           aliases: ["topicType"],
         },
         {
+          key: "language_code",
+          label: "Language",
+          multiline: false,
+          aliases: ["languageCode"],
+        },
+        {
           key: "cta_action",
           label: "Button action",
           multiline: false,
@@ -183,6 +195,48 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
           label: "Button URL",
           multiline: false,
           aliases: ["ctaUrl"],
+        },
+        {
+          key: "media_url",
+          label: "Media image URL",
+          multiline: false,
+          aliases: ["mediaUrl"],
+        },
+        {
+          key: "event_title",
+          label: "Event / offer title",
+          multiline: false,
+          aliases: ["eventTitle"],
+        },
+        {
+          key: "event_start_date",
+          label: "Start date (YYYY-MM-DD)",
+          multiline: false,
+          aliases: ["eventStartDate"],
+        },
+        {
+          key: "event_end_date",
+          label: "End date (YYYY-MM-DD)",
+          multiline: false,
+          aliases: ["eventEndDate"],
+        },
+        {
+          key: "offer_coupon_code",
+          label: "Offer coupon code",
+          multiline: false,
+          aliases: ["offerCouponCode"],
+        },
+        {
+          key: "offer_redeem_url",
+          label: "Offer redeem URL",
+          multiline: false,
+          aliases: ["offerRedeemUrl"],
+        },
+        {
+          key: "offer_terms",
+          label: "Offer terms",
+          multiline: true,
+          aliases: ["offerTerms"],
         },
       ];
     case "gbp_review_reply":
@@ -197,6 +251,43 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
     default:
       return null;
   }
+}
+
+/**
+ * Return true when an external publishing payload contains publishable fields
+ * not represented as strings by the structured form (for example Buffer assets,
+ * metadata, save_to_draft, channel_id, or dry_run flags), so the reviewer sees
+ * and edits the complete JSON payload instead of hiding outbound content.
+ */
+export function hasUnmappedPublishablePayloadKeys(
+  type: ApprovalActionType,
+  payload: Record<string, unknown>,
+  fields: PayloadField[] | null,
+): boolean {
+  if (
+    !fields ||
+    (type !== "buffer_post" &&
+      type !== "gbp_post" &&
+      type !== "gbp_review_reply")
+  ) {
+    return false;
+  }
+  const allowed = new Set<string>(["loop"]);
+  for (const field of fields) {
+    allowed.add(field.key);
+    for (const alias of field.aliases ?? []) {
+      allowed.add(alias);
+    }
+  }
+  for (const [key, value] of Object.entries(payload)) {
+    if (!allowed.has(key)) {
+      return true;
+    }
+    if (key !== "loop" && value !== null && value !== undefined && typeof value !== "string") {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function targetLabel(type: ApprovalActionType): string {

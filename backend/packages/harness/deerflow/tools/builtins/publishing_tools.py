@@ -52,20 +52,16 @@ def publishing_integrations_configured(env: dict[str, str] | os._Environ[str] | 
     )
 
 
-def _active_workspace_id(runtime: Runtime) -> str:
+def _active_workspace_id() -> str:
     org_id = resolve_organization_id()
-    if org_id and org_id.strip():
-        return org_id.strip()
-    ctx = runtime.context if isinstance(runtime.context, dict) else {}
-    ctx_org = ctx.get("organization_id") or ctx.get("workspace_id")
-    return str(ctx_org).strip() if isinstance(ctx_org, str) and ctx_org.strip() else ""
+    return org_id.strip() if isinstance(org_id, str) and org_id.strip() else ""
 
 
 def _require_authenticated_workspace(runtime: Runtime) -> tuple[str | None, str | None]:
     user_id = resolve_runtime_user_id(runtime)
     if not user_id or user_id == DEFAULT_USER_ID:
         return None, json.dumps({"ok": False, "error": "Authentication is required to inspect workspace publishing channels."})
-    ws_id = _active_workspace_id(runtime)
+    ws_id = _active_workspace_id()
     if not ws_id:
         return None, json.dumps({"ok": False, "error": "An active workspace is required to inspect publishing channels."})
     return ws_id, None

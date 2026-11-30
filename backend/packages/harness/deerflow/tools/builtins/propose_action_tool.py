@@ -11,7 +11,7 @@ from typing import Any
 
 from langchain.tools import tool
 
-from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_organization_id, resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 
 
@@ -33,10 +33,13 @@ async def propose_action(
             - slack_message (target = Slack channel id, payload.text)
             - email (target = recipient address, payload.subject and payload.body)
             - ad_change (target = account/campaign, payload = the exact change)
-            - buffer_post (target = Buffer channel_id from buffer_list_channels, payload = {service, text, mode, due_at?, cta_action?, cta_url?, asset_url?, dry_run?})
+            - buffer_post (target = Buffer channel_id from buffer_list_channels,
+              payload = {service, text, mode, due_at?, assets?, save_to_draft?, scheduling_type?, metadata?, dry_run?})
             - gbp_post (target = GBP location 'accounts/<id>/locations/<id>' from gbp_list_locations,
-              payload = {summary, topic_type?: STANDARD|EVENT|OFFER, cta_action?: BOOK|ORDER|SHOP|LEARN_MORE|SIGN_UP|CALL,
-              cta_url?, media_url?, event_title?, event_start_date?, event_end_date?, dry_run?};
+              payload = {summary, topic_type?: STANDARD|EVENT|OFFER, language_code?,
+              cta_action?: BOOK|ORDER|SHOP|LEARN_MORE|SIGN_UP|CALL, cta_url?, media_url?,
+              event_title?, event_start_date?, event_end_date?, offer_coupon_code?,
+              offer_redeem_url?, offer_terms?, dry_run?};
               never put phone numbers, emails, or URLs in summary text)
             - gbp_review_reply (target = GBP review 'accounts/<id>/locations/<id>/reviews/<id>' from gbp_list_reviews, payload = {comment, dry_run?})
             - site_preview_deploy (target = Cloudflare Pages project slug, payload = {html, page_path?, branch?: 'preview', dry_run?})
@@ -72,6 +75,7 @@ async def propose_action(
         return f"Not filed: the draft contradicts evidence from this run: {refusal}. Fix or remove those claims and call propose_action again."
     context = runtime.context if isinstance(runtime.context, dict) else {}
     thread_id, run_id, agent = (context.get(k) for k in ("thread_id", "run_id", "agent_name"))
+    organization_id = resolve_organization_id()
     try:
         row = await PendingActionRepository(session_factory).create(
             action_type=action_type,
@@ -83,6 +87,7 @@ async def propose_action(
             agent_name=agent if isinstance(agent, str) else None,
             fact_check=fact_check,
             user_id=user_id,
+            organization_id=organization_id,
         )
     except InvalidPayloadError as exc:
         return f"Not filed: {exc}. Fix the proposal and call propose_action again."
