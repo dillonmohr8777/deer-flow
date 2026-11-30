@@ -524,12 +524,13 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     assert unwired_summary["kpis"]["data_state"] == "pending"
     assert unwired_summary["kpis"]["total_leads"] is None
 
-    # 2. Live fetcher bound: sync_connector ingests verified leads, quarantines undated rows,
-    # updates mutable match-back fields on re-sync, and enforces period-window coverage for zero counts.
-    sync_state = {"matched": False}
+    # 2. Live fetcher bound: sync_connector ingests verified leads, quarantines undated rows
+    # (surfacing incomplete coverage when any record is quarantined), updates mutable match-back
+    # fields on re-sync, enforces rolling freshness tolerance, and purges old leads/coverage on rebind.
+    sync_state = {"matched": False, "include_undated": True}
 
     async def live_gads_fetcher(_ws, _binding, _start, _end):
-        return [
+        rows = [
             {
                 "lead_name": "Synced Form Lead",
                 "lead_type": "form",
@@ -540,16 +541,23 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
                 "match_confidence": "high" if sync_state["matched"] else "unverified",
                 "occurred_at": now - timedelta(days=1),
             },
-            {
-                "lead_name": "Undated Record Must Be Quarantined",
-                "lead_type": "call",
-                "channel": "google_ads",
-                "external_lead_id": "gads-undated-001",
-            },
         ]
+        if sync_state["include_undated"]:
+            rows.append(
+                {
+                    "lead_name": "Undated Record Must Be Quarantined",
+                    "lead_type": "call",
+                    "channel": "google_ads",
+                    "external_lead_id": "gads-undated-001",
+                }
+            )
+        return rows
 
     async def empty_gads_fetcher(_ws, _binding, _start, _end):
         return []
+
+    async def only_undated_fetcher(_ws, _binding, _start, _end):
+        return [{"lead_name": "Only Undated", "lead_type": "call", "channel": "google_ads"}]
 
     custom_registry = ConnectorRegistry(
         adapters=(
@@ -563,22 +571,42 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     assert first_sync["ingested_count"] == 1
     assert first_sync["updated_count"] == 0
     assert first_sync["quarantined_count"] == 1
-    # Identical re-sync makes zero mutations.
-    noop_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
-    assert noop_sync["ingested_count"] == 0
-    assert noop_sync["updated_count"] == 0
-    # Re-sync with updated match-back state updates the existing lead and matched_leads KPI!
+    assert first_sync["coverage_complete"] is False
+    # Quarantined record prevents marking the summary fully verified.
+    partial_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
+    assert partial_summary["kpis"]["data_state"] == "partial"
+    assert partial_summary["kpis"]["total_leads"] == 1
+
+    # Once undated records are resolved and match-back updates arrive, re-sync updates existing lead
+    # and unlocks verified coverage.
+    sync_state["include_undated"] = False
     sync_state["matched"] = True
     updated_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
     assert updated_sync["ingested_count"] == 0
     assert updated_sync["updated_count"] == 1
+    assert updated_sync["quarantined_count"] == 0
+    assert updated_sync["coverage_complete"] is True
     synced_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
     assert synced_summary["kpis"]["data_state"] == "verified"
     assert synced_summary["kpis"]["total_leads"] == 1
     assert synced_summary["kpis"]["forms"] == 1
     assert synced_summary["kpis"]["matched_leads"] == 1
 
-    # Syncing ONLY last_7d with zero leads gives verified 0 for last_7d, but MUST stay pending/None for last_30d!
+    # Rebinding google_ads to a different external account purges old account's leads & clears coverage!
+    await live_repo.upsert_connector_binding(
+        ORG_A,
+        connector_key="google_ads",
+        status="connected",
+        external_account_ref="acct-brand-new",
+        credential_ref="GOOGLE_ADS_OAUTH_REF",
+        last_synced_at=None,
+    )
+    rebound_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
+    assert rebound_summary["kpis"]["data_state"] == "pending"
+    assert rebound_summary["kpis"]["total_leads"] is None
+
+    # Syncing ONLY last_7d with zero leads gives verified 0 for last_7d even 10 minutes later
+    # (rolling freshness tolerance), while last_30d MUST stay pending/None!
     empty_registry = ConnectorRegistry(
         adapters=(
             GoogleAdsReadConnector(live_fetcher=empty_gads_fetcher),
@@ -596,12 +624,26 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     )
     res_7d = await empty_repo.sync_connector(ORG_B, "google_ads", period="last_7d", now=now)
     assert res_7d["synced"] is True
-    sum_7d = await empty_repo.get_summary(ORG_B, period="last_7d", now=now)
-    assert sum_7d["kpis"]["data_state"] == "verified"
-    assert sum_7d["kpis"]["total_leads"] == 0
-    sum_30d = await empty_repo.get_summary(ORG_B, period="last_30d", now=now)
+    sum_7d_later = await empty_repo.get_summary(ORG_B, period="last_7d", now=now + timedelta(minutes=10))
+    assert sum_7d_later["kpis"]["data_state"] == "verified"
+    assert sum_7d_later["kpis"]["total_leads"] == 0
+    sum_30d = await empty_repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
     assert sum_30d["kpis"]["data_state"] == "pending"
     assert sum_30d["kpis"]["total_leads"] is None
+
+    # If every returned record is undated (quarantined), summary MUST NOT report verified zero!
+    undated_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(
+            adapters=(GoogleAdsReadConnector(live_fetcher=only_undated_fetcher), GscBigQueryReadConnector())
+        ),
+    )
+    undated_res = await undated_repo.sync_connector(ORG_B, "google_ads", period="last_7d", now=now)
+    assert undated_res["quarantined_count"] == 1
+    assert undated_res["coverage_complete"] is False
+    undated_sum = await undated_repo.get_summary(ORG_B, period="last_7d", now=now)
+    assert undated_sum["kpis"]["data_state"] == "pending"
+    assert undated_sum["kpis"]["total_leads"] is None
 
     # 3. Concurrent review-doc comments are inserted as separate rows so neither reviewer's comment is lost.
     doc = await default_repo.create_review_doc(

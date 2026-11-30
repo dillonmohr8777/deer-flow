@@ -129,6 +129,8 @@ class ConnectorHealthResponse(BaseModel):
     last_synced_at: str | None = None
     sync_window_start: str | None = None
     sync_window_end: str | None = None
+    coverage_complete: bool = True
+    quarantined_count: int = 0
     detail: str
     required_credential_refs: list[str]
 

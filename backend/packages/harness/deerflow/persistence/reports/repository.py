@@ -8,7 +8,7 @@ import weakref
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.reports.model import (
@@ -231,13 +231,29 @@ class ReportsRepository:
                 )
                 session.add(existing)
             else:
+                binding_changed = (
+                    existing.external_account_ref != external_account_ref
+                    or existing.credential_ref != credential_ref
+                )
+                if binding_changed:
+                    # Isolate new binding: purge old account's leads and clear old coverage before accepting new syncs.
+                    await session.execute(
+                        delete(ReportLeadRecordRow).where(
+                            ReportLeadRecordRow.workspace_id == workspace_id,
+                            ReportLeadRecordRow.source_connector == connector_key,
+                        )
+                    )
+                    base_meta = dict(metadata or {})
+                    for cov_key in ("synced_window_start", "synced_window_end", "coverage_complete", "quarantined_count"):
+                        base_meta.pop(cov_key, None)
+                    existing.metadata_json = base_meta
+                elif metadata is not None:
+                    existing.metadata_json = dict(metadata)
                 existing.status = status
                 existing.external_account_ref = external_account_ref
                 existing.credential_ref = credential_ref
                 existing.last_synced_at = synced
                 existing.detail = detail
-                if metadata is not None:
-                    existing.metadata_json = dict(metadata)
                 existing.updated_at = now
             binding = ConnectorBindingContext(
                 workspace_id=existing.workspace_id,
@@ -390,6 +406,7 @@ class ReportsRepository:
             appointment_label=appointment_label,
             period_start=start_at,
             period_end=end_at,
+            period_key=period,
         )
 
         matched_count = sum(1 for row in lead_rows if row.match_status == "matched")
@@ -588,26 +605,42 @@ class ReportsRepository:
                 ).scalar_one_or_none()
                 if row_to_update is not None:
                     meta = dict(row_to_update.metadata_json or {})
-                    cov_start = start_at
-                    cov_end = end_at
-                    prev_s_raw = meta.get("synced_window_start")
-                    prev_e_raw = meta.get("synced_window_end")
-                    if isinstance(prev_s_raw, str) and isinstance(prev_e_raw, str):
-                        try:
-                            prev_s = _utc_dt(datetime.fromisoformat(prev_s_raw.replace("Z", "+00:00")))
-                            prev_e = _utc_dt(datetime.fromisoformat(prev_e_raw.replace("Z", "+00:00")))
-                            # Expand coverage only when the windows overlap or touch contiguously.
-                            if prev_s <= cov_end and cov_start <= prev_e:
-                                cov_start = min(prev_s, cov_start)
-                                cov_end = max(prev_e, cov_end)
-                        except ValueError:
-                            pass
-                    meta["synced_window_start"] = cov_start.isoformat()
-                    meta["synced_window_end"] = cov_end.isoformat()
+                    if quarantined > 0:
+                        # Incomplete coverage: do not mark window verified while records were quarantined.
+                        meta.pop("synced_window_start", None)
+                        meta.pop("synced_window_end", None)
+                        meta["coverage_complete"] = False
+                        meta["quarantined_count"] = quarantined
+                        row_to_update.detail = (
+                            f"Sync incomplete: {quarantined} undated or invalid lead record(s) quarantined; "
+                            "resolve rejected records before period counts are fully verified."
+                        )
+                    else:
+                        cov_start = start_at
+                        cov_end = end_at
+                        prev_s_raw = meta.get("synced_window_start")
+                        prev_e_raw = meta.get("synced_window_end")
+                        if (
+                            meta.get("coverage_complete", True) is not False
+                            and isinstance(prev_s_raw, str)
+                            and isinstance(prev_e_raw, str)
+                        ):
+                            try:
+                                prev_s = _utc_dt(datetime.fromisoformat(prev_s_raw.replace("Z", "+00:00")))
+                                prev_e = _utc_dt(datetime.fromisoformat(prev_e_raw.replace("Z", "+00:00")))
+                                if prev_s <= cov_end and cov_start <= prev_e:
+                                    cov_start = min(prev_s, cov_start)
+                                    cov_end = max(prev_e, cov_end)
+                            except ValueError:
+                                pass
+                        meta["synced_window_start"] = cov_start.isoformat()
+                        meta["synced_window_end"] = cov_end.isoformat()
+                        meta["coverage_complete"] = True
+                        meta["quarantined_count"] = 0
+                        row_to_update.detail = read_result.detail
                     row_to_update.metadata_json = meta
                     row_to_update.status = "connected"
                     row_to_update.last_synced_at = synced_at
-                    row_to_update.detail = read_result.detail
                     row_to_update.updated_at = synced_at
         return {
             "connector_key": connector_key,
@@ -616,7 +649,12 @@ class ReportsRepository:
             "ingested_count": ingested,
             "updated_count": updated,
             "quarantined_count": quarantined,
-            "detail": read_result.detail,
+            "coverage_complete": quarantined == 0,
+            "detail": (
+                f"Sync incomplete: {quarantined} record(s) quarantined."
+                if quarantined > 0
+                else read_result.detail
+            ),
         }
 
     async def _load_comments_by_doc(

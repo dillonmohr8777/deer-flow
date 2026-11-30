@@ -55,6 +55,8 @@ class ConnectorHealthSnapshot:
     required_credential_refs: tuple[str, ...]
     sync_window_start: datetime | None = None
     sync_window_end: datetime | None = None
+    coverage_complete: bool = True
+    quarantined_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +69,8 @@ class ConnectorHealthSnapshot:
             "last_synced_at": self.last_synced_at.isoformat() if self.last_synced_at else None,
             "sync_window_start": self.sync_window_start.isoformat() if self.sync_window_start else None,
             "sync_window_end": self.sync_window_end.isoformat() if self.sync_window_end else None,
+            "coverage_complete": self.coverage_complete,
+            "quarantined_count": self.quarantined_count,
             "detail": self.detail,
             "required_credential_refs": list(self.required_credential_refs),
         }
@@ -169,6 +173,9 @@ class ReportReadConnector(ABC):
             raise ValueError("Connector binding workspace mismatch")
         status, detail = self._effective_status(binding, now=now)
         meta = binding.metadata if binding else {}
+        coverage_complete = meta.get("coverage_complete", True) is not False
+        raw_quarantined = meta.get("quarantined_count", 0)
+        quarantined_count = int(raw_quarantined) if isinstance(raw_quarantined, int) and raw_quarantined >= 0 else 0
         return ConnectorHealthSnapshot(
             connector_key=self.key,
             display_name=self.display_name,
@@ -177,8 +184,10 @@ class ReportReadConnector(ABC):
             capability_summary=self.capability_summary,
             external_account_ref=binding.external_account_ref if binding else None,
             last_synced_at=_utc_aware(binding.last_synced_at) if binding else None,
-            sync_window_start=_parse_metadata_dt(meta.get("synced_window_start")),
-            sync_window_end=_parse_metadata_dt(meta.get("synced_window_end")),
+            sync_window_start=_parse_metadata_dt(meta.get("synced_window_start")) if coverage_complete else None,
+            sync_window_end=_parse_metadata_dt(meta.get("synced_window_end")) if coverage_complete else None,
+            coverage_complete=coverage_complete,
+            quarantined_count=quarantined_count,
             detail=detail,
             required_credential_refs=self.required_credential_refs,
         )
