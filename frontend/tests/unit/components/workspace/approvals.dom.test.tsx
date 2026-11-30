@@ -272,12 +272,21 @@ describe("approvals-data", () => {
       "text",
       "mode",
       "due_at",
+      "scheduling_type",
     ]);
     expect(fieldsFor("gbp_post")?.map((f) => f.key)).toEqual([
       "summary",
       "topic_type",
+      "language_code",
       "cta_action",
       "cta_url",
+      "media_url",
+      "event_title",
+      "event_start_date",
+      "event_end_date",
+      "offer_coupon_code",
+      "offer_redeem_url",
+      "offer_terms",
     ]);
     expect(fieldsFor("gbp_review_reply")?.map((f) => f.key)).toEqual([
       "comment",
@@ -357,5 +366,27 @@ describe("approvals-data", () => {
         payload: { summary: "Edited canonical copy", topicType: "STANDARD" },
       },
     });
+  });
+
+  it("opens full editable JSON automatically when a Buffer post includes assets or metadata", () => {
+    mocks.rows = [
+      approval({
+        id: "buf-assets-1",
+        action_type: "buffer_post",
+        title: "LinkedIn post with image asset",
+        target: "ch-1",
+        payload: {
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+          assets: { images: [{ url: "https://example.com/photo.jpg" }] },
+        },
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("LinkedIn post with image asset"));
+    const jsonBox = screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
+    expect(jsonBox.value).toContain("https://example.com/photo.jpg");
+    expect(jsonBox.value).toContain('"assets"');
   });
 });

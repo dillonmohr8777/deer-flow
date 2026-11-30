@@ -36,6 +36,7 @@ import {
   TYPE_LABEL,
   approvalStatusLabel,
   fieldsFor,
+  hasUnmappedPublishablePayloadKeys,
   statusTone,
   targetLabel,
 } from "./approvals-data";
@@ -238,10 +239,20 @@ function asText(value: unknown): string {
 
 function ApprovalDetail({ approval }: { approval: Approval }) {
   const fields = fieldsFor(approval.action_type);
+  const isPublishingAction =
+    approval.action_type === "buffer_post" ||
+    approval.action_type === "gbp_post" ||
+    approval.action_type === "gbp_review_reply";
+  const requiresFullJson = hasUnmappedPublishablePayloadKeys(
+    approval.action_type,
+    approval.payload,
+    fields,
+  );
   const editMutation = useEditApproval();
   const approveMutation = useApproveApproval();
   const rejectMutation = useRejectApproval();
 
+  const [rawJsonMode, setRawJsonMode] = useState(requiresFullJson);
   const [target, setTarget] = useState(approval.target);
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -261,9 +272,10 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   );
 
   const pending = approval.status === "pending";
+  const useStructuredForm = Boolean(fields) && !rawJsonMode;
   let parsed: Record<string, unknown> | null = null;
   let parseError: string | null = null;
-  if (fields) {
+  if (useStructuredForm && fields) {
     // Keep keys the form doesn't show (e.g. thread_ts, loop) so an edit never drops them,
     // resolve accepted alias keys cleanly when saving so validators never see conflicting aliases,
     // and avoid injecting empty optional keys that weren't present on the original payload.
@@ -364,7 +376,62 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         />
       </div>
 
-      {fields ? (
+      {isPublishingAction && fields ? (
+        <div className={styles.field}>
+          {requiresFullJson && rawJsonMode ? (
+            <p className={boardStyles.muted}>
+              Showing the full outbound JSON payload so every field (such as
+              media assets, metadata, or dry-run flags) can be reviewed and
+              edited before approving.
+            </p>
+          ) : null}
+          <div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (useStructuredForm) {
+                  setJson(JSON.stringify(parsed ?? approval.payload, null, 2));
+                  setRawJsonMode(true);
+                } else if (
+                  parsed &&
+                  !hasUnmappedPublishablePayloadKeys(
+                    approval.action_type,
+                    parsed,
+                    fields,
+                  )
+                ) {
+                  setValues(
+                    Object.fromEntries(
+                      fields.map((f) => {
+                        const pk = [f.key, ...(f.aliases ?? [])].find(
+                          (k) => k in parsed,
+                        );
+                        return [f.key, pk ? asText(parsed[pk]) : ""];
+                      }),
+                    ),
+                  );
+                  setRawJsonMode(false);
+                }
+              }}
+              disabled={
+                !useStructuredForm &&
+                (!parsed ||
+                  hasUnmappedPublishablePayloadKeys(
+                    approval.action_type,
+                    parsed,
+                    fields,
+                  ))
+              }
+            >
+              {useStructuredForm ? "Edit full JSON" : "Switch to form fields"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {useStructuredForm && fields ? (
         fields.map((field) => (
           <div className={styles.field} key={field.key}>
             <label

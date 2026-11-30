@@ -87,8 +87,10 @@ def _token_ok_response():
 
 
 def test_maps_post_policy_blocks_phones_emails_urls_and_direct_ctas():
-    assert check_maps_post_policy("Spring window maintenance slots are open across Center City.") == []
+    assert check_maps_post_policy("Spring window maintenance slots are open across Center City 19103 on 2026-11-30.") == []
     assert any("Phone numbers" in v for v in check_maps_post_policy("Reach our desk at (215) 555-0199 for quotes."))
+    assert any("Phone numbers" in v for v in check_maps_post_policy("Reach our desk at 2155550199 for quotes."))
+    assert any("Phone numbers" in v for v in check_maps_post_policy("Reach our desk at +12155550199 for quotes."))
     assert any("Phone numbers" in v for v in check_maps_post_policy("Desk line 215-555-0199 open daily."))
     assert any("Email addresses" in v for v in check_maps_post_policy("Write hello@example.com for details."))
     assert any("Raw URLs" in v for v in check_maps_post_policy("Visit https://example.com/offer today."))
@@ -663,3 +665,81 @@ def test_publishing_router_scopes_workspace_and_blocks_client_role(monkeypatch):
 
 async def _async_bool(val: bool) -> bool:
     return val
+
+
+@async_test
+async def test_propose_action_gbp_post_uses_active_shared_workspace_organization(monkeypatch, tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from deerflow.persistence.approvals import PendingActionRepository
+    from deerflow.persistence.approvals.model import PendingActionRow
+    from deerflow.runtime.user_context import (
+        WorkspaceStorageContext,
+        reset_current_user,
+        reset_storage_context,
+        set_current_user,
+        set_storage_context,
+    )
+    from deerflow.tools.builtins.propose_action_tool import propose_action
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'shared_approvals.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(PendingActionRow.metadata.create_all, tables=[PendingActionRow.__table__])
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: sf)
+
+    shared_org = "org-shared-team-42"
+    member_user = SimpleNamespace(id="member-u-1", system_role="user")
+    tok_u = set_current_user(member_user)
+    tok_s = set_storage_context(
+        WorkspaceStorageContext(
+            actor_user_id="member-u-1",
+            storage_user_id="shared-storage-u-9",
+            organization_id=shared_org,
+        )
+    )
+    try:
+        runtime = SimpleNamespace(context={"thread_id": "t-shared", "run_id": "r-shared", "agent_name": "momobot-max"})
+        raw_out = await propose_action.coroutine(
+            runtime=runtime,
+            action_type="gbp_post",
+            title="Weekly GBP update",
+            target=LOC_ALPHA,
+            payload={"summary": "Fresh seasonal maintenance checklist is available."},
+        )
+        out = json.loads(raw_out)
+        assert out["status"] == "pending_approval"
+
+        repo = PendingActionRepository(sf)
+        visible = await repo.list(status="pending", user_id="shared-storage-u-9")
+        assert len(visible) == 1
+        row = visible[0]
+        assert row["id"] == out["id"]
+        assert row["organization_id"] == shared_org
+
+        def _ok_handler(request: httpx.Request) -> httpx.Response:
+            if "oauth2.googleapis.com/token" in str(request.url):
+                return _token_ok_response()
+            if request.method == "POST" and f"/{LOC_ALPHA}/localPosts" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={"name": f"{LOC_ALPHA}/localPosts/post_shared_1", "state": "LIVE"},
+                )
+            return httpx.Response(404)
+
+        env = _live_gbp_env(workspace_id=shared_org, locations=[LOC_ALPHA])
+        adapter = GbpPostPublishAdapter(
+            client_factory=lambda: GbpClient(env=env, transport=_mock_gbp_transport(_ok_handler)),
+            env_getter=lambda: env,
+        )
+        # Transition pending -> approved first via repo, then execute adapter through real claim_gbp_execution
+        approved = await repo.decide(row["id"], approve=True, decided_by="member-u-1", user_id="shared-storage-u-9")
+        assert approved is not None
+        outcome = await adapter.execute(approved)
+        assert outcome.status == "executed"
+        assert outcome.detail["post_name"] == f"{LOC_ALPHA}/localPosts/post_shared_1"
+    finally:
+        reset_storage_context(tok_s)
+        reset_current_user(tok_u)
+        await engine.dispose()
