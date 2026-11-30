@@ -2,18 +2,25 @@
 
 Generates PNG creative assets (for Google Business Profile posts, social media,
 landing pages, or ad concepts) via OpenAI's Images API and writes the result
-directly to the active thread's ``/mnt/user-data/outputs/`` directory so
+exclusively to the active thread's ``/mnt/user-data/outputs/`` directory so
 ``present_files`` and ``view_image`` can render it inline.
+
+Daily workspace quotas are enforced atomically in shared durable storage
+(SQL ``workspace_image_quota_daily`` table when database persistence is active,
+or an ``fcntl``-locked shared JSON file fallback) so restarts and multiple
+workers cannot exceed the configured daily limit.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import fcntl
 import json
 import os
 import re
-import threading
 import uuid
+import weakref
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +29,9 @@ from urllib.parse import urlparse
 
 import httpx
 from langchain.tools import tool
+from sqlalchemy import DateTime, Integer, String, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_organization_id, resolve_runtime_user_id
@@ -32,6 +42,7 @@ _ENV_FALLBACK_IMAGE_CRED = "OPENAI_API_KEY"
 MOMO_IMAGE_MODEL_ENV = "MOMO_IMAGE_MODEL"
 MOMO_IMAGE_API_URL_ENV = "MOMO_IMAGE_API_URL"
 MOMO_IMAGE_DAILY_LIMIT_ENV = "MOMO_IMAGE_DAILY_LIMIT"
+MOMO_IMAGE_QUOTA_PATH_ENV = "MOMO_IMAGE_QUOTA_PATH"
 
 DEFAULT_IMAGE_MODEL = "gpt-image-1"
 DEFAULT_IMAGE_API_URL = "https://api.openai.com/v1/images/generations"
@@ -41,9 +52,27 @@ _ALLOWED_SIZES = frozenset({"1024x1024", "1536x1024", "1024x1536"})
 _ALLOWED_QUALITIES = frozenset({"low", "medium", "high", "auto"})
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _BEARER_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,}|sk-[\w-]{10,})", re.IGNORECASE)
+_MAX_FILENAME_LEN = 96
+_PNG_EXT = ".png"
+_MAX_STEM_LEN = _MAX_FILENAME_LEN - len(_PNG_EXT)
 
-_QUOTA_LOCK = threading.Lock()
-_DAILY_COUNTS: dict[tuple[str, str], int] = {}
+_INITIALIZED_QUOTA_BINDS: weakref.WeakSet[Any] = weakref.WeakSet()
+_QUOTA_INIT_LOCK = asyncio.Lock()
+
+
+class ImageQuotaBase(DeclarativeBase):
+    """Isolated declarative metadata for durable daily workspace image quotas."""
+
+
+class WorkspaceImageQuotaRow(ImageQuotaBase):
+    """Atomic per-workspace daily image generation usage counter."""
+
+    __tablename__ = "workspace_image_quota_daily"
+
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    usage_date: Mapped[str] = mapped_column(String(16), primary_key=True)
+    used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 def _scrub(text: str, key: str = "") -> str:
@@ -54,13 +83,17 @@ def _scrub(text: str, key: str = "") -> str:
 
 
 def _sanitize_filename(raw_name: str) -> str:
+    """Sanitize and truncate filename stem FIRST so the '.png' extension is never lost."""
     base = Path(raw_name or "generated-image.png").name
     cleaned = _SAFE_FILENAME_RE.sub("-", base).strip(".-")
-    if not cleaned:
-        cleaned = "generated-image"
-    if not cleaned.lower().endswith(".png"):
-        cleaned = f"{Path(cleaned).stem}.png"
-    return cleaned[:96]
+    if cleaned.lower().endswith(_PNG_EXT):
+        stem = cleaned[: -len(_PNG_EXT)]
+    else:
+        stem = Path(cleaned).stem if "." in cleaned else cleaned
+    stem = stem.strip(".-")[:_MAX_STEM_LEN].strip(".-")
+    if not stem:
+        stem = "generated-image"
+    return f"{stem}{_PNG_EXT}"
 
 
 def _resolve_image_cred(env: Mapping[str, str]) -> str:
@@ -80,28 +113,155 @@ def _daily_limit(env: Mapping[str, str]) -> int:
         return DEFAULT_DAILY_LIMIT
 
 
-def _reserve_quota(scope_key: str, limit: int) -> tuple[bool, int]:
-    day = datetime.now(UTC).strftime("%Y-%m-%d")
-    bucket = (scope_key, day)
-    with _QUOTA_LOCK:
-        # Evict prior days to keep memory bounded
-        stale = [k for k in _DAILY_COUNTS if k[1] != day]
-        for k in stale:
-            _DAILY_COUNTS.pop(k, None)
-        used = _DAILY_COUNTS.get(bucket, 0)
-        if used >= limit:
-            return False, used
-        _DAILY_COUNTS[bucket] = used + 1
-        return True, used + 1
+async def _ensure_quota_table(session_factory: Any) -> None:
+    bind = session_factory.kw.get("bind")
+    if bind is not None and bind in _INITIALIZED_QUOTA_BINDS:
+        return
+    async with _QUOTA_INIT_LOCK:
+        if bind is not None and bind in _INITIALIZED_QUOTA_BINDS:
+            return
+        if bind is not None:
+            async with bind.begin() as conn:
+                await conn.run_sync(ImageQuotaBase.metadata.create_all)
+            _INITIALIZED_QUOTA_BINDS.add(bind)
+            return
+        async with session_factory() as session:
+            conn = await session.connection()
+            await conn.run_sync(ImageQuotaBase.metadata.create_all)
+            await session.commit()
 
 
-def _refund_quota(scope_key: str) -> None:
+def _reserve_quota_file(quota_file: Path, scope_key: str, day: str, limit: int) -> tuple[bool, int]:
+    quota_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = quota_file.with_suffix(".lock")
+    with open(lock_file, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            data: dict[str, dict[str, int]] = {}
+            if quota_file.exists():
+                try:
+                    loaded = json.loads(quota_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            # Evict stale days
+            day_bucket = data.get(day)
+            if not isinstance(day_bucket, dict):
+                day_bucket = {}
+            used = int(day_bucket.get(scope_key, 0) or 0)
+            if used >= limit:
+                return False, used
+            day_bucket[scope_key] = used + 1
+            new_state = {day: day_bucket}
+            tmp = quota_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(new_state), encoding="utf-8")
+            os.replace(tmp, quota_file)
+            return True, used + 1
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _refund_quota_file(quota_file: Path, scope_key: str, day: str) -> None:
+    if not quota_file.exists():
+        return
+    lock_file = quota_file.with_suffix(".lock")
+    with open(lock_file, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            try:
+                loaded = json.loads(quota_file.read_text(encoding="utf-8"))
+            except Exception:
+                return
+            if not isinstance(loaded, dict):
+                return
+            day_bucket = loaded.get(day)
+            if not isinstance(day_bucket, dict):
+                return
+            used = int(day_bucket.get(scope_key, 0) or 0)
+            if used > 0:
+                day_bucket[scope_key] = used - 1
+                tmp = quota_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps({day: day_bucket}), encoding="utf-8")
+                os.replace(tmp, quota_file)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+def _fallback_quota_path(out_dir: Path, env: Mapping[str, str]) -> Path:
+    explicit = (env.get(MOMO_IMAGE_QUOTA_PATH_ENV) or "").strip()
+    if explicit:
+        return Path(explicit).resolve()
+    return (out_dir.parent / ".image-quota-daily.json").resolve()
+
+
+async def _reserve_quota_durable(scope_key: str, limit: int, out_dir: Path, env: Mapping[str, str]) -> tuple[bool, int, str]:
     day = datetime.now(UTC).strftime("%Y-%m-%d")
-    bucket = (scope_key, day)
-    with _QUOTA_LOCK:
-        used = _DAILY_COUNTS.get(bucket, 0)
-        if used > 0:
-            _DAILY_COUNTS[bucket] = used - 1
+    now = datetime.now(UTC)
+    from deerflow.persistence.engine import get_session_factory
+
+    factory = get_session_factory()
+    if factory is None:
+        ok, used = await asyncio.to_thread(_reserve_quota_file, _fallback_quota_path(out_dir, env), scope_key, day, limit)
+        return ok, used, day
+
+    await _ensure_quota_table(factory)
+    for _attempt in range(3):
+        try:
+            async with factory() as session, session.begin():
+                row = (
+                    await session.execute(
+                        select(WorkspaceImageQuotaRow)
+                        .where(
+                            WorkspaceImageQuotaRow.workspace_id == scope_key,
+                            WorkspaceImageQuotaRow.usage_date == day,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    row = WorkspaceImageQuotaRow(
+                        workspace_id=scope_key,
+                        usage_date=day,
+                        used_count=1,
+                        updated_at=now,
+                    )
+                    session.add(row)
+                    return True, 1, day
+                if row.used_count >= limit:
+                    return False, row.used_count, day
+                row.used_count += 1
+                row.updated_at = now
+                return True, row.used_count, day
+        except IntegrityError:
+            # Concurrent first insert for this (workspace_id, day); retry under row lock.
+            continue
+    return False, limit, day
+
+
+async def _refund_quota_durable(scope_key: str, day: str, out_dir: Path, env: Mapping[str, str]) -> None:
+    now = datetime.now(UTC)
+    from deerflow.persistence.engine import get_session_factory
+
+    factory = get_session_factory()
+    if factory is None:
+        await asyncio.to_thread(_refund_quota_file, _fallback_quota_path(out_dir, env), scope_key, day)
+        return
+    await _ensure_quota_table(factory)
+    async with factory() as session, session.begin():
+        row = (
+            await session.execute(
+                select(WorkspaceImageQuotaRow)
+                .where(
+                    WorkspaceImageQuotaRow.workspace_id == scope_key,
+                    WorkspaceImageQuotaRow.usage_date == day,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is not None and row.used_count > 0:
+            row.used_count -= 1
+            row.updated_at = now
 
 
 def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes) -> tuple[str, Path]:
@@ -220,7 +380,8 @@ async def generate_image(
 ) -> str:
     """Generate a custom PNG image for social posts, GBP posts, ads, or web pages.
 
-    Saves the image directly into ``/mnt/user-data/outputs/<filename>``. After calling
+    Saves the image exclusively into ``/mnt/user-data/outputs/<filename>`` (allocating
+    a unique suffix on collision so existing files are never overwritten). After calling
     this tool, call ``present_files`` with the returned ``virtual_path`` so the user
     can preview and download the image in chat.
 
@@ -252,7 +413,7 @@ async def generate_image(
 
     ws_id = resolve_organization_id() or user_id
     limit = _daily_limit(os.environ)
-    allowed, used = _reserve_quota(ws_id, limit)
+    allowed, used, quota_day = await _reserve_quota_durable(ws_id, limit, out_dir, os.environ)
     if not allowed:
         return json.dumps({"ok": False, "error": f"Workspace daily image generation limit reached ({limit}/day)."})
 
@@ -264,14 +425,14 @@ async def generate_image(
             env=os.environ,
         )
     except Exception as exc:
-        _refund_quota(ws_id)
+        await _refund_quota_durable(ws_id, quota_day, out_dir, os.environ)
         return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
 
     safe_name = _sanitize_filename(filename)
     try:
         final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes)
     except (ValueError, OSError):
-        _refund_quota(ws_id)
+        await _refund_quota_durable(ws_id, quota_day, out_dir, os.environ)
         return json.dumps({"ok": False, "error": "Invalid output filename."})
 
     virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{final_name}"

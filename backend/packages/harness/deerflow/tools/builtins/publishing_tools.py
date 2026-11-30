@@ -372,7 +372,7 @@ async def gbp_get_performance(runtime: Runtime, location_name: str = "", days: i
 
 
 async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
-    """Return True if the active caller is an external client contact (fail-closed guard)."""
+    """Return True if the caller is a client contact or non-client status cannot be verified (fail closed)."""
     from deerflow.runtime.user_context import get_current_user, get_storage_context
 
     current = get_current_user()
@@ -391,7 +391,7 @@ async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
         or str(context.get("actor_user_id") or context.get("user_id") or "")
     ).strip()
     if not actor_uid or not ws_id:
-        return False
+        return True
 
     try:
         from sqlalchemy import select
@@ -401,7 +401,8 @@ async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
 
         factory = get_session_factory()
         if factory is None:
-            return False
+            # Fail closed when assignment DB is unavailable so client contacts cannot bypass authorization.
+            return True
         async with factory() as session:
             found = await session.scalar(
                 select(ClientAssignmentRow.client_id)
@@ -414,7 +415,8 @@ async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
             )
             return found is not None
     except Exception:
-        return False
+        # Fail closed on any assignment-lookup failure.
+        return True
 
 
 @tool(parse_docstring=True)

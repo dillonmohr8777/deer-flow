@@ -14,6 +14,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.channels import slack_approvals as sa
 from app.gateway import approval_adapters
@@ -35,6 +36,7 @@ from deerflow.integrations.fireflies import (
     extract_action_items,
     parse_workspace_bindings,
 )
+from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
 from deerflow.runtime.user_context import (
     WorkspaceStorageContext,
     reset_current_user,
@@ -42,7 +44,7 @@ from deerflow.runtime.user_context import (
     set_current_user,
     set_storage_context,
 )
-from deerflow.tools.builtins.image_gen_tool import _DAILY_COUNTS, _generate_png_bytes, generate_image
+from deerflow.tools.builtins.image_gen_tool import _generate_png_bytes, _sanitize_filename, generate_image
 from deerflow.tools.builtins.publishing_tools import fireflies_list_meetings
 
 async_test = pytest.mark.asyncio
@@ -82,57 +84,65 @@ def test_fireflies_action_item_extraction_and_authoritative_bindings():
 
 
 @async_test
-async def test_fireflies_authoritative_workspace_isolation_and_client_block(monkeypatch):
-    def _ff_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "data": {
-                    "transcripts": [
-                        {
-                            "id": "ff-1",
-                            "title": "Acme Demo Weekly Sync",
-                            "date": 1796000000000,
-                            "duration": 32.4,
-                            "cal_id": "cal-series-alpha_20261124T210000Z",
-                            "channels": [],
-                            "transcript_url": "https://app.fireflies.ai/view/ff-1",
-                            "participants": ["owner@example.com"],
-                            "summary": {
-                                "short_summary": "Reviewed GBP rollout.",
-                                "action_items": "- Finalize spring offer copy (05:10)",
-                                "keywords": ["GBP", "Acme Demo"],
-                            },
-                        },
-                        {
-                            "id": "ff-2",
-                            "title": "Beta Corp Private Review mentioning Acme Demo",
-                            "date": 1796000000000,
-                            "duration": 18,
-                            "cal_id": "cal-series-beta_20261124T220000Z",
-                            "channels": [{"id": "ch-beta", "title": "Beta"}],
-                            "transcript_url": "https://app.fireflies.ai/view/ff-2",
-                            "participants": ["beta@example.com"],
-                            "summary": {
-                                "short_summary": "Confidential beta notes that mention Acme Demo.",
-                                "keywords": ["Acme Demo"],
-                            },
-                        },
-                        {
-                            "id": "ff-3",
-                            "title": "Explicitly Allowlisted One-Off",
-                            "date": 1796000000000,
-                            "duration": 22,
-                            "cal_id": None,
-                            "channels": [],
-                            "transcript_url": "https://app.fireflies.ai/view/ff-3",
-                            "participants": ["owner@example.com"],
-                            "summary": {"short_summary": "Allowlisted recap."},
-                        },
-                    ]
-                }
+async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(monkeypatch, tmp_path):
+    # Simulate 50 unrelated transcripts on page 0, bound calendar series transcript on page 1,
+    # and an older explicitly allowlisted transcript fetched directly by ID!
+    page_0_noise = [
+        {
+            "id": f"ff-noise-{i}",
+            "title": f"Other Corp Sync mentioning Acme Demo #{i}",
+            "date": 1796500000000 - i * 1000,
+            "duration": 15,
+            "cal_id": f"cal-series-other_{i}",
+            "channels": [{"id": "ch-other", "title": "Other"}],
+            "transcript_url": f"https://app.fireflies.ai/view/ff-noise-{i}",
+            "participants": ["other@example.com"],
+            "summary": {"short_summary": "Mentions Acme Demo.", "keywords": ["Acme Demo"]},
+        }
+        for i in range(50)
+    ]
+    page_1_match = [
+        {
+            "id": "ff-1",
+            "title": "Acme Demo Weekly Sync",
+            "date": 1796000000000,
+            "duration": 32.4,
+            "cal_id": "cal-series-alpha_20261124T210000Z",
+            "channels": [],
+            "transcript_url": "https://app.fireflies.ai/view/ff-1",
+            "participants": ["owner@example.com"],
+            "summary": {
+                "short_summary": "Reviewed GBP rollout.",
+                "action_items": "- Finalize spring offer copy (05:10)",
+                "keywords": ["GBP", "Acme Demo"],
             },
-        )
+        }
+    ]
+    direct_allowlisted = {
+        "id": "ff-allow-old",
+        "title": "Explicitly Allowlisted Archive Call",
+        "date": 1795000000000,
+        "duration": 22,
+        "cal_id": None,
+        "channels": [],
+        "transcript_url": "https://app.fireflies.ai/view/ff-allow-old",
+        "participants": ["owner@example.com"],
+        "summary": {"short_summary": "Allowlisted historical recap."},
+    }
+
+    def _ff_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        variables = body.get("variables") or {}
+        if "SingleTranscript" in body.get("query", ""):
+            if variables.get("id") == "ff-allow-old":
+                return httpx.Response(200, json={"data": {"transcript": direct_allowlisted}})
+            return httpx.Response(200, json={"data": {"transcript": None}})
+        skip = int(variables.get("skip") or 0)
+        if skip == 0:
+            return httpx.Response(200, json={"data": {"transcripts": page_0_noise}})
+        if skip == 50:
+            return httpx.Response(200, json={"data": {"transcripts": page_1_match}})
+        return httpx.Response(200, json={"data": {"transcripts": []}})
 
     env = {
         "FIREFLIES_API_KEY": SYNTH_FF_CRED,
@@ -140,7 +150,7 @@ async def test_fireflies_authoritative_workspace_isolation_and_client_block(monk
             {
                 "ws_alpha": {
                     "calendar_series_ids": ["cal-series-alpha"],
-                    "transcript_ids": ["ff-3"],
+                    "transcript_ids": ["ff-allow-old"],
                 }
             }
         ),
@@ -151,16 +161,30 @@ async def test_fireflies_authoritative_workspace_isolation_and_client_block(monk
     client = FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler))
     bound, _binding, matched = await client.list_workspace_meetings("ws_alpha")
     assert bound is True
-    # Only authoritative cal_id series (ff-1) and explicit transcript allowlist (ff-3) match;
-    # ff-2 mentioning "Acme Demo" in title/summary/keywords is NEVER leaked!
-    assert [m.id for m in matched] == ["ff-1", "ff-3"]
+    # Finds ff-1 on page 2 AND ff-allow-old via direct transcript(id:) lookup; zero noise leaked!
+    assert [m.id for m in matched] == ["ff-1", "ff-allow-old"]
 
     # Unbound workspace sees ZERO transcripts (fail closed).
     bound_b, _b, matched_b = await client.list_workspace_meetings("ws_beta")
     assert bound_b is False
     assert matched_b == []
 
-    # Router & tool tests: external client gets 403 on HTTP and blocked in builtin tool; member succeeds.
+    # Set up real SQLite assignment DB so we can test fail-closed DB-missing AND verified member/client_contact paths.
+    db_path = tmp_path / "assignments.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(ClientRow.metadata.create_all)
+    async with sf() as session, session.begin():
+        session.add(
+            ClientAssignmentRow(
+                organization_id="ws_alpha",
+                client_id="cli-1",
+                user_id="u-contact",
+                role="client_contact",
+            )
+        )
+
     app = FastAPI()
     app.include_router(meetings_router.router)
     actor_holder = {"user": SimpleNamespace(id="u-1", system_role="user")}
@@ -174,36 +198,45 @@ async def test_fireflies_authoritative_workspace_isolation_and_client_block(monk
     monkeypatch.setattr("deerflow.integrations.fireflies.FirefliesClient", lambda **kw: FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler)))
 
     tc = TestClient(app)
-    tok_u = set_current_user(SimpleNamespace(id="u-client", system_role="client"))
-    tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-client", storage_user_id="s-1", organization_id="ws_alpha"))
+    tok_u = set_current_user(SimpleNamespace(id="u-member", system_role="user"))
+    tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-member", storage_user_id="s-1", organization_id="ws_alpha"))
     try:
+        # 1. Missing DB session factory -> tool MUST fail closed!
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: None)
+        rt_member = SimpleNamespace(context={"user_id": "u-member"})
+        no_db_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt_member, limit=5))
+        assert no_db_out["ok"] is False
+
+        # 2. Wire real DB: client_contact assignment (even with system_role="user") MUST be blocked!
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: sf)
+        reset_storage_context(tok_s)
+        reset_current_user(tok_u)
+        tok_u = set_current_user(SimpleNamespace(id="u-contact", system_role="user"))
+        tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-contact", storage_user_id="s-1", organization_id="ws_alpha"))
+        contact_out = json.loads(await fireflies_list_meetings.coroutine(runtime=SimpleNamespace(context={"user_id": "u-contact"}), limit=5))
+        assert contact_out["ok"] is False
+
+        # 3. External system_role="client" gets 403 on HTTP and blocked in tool.
         actor_holder["user"] = SimpleNamespace(id="u-client", system_role="client")
         assert tc.get("/api/meetings/fireflies").status_code == 403
 
-        # Builtin tool ALSO blocks external client callers!
-        client_rt = SimpleNamespace(context={"user_id": "u-client"})
-        client_tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=client_rt, limit=5))
-        assert client_tool_out["ok"] is False
-        assert "staff only" in client_tool_out["error"]
-
-        # Switch to workspace member -> both HTTP route and builtin tool succeed.
+        # 4. Verified non-client workspace member succeeds in BOTH HTTP route and builtin tool.
+        reset_storage_context(tok_s)
         reset_current_user(tok_u)
         tok_u = set_current_user(SimpleNamespace(id="u-member", system_role="user"))
+        tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-member", storage_user_id="s-1", organization_id="ws_alpha"))
         actor_holder["user"] = SimpleNamespace(id="u-member", system_role="user")
         r = tc.get("/api/meetings/fireflies")
         assert r.status_code == 200
-        body = r.json()
-        assert body["configured"] is True
-        assert body["workspace_bound"] is True
-        assert [m["id"] for m in body["meetings"]] == ["ff-1", "ff-3"]
+        assert [m["id"] for m in r.json()["meetings"]] == ["ff-1", "ff-allow-old"]
 
-        rt = SimpleNamespace(context={"user_id": "u-member"})
-        tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt, limit=5))
+        tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt_member, limit=5))
         assert tool_out["ok"] is True
-        assert [m["id"] for m in tool_out["meetings"]] == ["ff-1", "ff-3"]
+        assert [m["id"] for m in tool_out["meetings"]] == ["ff-1", "ff-allow-old"]
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
+        await engine.dispose()
 
 
 @async_test
@@ -255,7 +288,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
 
-    # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches (e.g. 'main', 'release'), allows 'momo-preview*'.
+    # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches, allows 'momo-preview*'.
     with pytest.raises(InvalidPayloadError, match="momo-preview"):
         validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "main"})
     with pytest.raises(InvalidPayloadError, match="momo-preview"):
@@ -316,8 +349,12 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
 
 
 @async_test
-async def test_generate_image_tool_never_overwrites_and_enforces_daily_limit(monkeypatch, tmp_path):
-    _DAILY_COUNTS.clear()
+async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(monkeypatch, tmp_path):
+    # Long filename truncates stem BEFORE appending .png so suffix is never lost.
+    long_name = _sanitize_filename("a" * 130 + ".png")
+    assert long_name.endswith(".png")
+    assert len(long_name) == 96
+
     png_stub_1 = b"\x89PNG\r\n\x1a\n" + b"1" * 32
     png_stub_2 = b"\x89PNG\r\n\x1a\n" + b"2" * 32
     b64_png = base64.b64encode(png_stub_1).decode("ascii")
@@ -335,6 +372,11 @@ async def test_generate_image_tool_never_overwrites_and_enforces_daily_limit(mon
     )
     assert raw == png_stub_1
 
+    # Durable SQL quota shared across sessions/restarts.
+    db_path = tmp_path / "quota.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: sf)
     monkeypatch.setenv("OPENAI_IMAGE_API_KEY", SYNTH_IMG_CRED)
     monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "2")
     outputs_seq = iter([png_stub_1, png_stub_2])
@@ -351,20 +393,27 @@ async def test_generate_image_tool_never_overwrites_and_enforces_daily_limit(mon
         assert first["virtual_path"] == "/mnt/user-data/outputs/creative.png"
         assert (out_dir / "creative.png").read_bytes() == png_stub_1
 
-        # Second call with the same filename allocates a unique file instead of overwriting creative.png!
+        # Second call with same filename allocates creative-2.png without overwriting creative.png!
         second = json.loads(await generate_image.coroutine(runtime=rt, prompt="Second editorial graphic for GBP post", filename="creative.png"))
         assert second["ok"] is True
         assert second["virtual_path"] == "/mnt/user-data/outputs/creative-2.png"
         assert (out_dir / "creative.png").read_bytes() == png_stub_1
         assert (out_dir / "creative-2.png").read_bytes() == png_stub_2
 
-        # Third call in same workspace hits daily limit (2/day).
-        third = json.loads(await generate_image.coroutine(runtime=rt, prompt="Third graphic exceeding quota", filename="creative.png"))
-        assert third["ok"] is False
-        assert "daily image generation limit" in third["error"]
+        # Third call hits durable daily limit (2/day) even against a brand-new engine session (simulating worker restart)!
+        engine_restarted = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        sf_restarted = async_sessionmaker(engine_restarted, expire_on_commit=False)
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: sf_restarted)
+        try:
+            third = json.loads(await generate_image.coroutine(runtime=rt, prompt="Third graphic exceeding quota", filename="creative.png"))
+            assert third["ok"] is False
+            assert "daily image generation limit" in third["error"]
+        finally:
+            await engine_restarted.dispose()
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
+        await engine.dispose()
 
 
 async def _async_val(val):

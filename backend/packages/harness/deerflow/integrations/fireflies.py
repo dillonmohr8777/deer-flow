@@ -36,8 +36,8 @@ DEFAULT_FIREFLIES_URL = "https://api.fireflies.ai/graphql"
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
 _TRANSCRIPTS_QUERY = """
-query RecentTranscripts($limit: Int) {
-  transcripts(limit: $limit) {
+query RecentTranscripts($limit: Int, $skip: Int) {
+  transcripts(limit: $limit, skip: $skip) {
     id
     title
     date
@@ -58,6 +58,33 @@ query RecentTranscripts($limit: Int) {
   }
 }
 """
+
+_SINGLE_TRANSCRIPT_QUERY = """
+query SingleTranscript($id: String!) {
+  transcript(id: $id) {
+    id
+    title
+    date
+    duration
+    transcript_url
+    cal_id
+    channels {
+      id
+      title
+    }
+    participants
+    summary {
+      short_summary
+      overview
+      action_items
+      keywords
+    }
+  }
+}
+"""
+
+DEFAULT_PAGE_SIZE = 50
+MAX_PAGINATION_PAGES = 8
 
 _BEARER_SCRUB_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,})", re.IGNORECASE)
 
@@ -289,10 +316,52 @@ class FirefliesClient:
             kw["transport"] = self._transport
         return kw
 
-    async def list_recent_meetings(self, *, limit: int = 25) -> list[FirefliesMeeting]:
+    @staticmethod
+    def _parse_meeting_item(item: Any) -> FirefliesMeeting | None:
+        if not isinstance(item, dict):
+            return None
+        mid = str(item.get("id") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not mid or not title:
+            return None
+        raw_dur = item.get("duration")
+        dur_min: int | None = None
+        if isinstance(raw_dur, (int, float)) and raw_dur >= 0:
+            dur_min = int(round(float(raw_dur)))
+        raw_url = str(item.get("transcript_url") or "").strip()
+        safe_url = raw_url if raw_url.startswith("https://") else None
+        raw_participants = item.get("participants") or []
+        participants = tuple(str(p).strip() for p in raw_participants if isinstance(p, str) and p.strip())
+        summary = item.get("summary") if isinstance(item.get("summary"), dict) else {}
+        short_summary = str(summary.get("short_summary") or summary.get("overview") or "").strip()[:1200]
+        action_items = tuple(extract_action_items(summary.get("action_items")))
+        raw_kw = summary.get("keywords") or []
+        keywords = tuple(str(k).strip() for k in raw_kw if isinstance(k, str) and k.strip())
+        raw_cal = item.get("cal_id")
+        cal_id = str(raw_cal).strip() if isinstance(raw_cal, str) and raw_cal.strip() else None
+        raw_channels = item.get("channels") or []
+        channel_ids = tuple(
+            str(ch.get("id")).strip()
+            for ch in raw_channels
+            if isinstance(ch, dict) and isinstance(ch.get("id"), str) and ch.get("id").strip()
+        )
+        return FirefliesMeeting(
+            id=mid,
+            title=title,
+            date_iso=_iso_from_fireflies_date(item.get("date")),
+            duration_minutes=dur_min,
+            transcript_url=safe_url,
+            participants=participants,
+            short_summary=short_summary,
+            action_items=action_items,
+            keywords=keywords,
+            cal_id=cal_id,
+            channel_ids=channel_ids,
+        )
+
+    async def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         if not self._cred:
             raise FirefliesNotConfiguredError("FIREFLIES_API_KEY is not configured")
-        clamped = max(1, min(50, int(limit)))
         headers = {
             "Authorization": f"Bearer {self._cred}",
             "Content-Type": "application/json",
@@ -303,7 +372,7 @@ class FirefliesClient:
                 resp = await client.post(
                     self._endpoint,
                     headers=headers,
-                    json={"query": _TRANSCRIPTS_QUERY, "variables": {"limit": clamped}},
+                    json={"query": query, "variables": variables},
                 )
         except httpx.TimeoutException as exc:
             raise FirefliesError("Timed out querying Fireflies API") from exc
@@ -324,53 +393,27 @@ class FirefliesClient:
         if isinstance(errors, list) and errors:
             first_msg = str((errors[0] or {}).get("message") or "GraphQL error") if isinstance(errors[0], dict) else str(errors[0])
             raise FirefliesError(scrub_fireflies_secret(f"Fireflies GraphQL error: {first_msg}", self._cred))
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
 
-        raw_list = ((payload.get("data") or {}).get("transcripts")) or []
+    async def list_recent_meetings(self, *, limit: int = DEFAULT_PAGE_SIZE, skip: int = 0) -> list[FirefliesMeeting]:
+        clamped = max(1, min(DEFAULT_PAGE_SIZE, int(limit)))
+        offset = max(0, int(skip))
+        data = await self._graphql(_TRANSCRIPTS_QUERY, {"limit": clamped, "skip": offset})
+        raw_list = data.get("transcripts") or []
         meetings: list[FirefliesMeeting] = []
         for item in raw_list:
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or "").strip()
-            title = str(item.get("title") or "").strip()
-            if not mid or not title:
-                continue
-            raw_dur = item.get("duration")
-            dur_min: int | None = None
-            if isinstance(raw_dur, (int, float)) and raw_dur >= 0:
-                dur_min = int(round(float(raw_dur)))
-            raw_url = str(item.get("transcript_url") or "").strip()
-            safe_url = raw_url if raw_url.startswith("https://") else None
-            raw_participants = item.get("participants") or []
-            participants = tuple(str(p).strip() for p in raw_participants if isinstance(p, str) and p.strip())
-            summary = item.get("summary") if isinstance(item.get("summary"), dict) else {}
-            short_summary = str(summary.get("short_summary") or summary.get("overview") or "").strip()[:1200]
-            action_items = tuple(extract_action_items(summary.get("action_items")))
-            raw_kw = summary.get("keywords") or []
-            keywords = tuple(str(k).strip() for k in raw_kw if isinstance(k, str) and k.strip())
-            raw_cal = item.get("cal_id")
-            cal_id = str(raw_cal).strip() if isinstance(raw_cal, str) and raw_cal.strip() else None
-            raw_channels = item.get("channels") or []
-            channel_ids = tuple(
-                str(ch.get("id")).strip()
-                for ch in raw_channels
-                if isinstance(ch, dict) and isinstance(ch.get("id"), str) and ch.get("id").strip()
-            )
-            meetings.append(
-                FirefliesMeeting(
-                    id=mid,
-                    title=title,
-                    date_iso=_iso_from_fireflies_date(item.get("date")),
-                    duration_minutes=dur_min,
-                    transcript_url=safe_url,
-                    participants=participants,
-                    short_summary=short_summary,
-                    action_items=action_items,
-                    keywords=keywords,
-                    cal_id=cal_id,
-                    channel_ids=channel_ids,
-                )
-            )
+            parsed = self._parse_meeting_item(item)
+            if parsed is not None:
+                meetings.append(parsed)
         return meetings
+
+    async def get_transcript(self, transcript_id: str) -> FirefliesMeeting | None:
+        tid = (transcript_id or "").strip()
+        if not tid:
+            return None
+        data = await self._graphql(_SINGLE_TRANSCRIPT_QUERY, {"id": tid})
+        return self._parse_meeting_item(data.get("transcript"))
 
     async def list_workspace_meetings(
         self,
@@ -378,12 +421,47 @@ class FirefliesClient:
         *,
         env: Mapping[str, str] | None = None,
         limit: int = 12,
+        max_pages: int = MAX_PAGINATION_PAGES,
     ) -> tuple[bool, WorkspaceFirefliesBinding | None, list[FirefliesMeeting]]:
-        """Return ``(workspace_bound, binding, matched_meetings)`` strictly scoped to ``workspace_id``."""
+        """Return ``(workspace_bound, binding, matched_meetings)`` strictly scoped to ``workspace_id``.
+
+        Paginates Fireflies transcripts for channel/calendar-series bindings and fetches
+        explicitly allowlisted ``transcript_ids`` directly so bound calls never vanish
+        behind unrelated meetings in other workspaces.
+        """
         bindings = parse_workspace_bindings(self._env if env is None else env)
         binding = bindings.get(workspace_id.strip())
         if binding is None or binding.is_empty:
             return False, None, []
-        recent = await self.list_recent_meetings(limit=50)
-        matched = [m for m in recent if matches_workspace_binding(m, binding)][: max(1, min(25, limit))]
-        return True, binding, matched
+
+        target_limit = max(1, min(25, int(limit)))
+        matched_by_id: dict[str, FirefliesMeeting] = {}
+
+        # 1. Paginate recent transcripts when channel_ids or calendar_series_ids are bound.
+        if binding.channel_ids or binding.calendar_series_ids:
+            pages = max(1, min(MAX_PAGINATION_PAGES, int(max_pages)))
+            for page_idx in range(pages):
+                batch = await self.list_recent_meetings(limit=DEFAULT_PAGE_SIZE, skip=page_idx * DEFAULT_PAGE_SIZE)
+                for m in batch:
+                    if matches_workspace_binding(m, binding):
+                        matched_by_id[m.id] = m
+                if len(matched_by_id) >= target_limit or len(batch) < DEFAULT_PAGE_SIZE:
+                    break
+
+        # 2. Fetch any explicitly allowlisted transcript_ids directly if not already loaded.
+        for tid in binding.transcript_ids:
+            if tid in matched_by_id:
+                continue
+            try:
+                direct = await self.get_transcript(tid)
+            except FirefliesError:
+                continue
+            if direct is not None and matches_workspace_binding(direct, binding):
+                matched_by_id[direct.id] = direct
+
+        ordered = sorted(
+            matched_by_id.values(),
+            key=lambda m: (m.date_iso or "", m.id),
+            reverse=True,
+        )[:target_limit]
+        return True, binding, ordered
