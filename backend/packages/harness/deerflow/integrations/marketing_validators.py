@@ -18,7 +18,6 @@ PREVIEW_BRANCH_DEFAULT = "momo-preview"
 PREVIEW_BRANCH_PREFIX = "momo-preview-"
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-_PAGE_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,120}$")
 
 MAX_SITE_HTML_BYTES = 512 * 1024
 MAX_WP_CONTENT_BYTES = 256 * 1024
@@ -61,8 +60,11 @@ def validate_site_preview_payload(target: str, payload: dict[str, Any]) -> None:
         if not isinstance(page_path, str):
             raise InvalidPayloadError("site_preview_deploy payload.page_path must be a string")
         cleaned_path = page_path.strip().strip("/")
-        if cleaned_path and (not _PAGE_PATH_RE.fullmatch(cleaned_path) or ".." in cleaned_path):
-            raise InvalidPayloadError("site_preview_deploy payload.page_path must be a safe lowercase path segment")
+        if cleaned_path and cleaned_path != "index.html":
+            raise InvalidPayloadError(
+                "site_preview_deploy deploys a standalone single-page root preview (/index.html); "
+                "use a distinct preview branch (momo-preview-<slug>) instead of page_path so sibling previews are not replaced"
+            )
     branch = payload.get("branch")
     if branch is not None:
         if not isinstance(branch, str) or not is_allowed_preview_branch(branch):

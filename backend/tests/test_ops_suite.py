@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from types import SimpleNamespace
 
 import httpx
@@ -233,6 +234,15 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
         tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt_member, limit=5))
         assert tool_out["ok"] is True
         assert [m["id"] for m in tool_out["meetings"]] == ["ff-1", "ff-allow-old"]
+
+        # 5. Invalid FIREFLIES_API_URL returns 200 reachable=False instead of HTTP 500.
+        monkeypatch.setenv("FIREFLIES_API_URL", "http://insecure.example.com/graphql")
+        monkeypatch.setattr(meetings_router, "_get_fireflies_client", lambda: FirefliesClient(env=os.environ))
+        bad_url_resp = tc.get("/api/meetings/fireflies")
+        assert bad_url_resp.status_code == 200
+        assert bad_url_resp.json()["configured"] is True
+        assert bad_url_resp.json()["reachable"] is False
+        assert bad_url_resp.json()["error"]
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
@@ -315,11 +325,13 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
 
-    # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches, allows 'momo-preview*'.
+    # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches and subpaths, allows standalone root preview on 'momo-preview*'.
     with pytest.raises(InvalidPayloadError, match="momo-preview"):
         validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "main"})
     with pytest.raises(InvalidPayloadError, match="momo-preview"):
         validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "release"})
+    with pytest.raises(InvalidPayloadError, match="single-page root preview"):
+        validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "page_path": "spring"})
 
     def _cf_ok(req: httpx.Request) -> httpx.Response:
         if req.method == "GET" and req.url.path.endswith("/pages/projects/demo-hub"):
@@ -333,11 +345,11 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": ["demo-hub"]}),
     }
     cf_res = await SitePreviewDeployAdapter(env_getter=lambda: cf_env, transport=httpx.MockTransport(_cf_ok)).execute(
-        {"id": "s1", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Acme preview page</body></html>", "page_path": "spring"}}
+        {"id": "s1", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Acme preview page</body></html>"}}
     )
     assert cf_res.status == "executed"
     assert cf_res.detail["branch"] == "momo-preview"
-    assert cf_res.detail["preview_url"] == "https://momo-preview.demo-hub.pages.dev/spring/"
+    assert cf_res.detail["preview_url"] == "https://momo-preview.demo-hub.pages.dev"
 
     # Even when workspace binding omits production_branch, live GET check blocks if project's production_branch == 'momo-preview'!
     def _cf_prod_is_preview(req: httpx.Request) -> httpx.Response:
@@ -397,7 +409,8 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         {"id": "a3", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"campaign_name": "Philly AI", "daily_budget_usd": 50, "headlines": ["Local AI Marketing"]}}
     )
     assert ok_ads.status == "approved"
-    assert ok_ads.detail["state"] == "dry_run"
+    assert ok_ads.detail["state"] == "ready_to_send"
+    assert ok_ads.detail["policy_validated"] is True
     assert ok_ads.detail["status"] == "PAUSED"
 
     # Legacy descriptive ad_change target preserves manual ready_to_send workflow even when GOOGLE_ADS_WORKSPACE_CUSTOMERS is set.

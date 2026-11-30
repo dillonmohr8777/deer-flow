@@ -337,7 +337,6 @@ class SitePreviewDeployAdapter:
         pinned_preview_branch = proj_cfg.get("preview_branch") or ""
         configured_prod_branch = proj_cfg.get("production_branch") or ""
         branch = str(payload.get("branch") or pinned_preview_branch or PREVIEW_BRANCH_DEFAULT).strip().lower()
-        page_path = str(payload.get("page_path") or "").strip().strip("/")
         html_bytes = str(payload["html"]).encode("utf-8")
         content_sha = hashlib.sha256(html_bytes).hexdigest()[:16]
         dry_run = _env_dry_run(env, CF_PAGES_DRY_RUN_ENV, default=True) or bool(payload.get("dry_run"))
@@ -346,7 +345,7 @@ class SitePreviewDeployAdapter:
             "action_id": action_id,
             "project": target,
             "branch": branch,
-            "page_path": page_path or "index.html",
+            "page_path": "index.html",
             "html_bytes": len(html_bytes),
             "content_sha": content_sha,
             "dry_run": dry_run,
@@ -404,7 +403,7 @@ class SitePreviewDeployAdapter:
         except InvalidPayloadError as exc:
             return AdapterOutcome("failed", {**base_receipt, "state": "config_error"}, error=str(exc))
 
-        manifest_path = f"/{page_path}/index.html" if page_path else "/index.html"
+        manifest_path = "/index.html"
         file_hash = hashlib.md5(html_bytes).hexdigest()  # noqa: S324 - Cloudflare Pages manifest requires MD5/SHA key
         manifest = json.dumps({manifest_path: file_hash})
         project_url = f"{api_base}/accounts/{account_id}/pages/projects/{target}"
@@ -479,7 +478,7 @@ class SitePreviewDeployAdapter:
             deploy_id = str((result_obj or {}).get("id") or "").strip()
         except Exception:
             deploy_url, deploy_id = "", ""
-        preview_url = f"{deploy_url.rstrip('/')}/{page_path}/" if deploy_url and page_path else deploy_url
+        preview_url = deploy_url
         return AdapterOutcome("executed", {**base_receipt, "state": "published", "deployment_id": deploy_id, "preview_url": preview_url, "http_status": resp.status_code})
 
 
@@ -681,9 +680,9 @@ class GoogleAdsDraftAdapter:
             "operation": str(payload.get("operation") or "draft_campaign"),
             "campaign_name": str(payload.get("campaign_name") or "").strip()[:120],
             "daily_budget_usd": budget,
-            "dry_run": True,
-            "state": "dry_run",
-            "note": "Validated against Google Ads policy & budget caps as a PAUSED draft (GOOGLE_ADS_DRY_RUN=true).",
+            "policy_validated": True,
+            "state": "ready_to_send",
+            "note": "Validated against Google Ads policy & budget caps as a PAUSED draft. Apply manually in Google Ads (automatic Ads writes are disabled).",
             "timestamp_utc": datetime.now(UTC).isoformat(),
         }
         return AdapterOutcome("approved", receipt)

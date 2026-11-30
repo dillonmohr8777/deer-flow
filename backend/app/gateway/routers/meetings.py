@@ -74,7 +74,17 @@ async def get_fireflies_meetings(
     if not ws_id:
         raise HTTPException(400, "No active workspace selected")
 
-    client = _get_fireflies_client()
+    raw_cred = (os.environ.get("FIREFLIES_API_KEY") or "").strip()
+    try:
+        client = _get_fireflies_client()
+    except FirefliesError as exc:
+        return FirefliesMeetingsResponse(
+            workspace_id=ws_id,
+            configured=bool(raw_cred),
+            reachable=False,
+            workspace_bound=False,
+            error=scrub_fireflies_secret(str(exc), raw_cred),
+        )
     cred = client.cred_for_scrubbing
 
     try:
