@@ -35,9 +35,9 @@ export const CREATE_SOMETHING_CARDS: readonly CreateSomethingCard[] = [
     title: "Draft Weekly GBP & Social Pack",
     category: "Content",
     outcome:
-      "Create one Google Business Profile update plus a week of ready-to-approve social posts.",
+      "Check connected GBP & Buffer channels, write policy-safe drafts, and queue them for approval.",
     prompt:
-      "Draft a weekly content pack for my business: 1 Google Business Profile update with a clear offer or helpful tip, plus 3 social media posts (with hook, caption, and visual idea for each) ready for my review before publishing.",
+      "Check my connected Google Business Profile locations (gbp_list_locations) and Buffer channels (buffer_list_channels), then draft a weekly content pack for my business: 1 Google Business Profile update (no phone numbers, emails, or URLs in the body text; use a CTA button instead) plus 3 social media posts. If a GBP location or Buffer channel is bound to this workspace, queue the best draft into Approvals via propose_action so I can review and publish it.",
   },
   {
     id: "google-ads-strategy",
@@ -263,6 +263,15 @@ export const REPORTING_CONNECTIONS: readonly ReportingConnection[] = [
     unlocks: "Named calls, web forms, and lead-to-channel match-back.",
   },
   {
+    id: "gbp",
+    name: "Google Business Profile",
+    category: "Local SEO & posts",
+    status: "unknown",
+    statusLabel: "Status unknown",
+    unlocks:
+      "Live GBP posts, review replies, and Maps/Search performance metrics after approval.",
+  },
+  {
     id: "buffer",
     name: "Buffer",
     category: "Social publishing",
@@ -276,7 +285,7 @@ export const MEETING_NOTES_PROMPT =
   "Turn my meeting notes or call transcript into a structured recap with: 1) Key decisions made, 2) Open action items with owner and target timing, and 3) Suggested next deliverable to draft. Here are the notes:\n\n";
 
 export const CONNECT_REPORTING_PROMPT =
-  "Help me prepare a quick access checklist to connect my Google Ads, GA4, Search Console, Meta Ads, WhatConverts, and Buffer accounts for reporting. Ask which platforms I currently use and give me simple step-by-step instructions.";
+  "Check my workspace publishing connections (gbp_list_locations and buffer_list_channels), then help me prepare a quick access checklist for Google Business Profile, Buffer, Google Ads, GA4, Search Console, Meta Ads, and WhatConverts.";
 
 export type LocalActionItem = {
   id: string;

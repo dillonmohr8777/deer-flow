@@ -14,6 +14,12 @@ from typing import Any
 from app.gateway.buffer_publish_adapter import ACTION_TYPE as BUFFER_POST_ACTION_TYPE
 from app.gateway.buffer_publish_adapter import BufferPublishAdapter
 from app.gateway.composio_approval_adapter import ComposioAdapter
+from app.gateway.gbp_publish_adapter import (
+    GBP_POST_ACTION_TYPE,
+    GBP_REVIEW_REPLY_ACTION_TYPE,
+    GbpPostPublishAdapter,
+    GbpReviewReplyAdapter,
+)
 from deerflow.approvals import ActionAdapter, AdapterOutcome
 
 logger = logging.getLogger(__name__)
@@ -79,6 +85,8 @@ def register_adapter(action_type: str, adapter: ActionAdapter) -> None:
 
 register_adapter("composio_tool_call", ComposioAdapter())
 register_adapter(BUFFER_POST_ACTION_TYPE, BufferPublishAdapter())
+register_adapter(GBP_POST_ACTION_TYPE, GbpPostPublishAdapter())
+register_adapter(GBP_REVIEW_REPLY_ACTION_TYPE, GbpReviewReplyAdapter())
 
 
 async def execute_approved(action: dict[str, Any]) -> AdapterOutcome:

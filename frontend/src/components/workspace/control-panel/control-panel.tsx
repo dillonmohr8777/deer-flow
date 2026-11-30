@@ -91,6 +91,60 @@ type PortalDeliverablesResult = {
   hasMore: boolean;
 };
 
+type PublishingStatusPayload = {
+  workspace_id: string;
+  buffer: {
+    configured: boolean;
+    reachable: boolean;
+    dry_run: boolean;
+    workspace_bound: boolean;
+    bound_channel_ids: string[];
+    channels: {
+      id: string;
+      service: string;
+      name: string;
+      display_name: string;
+      is_queue_paused?: boolean;
+    }[];
+    missing_bound_channel_ids?: string[];
+    account_channel_count?: number | null;
+    error?: string | null;
+  };
+  gbp: {
+    configured: boolean;
+    reachable: boolean;
+    dry_run: boolean;
+    workspace_bound: boolean;
+    bound_location_names: string[];
+    locations: {
+      name: string;
+      location_id: string;
+      title: string;
+      address?: string | null;
+      has_voice_of_merchant?: boolean | null;
+    }[];
+    account_count?: number | null;
+    error?: string | null;
+  };
+};
+
+async function fetchPublishingStatus(
+  signal?: AbortSignal,
+): Promise<PublishingStatusPayload | null> {
+  const res = await apiFetch(`${getBackendBaseURL()}/api/publishing/status`, {
+    signal,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    return null;
+  }
+  const data = (await res.json()) as Partial<PublishingStatusPayload>;
+  if (!data || typeof data !== "object" || !data.buffer || !data.gbp) {
+    return null;
+  }
+  return data as PublishingStatusPayload;
+}
+
 // Backend /api/client-portal/threads accepts "all" | "pending" | "needs_approval" | "published".
 // Threads actively being worked by Momo (state="running") have no approval_id or published_id yet,
 // so they are returned under state=pending and labeled state="running" by the server summary.
@@ -292,12 +346,153 @@ export function ControlPanelBody() {
     staleTime: 30_000,
   });
 
-  const hasCheckedReportingStatus = REPORTING_CONNECTIONS.every(
+  const publishingQuery = useQuery({
+    queryKey: ["control-panel-publishing", user?.id, selectedWorkspaceId],
+    enabled:
+      Boolean(user) && !isClient && !isStaticWebsiteOnly() && !workspaceLoading,
+    queryFn: ({ signal }) => fetchPublishingStatus(signal),
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  const resolvedConnections = useMemo(() => {
+    const pub = publishingQuery.data;
+    return REPORTING_CONNECTIONS.map((conn) => {
+      if (!pub) {
+        return { ...conn, tone: "idle" as const, detail: null as string | null };
+      }
+      if (conn.id === "buffer") {
+        const b = pub.buffer;
+        if (!b.configured) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "Not configured",
+            tone: "idle" as const,
+            detail: "Set BUFFER_API_KEY to enable scheduled social publishing.",
+          };
+        }
+        if (!b.reachable) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "Unavailable",
+            tone: "danger" as const,
+            detail: b.error ?? "Unable to reach Buffer API right now.",
+          };
+        }
+        if (!b.workspace_bound) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "API ready (bind channel)",
+            tone: "attention" as const,
+            detail:
+              "Buffer API key is active. Bind this workspace's social channels in BUFFER_WORKSPACE_CHANNELS to enable publishing.",
+          };
+        }
+        const channelList = b.channels
+          .map((ch) => `${ch.service}: ${ch.display_name || ch.name}`)
+          .join(", ");
+        return {
+          ...conn,
+          status: "connected" as const,
+          statusLabel: b.dry_run ? "Connected (Dry run)" : "Connected",
+          tone: b.dry_run ? ("active" as const) : ("ok" as const),
+          detail:
+            b.channels.length > 0
+              ? `Bound channels: ${channelList}`
+              : `${b.bound_channel_ids.length} channel id(s) bound to this workspace.`,
+        };
+      }
+      if (conn.id === "gbp") {
+        const g = pub.gbp;
+        if (!g.configured) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "Not configured",
+            tone: "idle" as const,
+            detail:
+              "Authorize GBP OAuth credentials (business.manage) to enable live Google Business Profile posts and reviews.",
+          };
+        }
+        if (!g.reachable) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "Unavailable",
+            tone: "danger" as const,
+            detail: g.error ?? "Unable to reach Google Business Profile API right now.",
+          };
+        }
+        if (!g.workspace_bound) {
+          return {
+            ...conn,
+            status: "not_connected" as const,
+            statusLabel: "API ready (bind location)",
+            tone: "attention" as const,
+            detail:
+              "Google Business Profile API is authorized. Bind this workspace's location in GBP_WORKSPACE_LOCATIONS.",
+          };
+        }
+        const locList = g.locations.map((loc) => loc.title).join(", ");
+        return {
+          ...conn,
+          status: "connected" as const,
+          statusLabel: g.dry_run ? "Connected (Dry run)" : "Connected",
+          tone: g.dry_run ? ("active" as const) : ("ok" as const),
+          detail:
+            g.locations.length > 0
+              ? `Bound location: ${locList}`
+              : `${g.bound_location_names.length} location(s) bound to this workspace.`,
+        };
+      }
+      return { ...conn, tone: "idle" as const, detail: null as string | null };
+    });
+  }, [publishingQuery.data]);
+
+  const hasCheckedReportingStatus = resolvedConnections.every(
     (conn) => conn.status !== "unknown",
   );
-  const connectedReportingCount = REPORTING_CONNECTIONS.filter(
+  const connectedReportingCount = resolvedConnections.filter(
     (conn) => conn.status === "connected",
   ).length;
+  const livePublishingSummary = useMemo(() => {
+    const pub = publishingQuery.data;
+    if (!pub) {
+      return null;
+    }
+    const items = [pub.buffer, pub.gbp];
+    const liveCount = items.filter(
+      (item) =>
+        item.configured &&
+        item.reachable &&
+        item.workspace_bound &&
+        !item.dry_run,
+    ).length;
+    const dryRunCount = items.filter(
+      (item) =>
+        item.configured &&
+        item.reachable &&
+        item.workspace_bound &&
+        item.dry_run,
+    ).length;
+    if (liveCount > 0 && dryRunCount > 0) {
+      return `${liveCount} publishing live · ${dryRunCount} dry-run ready`;
+    }
+    if (liveCount > 0) {
+      return `${liveCount} / 2 publishing live`;
+    }
+    if (dryRunCount > 0) {
+      return `${dryRunCount} / 2 dry-run ready`;
+    }
+    const configuredCount = items.filter((item) => item.configured).length;
+    if (configuredCount > 0) {
+      return `${configuredCount} / 2 APIs ready`;
+    }
+    return null;
+  }, [publishingQuery.data]);
 
   const completedChecklistCount = DAY_ONE_CHECKLIST.filter(
     (item) => checklist[item.id],
@@ -517,17 +712,17 @@ export function ControlPanelBody() {
           <span className={styles.summaryLabel}>Reporting Access</span>
           <span className={styles.summaryValue}>
             {hasCheckedReportingStatus
-              ? `${connectedReportingCount} / ${REPORTING_CONNECTIONS.length} connected`
-              : "Status unknown"}
+              ? `${connectedReportingCount} / ${resolvedConnections.length} connected`
+              : (livePublishingSummary ?? "Status unknown")}
           </span>
           <button
             type="button"
             className={styles.summaryLink}
             onClick={() => setActiveTab("reporting")}
           >
-            {hasCheckedReportingStatus
+            {hasCheckedReportingStatus || livePublishingSummary
               ? "Review connection status"
-              : `Review ${REPORTING_CONNECTIONS.length} supported channels`}
+              : `Review ${resolvedConnections.length} supported channels`}
             <ArrowRightIcon className="size-3.5" />
           </button>
         </div>
@@ -1108,10 +1303,9 @@ export function ControlPanelBody() {
                     Results &amp; Reporting
                   </h2>
                   <p className="text-muted-foreground mt-1 max-w-2xl text-sm leading-relaxed">
-                    Supported reporting and publishing channels for this
-                    workspace. Live connection status is not checked on this
-                    page yet, and no placeholder or estimated KPI numbers are
-                    shown before real data is linked.
+                    {publishingQuery.data
+                      ? "Buffer and Google Business Profile show live status for this workspace. Analytics and ad connectors stay marked unknown until linked, and no placeholder KPI numbers are shown."
+                      : "Supported reporting and publishing channels for this workspace. Live connection status is not checked on this page yet, and no placeholder or estimated KPI numbers are shown before real data is linked."}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -1154,7 +1348,7 @@ export function ControlPanelBody() {
                 className={cn(styles.connectionGrid, "mt-5")}
                 data-testid="reporting-connections-grid"
               >
-                {REPORTING_CONNECTIONS.map((conn) => (
+                {resolvedConnections.map((conn) => (
                   <div key={conn.id} className={styles.connectionPill}>
                     <div className="flex items-center justify-between gap-2">
                       <div>
@@ -1163,10 +1357,10 @@ export function ControlPanelBody() {
                           {conn.category}
                         </p>
                       </div>
-                      <StatusTag tone="idle">{conn.statusLabel}</StatusTag>
+                      <StatusTag tone={conn.tone}>{conn.statusLabel}</StatusTag>
                     </div>
                     <p className="text-muted-foreground text-xs leading-relaxed">
-                      {conn.unlocks}
+                      {conn.detail ?? conn.unlocks}
                     </p>
                   </div>
                 ))}
