@@ -28,6 +28,7 @@ from deerflow.integrations.buffer import (
     scrub_secret,
 )
 from deerflow.integrations.gbp import (
+    GBP_OAUTH_CLIENT_ID_ENV,
     GbpClient,
     GbpError,
     env_gbp_dry_run_enabled,
@@ -38,6 +39,12 @@ from deerflow.integrations.gbp import (
 )
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_organization_id, resolve_runtime_user_id
 from deerflow.tools.types import Runtime
+
+
+def publishing_integrations_configured(env: dict[str, str] | os._Environ[str] | None = None) -> bool:
+    """Return True when Buffer or GBP integration credentials are configured in the environment."""
+    source = os.environ if env is None else env
+    return bool((source.get(BUFFER_API_KEY_ENV) or "").strip() or (source.get(GBP_OAUTH_CLIENT_ID_ENV) or "").strip())
 
 
 def _active_workspace_id(runtime: Runtime) -> str:

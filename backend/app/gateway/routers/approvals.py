@@ -108,7 +108,7 @@ class LoopFilingRequest(BaseModel):
     """A draft the Client Loop already made (Gmail/Slack/Buffer draft exists) and wants reviewed here."""
 
     client: str = Field(min_length=1, max_length=128)
-    action_type: Literal["slack_message", "email", "ad_change", "buffer_post", "gbp_post", "gbp_review_reply", "other"]
+    action_type: Literal["slack_message", "email", "ad_change", "buffer_post", "other"]
     title: str = Field(max_length=255)
     target: str = Field(max_length=512)
     payload: dict[str, Any]

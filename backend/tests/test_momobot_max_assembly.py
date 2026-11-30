@@ -32,11 +32,6 @@ EVERY_TOOL = [
     "str_replace",
     "update_agent",
     "propose_action",
-    "buffer_list_channels",
-    "gbp_list_locations",
-    "gbp_list_posts",
-    "gbp_list_reviews",
-    "gbp_get_performance",
     "list_uploaded_files",
     "memory_search",
     "client_mcp_tool",
@@ -206,12 +201,9 @@ async def test_the_tool_ceiling_holds_for_every_role_that_runs_it(monkeypatch, t
     _, captured = await _assemble(monkeypatch, tmp_path, role=role, app=_app_config(authorization=example_authorization()), keys=("c-max",))
 
     names = {t.name for t in captured["tools"]}
-    from deerflow.tools.builtins.publishing_tools import PUBLISHING_READ_TOOL_NAMES
-
-    staff_tools = {"propose_action", *PUBLISHING_READ_TOOL_NAMES} if role != "client" else set()
+    staff_tools = {"propose_action"} if role != "client" else set()
     assert names <= set(MOMOBOT_MAX_TOOL_NAMES) | staff_tools
     assert ("propose_action" in names) is (role != "client")
-    assert (set(PUBLISHING_READ_TOOL_NAMES) <= names) is (role != "client")
     assert {"bash", "update_agent", "memory_search", "client_mcp_tool", "list_uploaded_files"}.isdisjoint(names)
     assert {"web_search", "web_fetch", "task", "present_files"} <= {t.name for t in captured["tools"]}
 
