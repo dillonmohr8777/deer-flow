@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -927,8 +928,18 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
             },
         )
 
+    wc_auth_map = json.dumps(
+        {
+            ORG_A: {
+                "whatconverts": {"external_account_ref": "acct-99", "credential_ref": "WC_SYNTH_ENV"},
+                "google_sheets": {"external_account_ref": "syntheticSheetId12345", "credential_ref": "SHEETS_SYNTH_ENV"},
+            }
+        }
+    )
+    monkeypatch.setenv("REPORTS_WORKSPACE_CONNECTORS", wc_auth_map)
+
     wc_fetcher = make_whatconverts_fetcher(
-        env={"WC_SYNTH_ENV": "synthuser:synthpass"},
+        env={"WC_SYNTH_ENV": "synthuser:synthpass", "REPORTS_WORKSPACE_CONNECTORS": wc_auth_map},
         transport=httpx.MockTransport(wc_handler),
     )
     wc_connector = WhatConvertsReadConnector(live_fetcher=wc_fetcher)
@@ -941,19 +952,19 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
             200,
             json={
                 "values": [
-                    ["lead_name", "lead_type", "channel", "occurred_at", "match_status", "external_lead_id"],
+                    ["lead_name", "lead_type", "channel", "occurred_at", "match_status", "external_lead_id", "canonical_lead_id"],
                     # Same Alex Synthetic form lead as WhatConverts -> must dedupe in summary!
-                    ["Alex Synthetic", "form", "google_ads", (now - timedelta(days=1)).isoformat(), "pending_verification", "sh-1"],
+                    ["Alex Synthetic", "form", "google_ads", (now - timedelta(days=1)).isoformat(), "pending_verification", "sh-1", ""],
                     # Out-of-window historical row -> filtered by sheets fetcher.
-                    ["Old Lead", "call", "organic", (now - timedelta(days=90)).isoformat(), "matched", "sh-old"],
+                    ["Old Lead", "call", "organic", (now - timedelta(days=90)).isoformat(), "matched", "sh-old", ""],
                     # Invalid click row -> quarantined cleanly in sync_connector instead of crashing.
-                    ["Bad Click Row", "click", "google_ads", (now - timedelta(days=1)).isoformat(), "unmatched", "sh-bad"],
+                    ["Bad Click Row", "click", "google_ads", (now - timedelta(days=1)).isoformat(), "unmatched", "sh-bad", ""],
                 ]
             },
         )
 
     sheets_fetcher = make_google_sheets_fetcher(
-        env={"SHEETS_SYNTH_ENV": "synth-bearer-placeholder"},
+        env={"SHEETS_SYNTH_ENV": "synth-bearer-placeholder", "REPORTS_WORKSPACE_CONNECTORS": wc_auth_map},
         transport=httpx.MockTransport(sheets_handler),
     )
     sheets_connector = GoogleSheetsReadConnector(live_fetcher=sheets_fetcher)
@@ -985,6 +996,20 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
     async with _http(app) as client:
         headers_a = auth_headers(USER_A, ORG_A)
 
+        # Non-admin staff receives 403 on /bind.
+        non_admin_bind = await client.post(
+            "/api/reports/connectors/whatconverts/bind",
+            headers=headers_a,
+            json={"external_account_ref": "acct-99", "credential_ref": "WC_SYNTH_ENV"},
+        )
+        assert non_admin_bind.status_code == 403
+
+        # Promote USER_A to admin to test operator-authorized binding enforcement.
+        async with org_world() as session, session.begin():
+            user_a = await session.get(UserRow, USER_A)
+            assert user_a is not None
+            user_a.system_role = "admin"
+
         # Reject raw secret in credential_ref (422).
         bad_bind = await client.post(
             "/api/reports/connectors/whatconverts/bind",
@@ -993,7 +1018,15 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
         )
         assert bad_bind.status_code == 422
 
-        # Bind WhatConverts -> stays pending until sync completes.
+        # Reject unauthorized external_account_ref even for admin (403 fail closed).
+        unauth_acct = await client.post(
+            "/api/reports/connectors/whatconverts/bind",
+            headers=headers_a,
+            json={"external_account_ref": "other-client-acct", "credential_ref": "WC_SYNTH_ENV"},
+        )
+        assert unauth_acct.status_code == 403
+
+        # Bind authorized WhatConverts account -> stays pending until sync completes.
         bound_wc = await client.post(
             "/api/reports/connectors/whatconverts/bind",
             headers=headers_a,
@@ -1063,11 +1096,22 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
 @async_test
 async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_world):  # noqa: F811
     now = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
+    auth_map = json.dumps(
+        {
+            ORG_A: {
+                "whatconverts": {"external_account_ref": "acct-1", "credential_ref": "WC_ENV"},
+                "google_sheets": {"external_account_ref": "syntheticSheetId12345", "credential_ref": "SH_ENV"},
+            },
+            ORG_S: {
+                "google_sheets": {"external_account_ref": "syntheticSheetId12345!Leads!A1:J3", "credential_ref": "SH_ENV"},
+            },
+        }
+    )
 
-    # 1. WhatConverts exceeding MAX_WHATCONVERTS_PAGES refuses truncated sync (unavailable, records=None).
+    # 1a. WhatConverts exceeding MAX_WHATCONVERTS_PAGES refuses truncated sync (unavailable, records=None).
     wc_truncated = WhatConvertsReadConnector(
         live_fetcher=make_whatconverts_fetcher(
-            env={"WC_ENV": "u:p"},
+            env={"WC_ENV": "u:p", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(
                     200,
@@ -1098,6 +1142,67 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert wc_res.status == "unavailable"
     assert "safety cap" in wc_res.detail
 
+    # 1b. WhatConverts returning empty leads on page 2 when total_pages=2 MUST fail closed (never empty-complete).
+    def _wc_empty_page2(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("page_number") == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "page_number": 1,
+                    "total_pages": 2,
+                    "leads": [
+                        {
+                            "lead_id": 10,
+                            "lead_type": "Web Form",
+                            "contact_name": "Page One Lead",
+                            "date_created": (now - timedelta(days=1)).isoformat(),
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"page_number": 2, "total_pages": 2, "leads": []})
+
+    wc_incomplete = WhatConvertsReadConnector(
+        live_fetcher=make_whatconverts_fetcher(
+            env={"WC_ENV": "u:p", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
+            transport=httpx.MockTransport(_wc_empty_page2),
+        )
+    )
+    inc_res = await wc_incomplete.fetch_leads(ORG_A, wc_binding, now - timedelta(days=30), now, now=now)
+    assert inc_res.records is None
+    assert inc_res.status == "unavailable"
+    assert "empty leads list" in inc_res.detail
+
+    # 1c. Missing 'leads' key in WhatConverts payload MUST fail closed.
+    wc_malformed = WhatConvertsReadConnector(
+        live_fetcher=make_whatconverts_fetcher(
+            env={"WC_ENV": "u:p", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"total_pages": 1})),
+        )
+    )
+    mal_res = await wc_malformed.fetch_leads(ORG_A, wc_binding, now - timedelta(days=30), now, now=now)
+    assert mal_res.records is None
+    assert mal_res.status == "unavailable"
+    assert "missing 'leads'" in mal_res.detail
+
+    # 1d. Unauthorized workspace attempting to sync ORG_A's account/credential fails closed without calling upstream.
+    unauth_res = await wc_truncated.fetch_leads(
+        ORG_B,
+        ConnectorBindingContext(
+            workspace_id=ORG_B,
+            connector_key="whatconverts",
+            status="pending",
+            external_account_ref="acct-1",
+            credential_ref="WC_ENV",
+        ),
+        now - timedelta(days=30),
+        now,
+        now=now,
+    )
+    assert unauth_res.records is None
+    assert unauth_res.status == "unavailable"
+    assert "not authorized" in unauth_res.detail
+
     # 2. Google Sheets default uses unbounded 'Leads!A:J', and a filled bounded range refuses truncated sync.
     seen_urls: list[str] = []
 
@@ -1116,7 +1221,7 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
 
     sh_conn = GoogleSheetsReadConnector(
         live_fetcher=make_google_sheets_fetcher(
-            env={"SH_ENV": "synth-bearer"},
+            env={"SH_ENV": "synth-bearer", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
             transport=httpx.MockTransport(_sheets_handler),
         )
     )
@@ -1132,18 +1237,64 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert "Leads!A:J" in seen_urls[-1]
 
     bounded_binding = ConnectorBindingContext(
-        workspace_id=ORG_A,
+        workspace_id=ORG_S,
         connector_key="google_sheets",
         status="pending",
         external_account_ref="syntheticSheetId12345!Leads!A1:J3",
         credential_ref="SH_ENV",
     )
-    trunc_sh = await sh_conn.fetch_leads(ORG_A, bounded_binding, now - timedelta(days=30), now, now=now)
+    trunc_sh = await sh_conn.fetch_leads(ORG_S, bounded_binding, now - timedelta(days=30), now, now=now)
     assert trunc_sh.records is None
     assert trunc_sh.status == "unavailable"
     assert "truncated" in trunc_sh.detail
 
-    # 3. Failed live sync on a connected binding persists unavailable state (no stale verified summary),
+    # 3. Persisted canonical_lead_id prevents collapsing two distinct leads with identical name/type/date across connectors!
+    async def _canon_wc(_w, _b, _s, _e):
+        return [
+            {
+                "lead_name": "Jordan Same",
+                "lead_type": "form",
+                "channel": "whatconverts",
+                "external_lead_id": "wc-c1",
+                "canonical_lead_id": "canon-person-1",
+                "match_status": "matched",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    async def _canon_sh(_w, _b, _s, _e):
+        return [
+            {
+                "lead_name": "Jordan Same",
+                "lead_type": "form",
+                "channel": "google_sheets",
+                "external_lead_id": "sh-c2",
+                "canonical_lead_id": "canon-person-2",
+                "match_status": "matched",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    canon_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(
+            adapters=(
+                WhatConvertsReadConnector(live_fetcher=_canon_wc),
+                GoogleSheetsReadConnector(live_fetcher=_canon_sh),
+            )
+        ),
+    )
+    await canon_repo.upsert_connector_binding(ORG_S, connector_key="whatconverts", status="pending", external_account_ref="a1", credential_ref="WC_ENV")
+    await canon_repo.upsert_connector_binding(ORG_S, connector_key="google_sheets", status="pending", external_account_ref="s1", credential_ref="SH_ENV")
+    await canon_repo.sync_connector(ORG_S, "whatconverts", period="last_30d", now=now)
+    await canon_repo.sync_connector(ORG_S, "google_sheets", period="last_30d", now=now)
+    canon_sum = await canon_repo.get_summary(ORG_S, period="last_30d", now=now)
+    assert canon_sum["kpis"]["total_leads"] == 2
+    assert canon_sum["kpis"]["matched_leads"] == 2
+    canon_leads, _ = await canon_repo.list_leads(ORG_S, period="last_30d", now=now)
+    assert {r["canonical_lead_id"] for r in canon_leads} == {"canon-person-1", "canon-person-2"}
+
+    # 4. Failed live sync on a connected binding persists unavailable state (no stale verified summary),
     # retains stored leads, and recovers cleanly on the next successful sync.
     flaky_state = {"fail": False}
 

@@ -62,6 +62,7 @@ class ReportLeadRecordRow(ReportsBase):
     source_connector: Mapped[str] = mapped_column(String(32), nullable=False, default="google_sheets")
     campaign_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     external_lead_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    canonical_lead_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     match_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending_verification")
     match_confidence: Mapped[str] = mapped_column(String(24), nullable=False, default="unverified")
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

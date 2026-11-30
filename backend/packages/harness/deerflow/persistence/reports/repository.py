@@ -74,6 +74,7 @@ def _lead_to_dict(row: ReportLeadRecordRow) -> dict[str, Any]:
         "source_connector": row.source_connector,
         "campaign_name": row.campaign_name,
         "external_lead_id": row.external_lead_id,
+        "canonical_lead_id": row.canonical_lead_id,
         "match_status": row.match_status,
         "match_confidence": row.match_confidence,
         "occurred_at": _utc_iso(row.occurred_at),
@@ -308,6 +309,7 @@ class ReportsRepository:
         occurred_at: datetime,
         campaign_name: str = "",
         external_lead_id: str | None = None,
+        canonical_lead_id: str | None = None,
         match_status: MatchStatus = "pending_verification",
         match_confidence: MatchConfidence = "unverified",
         notes: str = "",
@@ -333,6 +335,7 @@ class ReportsRepository:
             source_connector=source_connector,
             campaign_name=campaign_name.strip()[:255],
             external_lead_id=external_lead_id.strip()[:128] if external_lead_id else None,
+            canonical_lead_id=canonical_lead_id.strip()[:128] if canonical_lead_id else None,
             match_status=match_status,
             match_confidence=match_confidence,
             occurred_at=_utc_dt(occurred_at),
@@ -633,11 +636,12 @@ class ReportsRepository:
                     match_confidence = "unverified"
 
                 raw_ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else ""
+                canonical_id = str(item.get("canonical_lead_id")).strip()[:128] if item.get("canonical_lead_id") else None
                 if raw_ext_id:
                     ext_id = raw_ext_id
                 else:
                     # Deterministic fallback deduplication key when provider omits external_lead_id.
-                    fp_src = f"{connector_key}|{category}|{channel_val.lower()}|{campaign_val.lower()}|{lead_name.lower()}|{occurred_at.isoformat()}"
+                    fp_src = f"{connector_key}|{category}|{channel_val.lower()}|{campaign_val.lower()}|{lead_name.lower()}|{occurred_at.isoformat()}|{canonical_id or ''}"
                     base_fp = f"syn:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()[:32]}"
                     occ_idx = batch_key_counts.get(base_fp, 0) + 1
                     batch_key_counts[base_fp] = occ_idx
@@ -662,6 +666,7 @@ class ReportsRepository:
                         ("lead_type", category),
                         ("channel", channel_val),
                         ("campaign_name", campaign_val),
+                        ("canonical_lead_id", canonical_id),
                         ("match_status", match_status),
                         ("match_confidence", match_confidence),
                         ("occurred_at", occurred_at),
@@ -690,6 +695,7 @@ class ReportsRepository:
                         source_connector=connector_key,
                         campaign_name=campaign_val,
                         external_lead_id=ext_id,
+                        canonical_lead_id=canonical_id,
                         match_status=match_status,
                         match_confidence=match_confidence,
                         occurred_at=occurred_at,

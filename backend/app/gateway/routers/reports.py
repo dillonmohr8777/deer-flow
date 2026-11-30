@@ -26,7 +26,10 @@ from app.gateway.deps import get_current_user_from_request, record_audit_event
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.organizations.model import OrganizationRow
 from deerflow.persistence.reports import ReportsRepository
-from deerflow.reports.live_fetchers import validate_credential_ref_name
+from deerflow.reports.live_fetchers import (
+    authorize_workspace_connector_binding,
+    validate_credential_ref_name,
+)
 from deerflow.reports.schema import (
     ConnectorKey,
     ConnectorStatus,
@@ -105,6 +108,7 @@ class LeadRecordResponse(BaseModel):
     source_connector: ConnectorKey
     campaign_name: str
     external_lead_id: str | None = None
+    canonical_lead_id: str | None = None
     match_status: MatchStatus
     match_confidence: MatchConfidence
     occurred_at: str
@@ -331,11 +335,25 @@ async def bind_report_connector(
     request: Request,
 ) -> ConnectorHealthResponse:
     actor_id, _actor_label, workspace_id = await _workspace_context(request)
-    if not body.external_account_ref and not body.credential_ref:
+    user = await get_current_user_from_request(request)
+    if getattr(user, "system_role", None) != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required to bind reporting connectors")
+    if not body.external_account_ref or not body.credential_ref:
         raise HTTPException(
             status_code=422,
-            detail="Provide external_account_ref or credential_ref to bind a connector",
+            detail="Provide both external_account_ref and workspace-scoped credential_ref to bind a connector",
         )
+    try:
+        auth_account_ref, auth_cred_ref = authorize_workspace_connector_binding(
+            workspace_id,
+            connector_key,
+            external_account_ref=body.external_account_ref,
+            credential_ref=body.credential_ref,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     repo = _get_reports_repo(request)
     meta = {"sheet_range": body.sheet_range} if body.sheet_range else {}
     try:
@@ -343,8 +361,8 @@ async def bind_report_connector(
             workspace_id,
             connector_key=connector_key,
             status="pending",
-            external_account_ref=body.external_account_ref,
-            credential_ref=body.credential_ref,
+            external_account_ref=auth_account_ref,
+            credential_ref=auth_cred_ref,
             last_synced_at=None,
             detail="Binding saved; run sync to verify live feed.",
             metadata=meta,
@@ -360,8 +378,8 @@ async def bind_report_connector(
         target_type="report_connector",
         target_id=connector_key,
         details={
-            "has_account_ref": bool(body.external_account_ref),
-            "credential_ref": body.credential_ref,
+            "has_account_ref": True,
+            "credential_ref": auth_cred_ref,
         },
     )
     return ConnectorHealthResponse(**snapshot.to_dict())

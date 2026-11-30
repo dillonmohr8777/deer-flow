@@ -72,6 +72,7 @@ export interface LeadRecord {
   source_connector: ConnectorKey;
   campaign_name: string;
   external_lead_id: string | null;
+  canonical_lead_id?: string | null;
   match_status: MatchStatus;
   match_confidence: MatchConfidence;
   occurred_at: string;

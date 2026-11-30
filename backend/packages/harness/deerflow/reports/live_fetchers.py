@@ -28,6 +28,7 @@ _SCRUB_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,}|Basic\s+[\w+/=]{6,}|[?&]key=[^
 
 DEFAULT_WHATCONVERTS_BASE = "https://app.whatconverts.com/api/v1"
 DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
+REPORTS_WORKSPACE_CONNECTORS_ENV = "REPORTS_WORKSPACE_CONNECTORS"
 MAX_WHATCONVERTS_PAGES = 40
 DEFAULT_SHEETS_RANGE = "Leads!A:J"
 _BOUNDED_A1_RANGE_RE = re.compile(r"^(?:[^!]+!)?[A-Za-z]*(\d+):[A-Za-z]*(\d+)$")
@@ -41,6 +42,85 @@ def validate_credential_ref_name(raw: str | None) -> str | None:
     if not _ENV_REF_RE.fullmatch(cleaned):
         raise ValueError("credential_ref must be an uppercase environment variable name (e.g. WHATCONVERTS_CREDS_ACME)")
     return cleaned
+
+
+def parse_workspace_connector_bindings(env: Mapping[str, str] | None = None) -> dict[str, dict[str, dict[str, str]]]:
+    """Parse operator-controlled ``REPORTS_WORKSPACE_CONNECTORS`` JSON map.
+
+    Expected shape::
+
+        {
+          "<workspace_id>": {
+            "whatconverts": {"external_account_ref": "acct-1", "credential_ref": "WC_CREDS_WS1"},
+            "google_sheets": {"external_account_ref": "<sheetId>!Leads!A:J", "credential_ref": "SHEETS_BEARER_WS1"}
+          }
+        }
+    """
+    source = os.environ if env is None else env
+    raw = (source.get(REPORTS_WORKSPACE_CONNECTORS_ENV) or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{REPORTS_WORKSPACE_CONNECTORS_ENV} must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{REPORTS_WORKSPACE_CONNECTORS_ENV} must be a JSON object")
+    normalized: dict[str, dict[str, dict[str, str]]] = {}
+    for ws_id, raw_conns in parsed.items():
+        ws_key = str(ws_id or "").strip()
+        if not ws_key or not isinstance(raw_conns, dict):
+            continue
+        conn_map: dict[str, dict[str, str]] = {}
+        for conn_key, raw_cfg in raw_conns.items():
+            ck = str(conn_key or "").strip()
+            if not ck or not isinstance(raw_cfg, dict):
+                continue
+            ext_ref = str(raw_cfg.get("external_account_ref") or "").strip()
+            cred_ref = str(raw_cfg.get("credential_ref") or "").strip()
+            if ext_ref and cred_ref:
+                conn_map[ck] = {"external_account_ref": ext_ref, "credential_ref": cred_ref}
+        if conn_map:
+            normalized[ws_key] = conn_map
+    return normalized
+
+
+def authorize_workspace_connector_binding(
+    workspace_id: str,
+    connector_key: str,
+    *,
+    external_account_ref: str | None,
+    credential_ref: str | None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Verify ``(workspace_id, connector_key, external_account_ref, credential_ref)`` against operator policy.
+
+    Fails closed (raises ``PermissionError``) whenever the workspace lacks an explicit
+    operator binding in ``REPORTS_WORKSPACE_CONNECTORS`` or the account/credential refs
+    do not match the authorized workspace-scoped values.
+    """
+    ws_id = (workspace_id or "").strip()
+    if not ws_id:
+        raise PermissionError("Workspace ID is required to authorize a reporting connector")
+    try:
+        bindings = parse_workspace_connector_bindings(env)
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
+    ws_map = bindings.get(ws_id)
+    allowed = ws_map.get(connector_key) if ws_map else None
+    if not allowed:
+        raise PermissionError(
+            f"Connector {connector_key!r} is not authorized for workspace {ws_id!r} in {REPORTS_WORKSPACE_CONNECTORS_ENV}"
+        )
+    req_acct = (external_account_ref or "").strip()
+    req_cred = validate_credential_ref_name(credential_ref)
+    auth_acct = allowed["external_account_ref"]
+    auth_cred = validate_credential_ref_name(allowed["credential_ref"])
+    if not req_acct or req_acct != auth_acct:
+        raise PermissionError(f"external_account_ref is not authorized for workspace {ws_id!r} connector {connector_key!r}")
+    if not req_cred or not auth_cred or req_cred != auth_cred:
+        raise PermissionError(f"credential_ref is not authorized for workspace {ws_id!r} connector {connector_key!r}")
+    return auth_acct, auth_cred
 
 
 def _scrub(text: str, *secrets: str) -> str:
@@ -61,8 +141,8 @@ def _validate_https_base(raw_url: str, label: str) -> str:
     return cleaned
 
 
-def _resolve_env_ref(binding: ConnectorBindingContext, env: Mapping[str, str], default_ref: str) -> str:
-    ref_name = (binding.credential_ref or default_ref).strip()
+def _resolve_env_ref(cred_ref: str, env: Mapping[str, str]) -> str:
+    ref_name = (cred_ref or "").strip()
     if not _ENV_REF_RE.fullmatch(ref_name):
         raise RuntimeError("Invalid credential_ref format")
     return (env.get(ref_name) or "").strip()
@@ -97,11 +177,23 @@ def make_whatconverts_fetcher(
         start_at: datetime,
         end_at: datetime,
     ) -> list[dict[str, Any]]:
-        _ = workspace_id
         source = os.environ if env is None else env
-        raw_cred = _resolve_env_ref(binding, source, "WHATCONVERTS_API_CREDS")
+        try:
+            acct_ref, cred_ref = authorize_workspace_connector_binding(
+                workspace_id,
+                "whatconverts",
+                external_account_ref=binding.external_account_ref,
+                credential_ref=binding.credential_ref,
+                env=source,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not _SAFE_ACCOUNT_REF_RE.fullmatch(acct_ref):
+            raise RuntimeError("WhatConverts external_account_ref format is invalid")
+
+        raw_cred = _resolve_env_ref(cred_ref, source)
         if not raw_cred:
-            raise RuntimeError("WhatConverts credentials env var is not set on this host")
+            raise RuntimeError("WhatConverts workspace credential env var is not set on this host")
 
         wc_token, wc_pass = "", ""
         if raw_cred.startswith("{"):
@@ -117,35 +209,73 @@ def make_whatconverts_fetcher(
         base = _validate_https_base(source.get("WHATCONVERTS_API_BASE") or DEFAULT_WHATCONVERTS_BASE, "WHATCONVERTS_API_BASE")
         basic_val = base64.b64encode(f"{wc_token}:{wc_pass}".encode()).decode("ascii")
         headers = {"Authorization": f"Basic {basic_val}", "Accept": "application/json"}
+        per_page = 250
         params: dict[str, Any] = {
             "start_date": start_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end_date": end_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "leads_per_page": 250,
+            "leads_per_page": per_page,
             "page_number": 1,
+            "account_id": acct_ref,
         }
-        acct_ref = (binding.external_account_ref or "").strip()
-        if not acct_ref:
-            raise RuntimeError("WhatConverts binding requires external_account_ref (account_id) for workspace isolation")
-        if not _SAFE_ACCOUNT_REF_RE.fullmatch(acct_ref):
-            raise RuntimeError("WhatConverts external_account_ref format is invalid")
-        params["account_id"] = acct_ref
 
         kw: dict[str, Any] = {"timeout": 20.0, "follow_redirects": False}
         if transport is not None:
             kw["transport"] = transport
 
         records: list[dict[str, Any]] = []
+        expected_total_pages: int | None = None
         try:
             async with httpx.AsyncClient(**kw) as client:
-                for page in range(1, MAX_WHATCONVERTS_PAGES + 1):
+                page = 1
+                while True:
                     params["page_number"] = page
                     resp = await client.get(f"{base}/leads", headers=headers, params=params)
                     if resp.status_code != 200:
                         raise RuntimeError(_scrub(f"WhatConverts API returned HTTP {resp.status_code}", wc_token, wc_pass))
-                    payload = resp.json()
-                    raw_leads = payload.get("leads") if isinstance(payload, dict) else None
-                    if not isinstance(raw_leads, list) or not raw_leads:
+                    try:
+                        payload = resp.json()
+                    except Exception as exc:
+                        raise RuntimeError("WhatConverts API returned invalid JSON") from exc
+                    if not isinstance(payload, dict):
+                        raise RuntimeError("WhatConverts API returned malformed JSON object")
+                    if "leads" not in payload or not isinstance(payload["leads"], list):
+                        raise RuntimeError("WhatConverts API response missing 'leads' list")
+                    raw_leads = payload["leads"]
+
+                    resp_page = payload.get("page_number")
+                    if resp_page is not None:
+                        if isinstance(resp_page, bool) or not str(resp_page).isdigit() or int(resp_page) != page:
+                            raise RuntimeError(f"WhatConverts API returned unexpected page_number {resp_page!r} for page {page}")
+
+                    raw_total_pages = payload.get("total_pages")
+                    if raw_total_pages is None:
+                        if len(raw_leads) >= per_page:
+                            raise RuntimeError("WhatConverts API omitted total_pages on a full page; refusing potentially truncated sync")
+                        reported_total_pages = page
+                    else:
+                        if isinstance(raw_total_pages, bool):
+                            raise RuntimeError("WhatConverts API returned invalid total_pages")
+                        try:
+                            reported_total_pages = int(raw_total_pages)
+                        except (TypeError, ValueError) as exc:
+                            raise RuntimeError("WhatConverts API returned non-integer total_pages") from exc
+                        if reported_total_pages < 0:
+                            raise RuntimeError("WhatConverts API returned negative total_pages")
+
+                    expected_total_pages = reported_total_pages if expected_total_pages is None else max(expected_total_pages, reported_total_pages)
+                    if expected_total_pages > MAX_WHATCONVERTS_PAGES:
+                        raise RuntimeError(
+                            f"WhatConverts feed spans {expected_total_pages} pages (exceeds safety cap {MAX_WHATCONVERTS_PAGES}); "
+                            "refusing truncated sync."
+                        )
+
+                    if not raw_leads:
+                        if expected_total_pages > 1 or page > 1:
+                            raise RuntimeError(
+                                f"WhatConverts page {page} of {expected_total_pages} returned empty leads list; refusing incomplete sync."
+                            )
                         break
+
                     for item in raw_leads:
                         if not isinstance(item, dict):
                             continue
@@ -173,14 +303,9 @@ def make_whatconverts_fetcher(
                                 "notes": str(item.get("lead_analysis") or item.get("notes") or "").strip()[:500],
                             }
                         )
-                    total_pages = int(payload.get("total_pages") or 1) if isinstance(payload, dict) else 1
-                    if total_pages > MAX_WHATCONVERTS_PAGES:
-                        raise RuntimeError(
-                            f"WhatConverts feed spans {total_pages} pages (exceeds safety cap {MAX_WHATCONVERTS_PAGES}); "
-                            "refusing truncated sync."
-                        )
-                    if page >= total_pages:
+                    if page >= expected_total_pages:
                         break
+                    page += 1
         except httpx.HTTPError as exc:
             raise RuntimeError(_scrub(f"WhatConverts request failed: {exc}", wc_token, wc_pass)) from exc
         return records
@@ -207,15 +332,22 @@ def make_google_sheets_fetcher(
         start_at: datetime,
         end_at: datetime,
     ) -> list[dict[str, Any]]:
-        _ = workspace_id
         source = os.environ if env is None else env
-        raw_cred = _resolve_env_ref(binding, source, "GOOGLE_SHEETS_BEARER")
-        if not raw_cred:
-            raise RuntimeError("Google Sheets credential env var is not set on this host")
+        try:
+            raw_ref, cred_ref = authorize_workspace_connector_binding(
+                workspace_id,
+                "google_sheets",
+                external_account_ref=binding.external_account_ref,
+                credential_ref=binding.credential_ref,
+                env=source,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
 
-        raw_ref = (binding.external_account_ref or "").strip()
-        if not raw_ref:
-            raise RuntimeError("Google Sheets binding requires external_account_ref '<spreadsheet_id>' or '<spreadsheet_id>!<range>'")
+        raw_cred = _resolve_env_ref(cred_ref, source)
+        if not raw_cred:
+            raise RuntimeError("Google Sheets workspace credential env var is not set on this host")
+
         if "!" in raw_ref:
             sheet_id, sheet_range = [p.strip() for p in raw_ref.split("!", 1)]
         else:
@@ -246,9 +378,20 @@ def make_google_sheets_fetcher(
         if resp.status_code != 200:
             raise RuntimeError(_scrub(f"Google Sheets API returned HTTP {resp.status_code}", raw_cred, cred_val))
 
-        payload = resp.json()
-        values = payload.get("values") if isinstance(payload, dict) else None
-        if not isinstance(values, list) or len(values) < 2:
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            raise RuntimeError("Google Sheets API returned invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("Google Sheets API returned malformed JSON object")
+        if "values" not in payload:
+            if "range" in payload:
+                return []
+            raise RuntimeError("Google Sheets API response missing range/values")
+        values = payload["values"]
+        if not isinstance(values, list):
+            raise RuntimeError("Google Sheets API returned non-list 'values'")
+        if len(values) < 2:
             return []
 
         bounded_match = _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range)
