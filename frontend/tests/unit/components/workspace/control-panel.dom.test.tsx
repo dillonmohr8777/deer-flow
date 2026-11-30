@@ -606,4 +606,50 @@ describe("Client Control Panel", () => {
     expect(screen.getByText("Publish weekly GBP post")).toBeTruthy();
     expect(screen.getByText("Review spring offer")).toBeTruthy();
   });
+
+  it("shows unavailable state and error when bound Fireflies sync is unreachable", async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/api/meetings/fireflies")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspace_id: "ws-amp",
+            configured: true,
+            reachable: false,
+            workspace_bound: true,
+            meetings: [],
+            error: "Fireflies API returned HTTP 503",
+          }),
+        };
+      }
+      if (url.includes("/api/client-portal/clients")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], has_more: false }),
+      };
+    });
+
+    renderControlPanel("user");
+
+    const meetingsTab = screen.getByRole("tab", {
+      name: /Meetings & Action Plans/i,
+    });
+    fireEvent.mouseDown(meetingsTab);
+    fireEvent.click(meetingsTab);
+
+    await waitFor(() => {
+      expect(screen.getByText("Fireflies unavailable")).toBeTruthy();
+    });
+    expect(screen.getByText("Fireflies sync unavailable")).toBeTruthy();
+    expect(screen.getByText("Fireflies API returned HTTP 503")).toBeTruthy();
+    expect(screen.queryByText(/bind workspace/i)).toBeNull();
+  });
 });

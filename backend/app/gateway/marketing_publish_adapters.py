@@ -28,6 +28,7 @@ from deerflow.integrations.marketing_validators import (
     PREVIEW_BRANCH_DEFAULT,
     SITE_PREVIEW_ACTION_TYPE,
     WORDPRESS_DRAFT_ACTION_TYPE,
+    is_allowed_preview_branch,
     validate_site_preview_payload,
     validate_wordpress_draft_payload,
 )
@@ -314,6 +315,24 @@ class SitePreviewDeployAdapter:
                 "failed",
                 {**base_receipt, "state": "workspace_project_not_allowed"},
                 error=f"Cloudflare Pages project {target!r} is not bound to workspace {ws_id or '<unset>'!r}",
+            )
+        if pinned_preview_branch and not is_allowed_preview_branch(pinned_preview_branch):
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "invalid_preview_branch"},
+                error=(
+                    f"Configured preview_branch {pinned_preview_branch!r} for project {target!r} is invalid; "
+                    "must be 'momo-preview' or 'momo-preview-<slug>'"
+                ),
+            )
+        if not is_allowed_preview_branch(branch):
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "invalid_preview_branch"},
+                error=(
+                    f"Effective deployment branch {branch!r} is not an allowed preview branch "
+                    "('momo-preview' or 'momo-preview-<slug>')"
+                ),
             )
         if configured_prod_branch and branch == configured_prod_branch:
             return AdapterOutcome(

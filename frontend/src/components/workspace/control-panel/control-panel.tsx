@@ -1222,12 +1222,18 @@ export function ControlPanelBody() {
                     </h2>
                   </div>
                   {firefliesQuery.data?.configured &&
-                  firefliesQuery.data.reachable &&
-                  firefliesQuery.data.workspace_bound ? (
+                  !firefliesQuery.data.reachable ? (
+                    <StatusTag tone="attention">
+                      Fireflies unavailable
+                    </StatusTag>
+                  ) : firefliesQuery.data?.configured &&
+                    firefliesQuery.data.reachable &&
+                    firefliesQuery.data.workspace_bound ? (
                     <StatusTag tone="ok">
                       Fireflies ({firefliesQuery.data.meetings.length} synced)
                     </StatusTag>
-                  ) : firefliesQuery.data?.configured ? (
+                  ) : firefliesQuery.data?.configured &&
+                    !firefliesQuery.data.workspace_bound ? (
                     <StatusTag tone="attention">
                       Fireflies ready (bind workspace)
                     </StatusTag>
@@ -1236,9 +1242,32 @@ export function ControlPanelBody() {
                   )}
                 </div>
                 {firefliesQuery.data?.configured &&
-                firefliesQuery.data.reachable &&
-                firefliesQuery.data.workspace_bound &&
-                firefliesQuery.data.meetings.length > 0 ? (
+                !firefliesQuery.data.reachable ? (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-unavailable-state"
+                  >
+                    <div className="flex items-start gap-3">
+                      <FileTextIcon
+                        className="text-muted-foreground mt-0.5 size-5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="text-sm font-semibold">
+                          Fireflies sync unavailable
+                        </p>
+                        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                          {firefliesQuery.data.error?.trim()
+                            ? firefliesQuery.data.error
+                            : "Could not reach Fireflies right now. Try refreshing in a moment."}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                ) : firefliesQuery.data?.configured &&
+                  firefliesQuery.data.reachable &&
+                  firefliesQuery.data.workspace_bound &&
+                  firefliesQuery.data.meetings.length > 0 ? (
                   <ul
                     className="mt-3 space-y-3"
                     data-testid="fireflies-meetings-list"

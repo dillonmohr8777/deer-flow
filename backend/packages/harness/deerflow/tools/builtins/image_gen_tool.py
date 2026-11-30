@@ -33,7 +33,7 @@ from sqlalchemy import DateTime, Integer, String, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_organization_id, resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 
@@ -188,21 +188,21 @@ def _refund_quota_file(quota_file: Path, scope_key: str, day: str) -> None:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def _fallback_quota_path(out_dir: Path, env: Mapping[str, str]) -> Path:
+def _fallback_quota_path(env: Mapping[str, str]) -> Path:
     explicit = (env.get(MOMO_IMAGE_QUOTA_PATH_ENV) or "").strip()
     if explicit:
         return Path(explicit).resolve()
-    return (out_dir.parent / ".image-quota-daily.json").resolve()
+    return (get_paths().base_dir / "image-quota-daily.json").resolve()
 
 
-async def _reserve_quota_durable(scope_key: str, limit: int, out_dir: Path, env: Mapping[str, str]) -> tuple[bool, int, str]:
+async def _reserve_quota_durable(scope_key: str, limit: int, env: Mapping[str, str]) -> tuple[bool, int, str]:
     day = datetime.now(UTC).strftime("%Y-%m-%d")
     now = datetime.now(UTC)
     from deerflow.persistence.engine import get_session_factory
 
     factory = get_session_factory()
     if factory is None:
-        ok, used = await asyncio.to_thread(_reserve_quota_file, _fallback_quota_path(out_dir, env), scope_key, day, limit)
+        ok, used = await asyncio.to_thread(_reserve_quota_file, _fallback_quota_path(env), scope_key, day, limit)
         return ok, used, day
 
     await _ensure_quota_table(factory)
@@ -239,13 +239,13 @@ async def _reserve_quota_durable(scope_key: str, limit: int, out_dir: Path, env:
     return False, limit, day
 
 
-async def _refund_quota_durable(scope_key: str, day: str, out_dir: Path, env: Mapping[str, str]) -> None:
+async def _refund_quota_durable(scope_key: str, day: str, env: Mapping[str, str]) -> None:
     now = datetime.now(UTC)
     from deerflow.persistence.engine import get_session_factory
 
     factory = get_session_factory()
     if factory is None:
-        await asyncio.to_thread(_refund_quota_file, _fallback_quota_path(out_dir, env), scope_key, day)
+        await asyncio.to_thread(_refund_quota_file, _fallback_quota_path(env), scope_key, day)
         return
     await _ensure_quota_table(factory)
     async with factory() as session, session.begin():
@@ -413,7 +413,7 @@ async def generate_image(
 
     ws_id = resolve_organization_id() or user_id
     limit = _daily_limit(os.environ)
-    allowed, used, quota_day = await _reserve_quota_durable(ws_id, limit, out_dir, os.environ)
+    allowed, used, quota_day = await _reserve_quota_durable(ws_id, limit, os.environ)
     if not allowed:
         return json.dumps({"ok": False, "error": f"Workspace daily image generation limit reached ({limit}/day)."})
 
@@ -425,14 +425,14 @@ async def generate_image(
             env=os.environ,
         )
     except Exception as exc:
-        await _refund_quota_durable(ws_id, quota_day, out_dir, os.environ)
+        await _refund_quota_durable(ws_id, quota_day, os.environ)
         return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
 
     safe_name = _sanitize_filename(filename)
     try:
         final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes)
     except (ValueError, OSError):
-        await _refund_quota_durable(ws_id, quota_day, out_dir, os.environ)
+        await _refund_quota_durable(ws_id, quota_day, os.environ)
         return json.dumps({"ok": False, "error": "Invalid output filename."})
 
     virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{final_name}"

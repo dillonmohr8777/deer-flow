@@ -310,6 +310,19 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert cf_res.detail["branch"] == "momo-preview"
     assert cf_res.detail["preview_url"] == "https://momo-preview.demo-hub.pages.dev/spring/"
 
+    # Operator binding with an invalid non-preview preview_branch is rejected even when payload omits branch!
+    bad_cf_env = {
+        "CF_ACCOUNT_ID": "acct-1",
+        "CF_API_TOKEN": SYNTH_CF_CRED,
+        "CF_PAGES_DRY_RUN": "false",
+        "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": [{"project": "demo-hub", "preview_branch": "production"}]}),
+    }
+    bad_cf_res = await SitePreviewDeployAdapter(env_getter=lambda: bad_cf_env).execute(
+        {"id": "s2", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Bad binding test</body></html>"}}
+    )
+    assert bad_cf_res.status == "failed"
+    assert bad_cf_res.detail["state"] == "invalid_preview_branch"
+
     # 3. WordPress draft adapter: refuses live publish status, creates draft cleanly.
     with pytest.raises(InvalidPayloadError, match="never auto-publish"):
         validate_wordpress_draft_payload("https://acme.example.com", {"title": "Post", "content": "<p>Body</p>", "status": "publish"})
@@ -410,6 +423,23 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
             assert "daily image generation limit" in third["error"]
         finally:
             await engine_restarted.dispose()
+
+        # Without SQL persistence, distinct thread output dirs in the SAME workspace still share ONE quota file!
+        monkeypatch.setattr("deerflow.persistence.engine.get_session_factory", lambda: None)
+        monkeypatch.setenv("MOMO_IMAGE_QUOTA_PATH", str(tmp_path / "shared-quota.json"))
+        monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "1")
+        monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(png_stub_1))
+        thread_a_out = tmp_path / "thread-a" / "outputs"
+        thread_b_out = tmp_path / "thread-b" / "outputs"
+        thread_a_out.mkdir(parents=True)
+        thread_b_out.mkdir(parents=True)
+        rt_a = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_a_out)}})
+        rt_b = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_b_out)}})
+        res_a = json.loads(await generate_image.coroutine(runtime=rt_a, prompt="Thread A image generation", filename="a.png"))
+        assert res_a["ok"] is True
+        res_b = json.loads(await generate_image.coroutine(runtime=rt_b, prompt="Thread B image generation", filename="b.png"))
+        assert res_b["ok"] is False
+        assert "daily image generation limit" in res_b["error"]
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
