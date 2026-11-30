@@ -1023,9 +1023,12 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
         tool_names = [*tool_names, *MOMOBOT_MAX_ADMIN_DIAGNOSTIC_TOOL_NAMES]
 
     from deerflow.projects.access import matching_client_project_access
+    from deerflow.tools.builtins.publishing_tools import PUBLISHING_READ_TOOL_NAMES, publishing_integrations_configured
 
     if agent_name == MOMOBOT_MAX_NAME and tool_names is not None and cfg.get("user_role") in {"user", "exec", "admin"} and not cfg.get("is_subagent") and not cfg.get("channel_name"):
         tool_names = [*tool_names, "propose_action"]
+        if publishing_integrations_configured():
+            tool_names = [*tool_names, *PUBLISHING_READ_TOOL_NAMES]
         if matching_client_project_access(cfg) is not None:
             tool_names = [*tool_names, "list_project_documents", "read_project_document", "verify_quote"]
     from deerflow.tools.client_work_plan_access import CLIENT_WORK_PLAN_TOOL_NAMES, matching_client_work_plan_access
@@ -1123,7 +1126,13 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
             # Server-owned tool ceiling for delegated children (task/batch_task).
             # Always written, so a caller-supplied value never survives.
             # Max proposal filing belongs to the authenticated staff lead.
-            "tool_names": [name for name in tool_names if agent_name != MOMOBOT_MAX_NAME or name != "propose_action"] if tool_names is not None else None,
+            "tool_names": [
+                name
+                for name in tool_names
+                if agent_name != MOMOBOT_MAX_NAME or name not in {"propose_action", *PUBLISHING_READ_TOOL_NAMES}
+            ]
+            if tool_names is not None
+            else None,
             "mcp_plugins": getattr(agent_config, "mcp_plugins", None),
             "available_skills": sorted(available_skills) if available_skills is not None else None,
             "allowed_subagents": list(allowed_subagents) if allowed_subagents is not None else None,

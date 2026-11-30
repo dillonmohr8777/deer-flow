@@ -55,6 +55,7 @@ from app.gateway.routers import (
     project_documents,
     project_thread_files,
     projects,
+    publishing,
     reports,
     runs,
     scheduled_tasks,
@@ -1435,6 +1436,7 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Approvals inbox (agent-proposed outbound actions) is mounted at /api/approvals
     app.include_router(approvals.router)
+    app.include_router(publishing.router)
     # Workspace-scoped Reports & Leads API is mounted at /api/reports
     app.include_router(reports.router)
     # Momentum-internal, staff only (private instance + staff role, else 404):

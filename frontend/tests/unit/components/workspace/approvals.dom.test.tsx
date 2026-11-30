@@ -3,9 +3,13 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ApprovalsBody } from "@/components/workspace/approvals/approvals";
 import {
+  TYPE_LABEL,
+  approvalStatusLabel,
   fieldsFor,
+  isDryRunReceipt,
   isReadyToSend,
   statusTone,
+  targetLabel,
 } from "@/components/workspace/approvals/approvals-data";
 import type { Approval } from "@/core/approvals";
 
@@ -263,5 +267,95 @@ describe("approvals-data", () => {
     expect(isReadyToSend(approval({ status: "executed" }))).toBe(false);
     expect(fieldsFor("ad_change")).toBeNull();
     expect(fieldsFor("email")?.map((f) => f.key)).toEqual(["subject", "body"]);
+    expect(fieldsFor("buffer_post")?.map((f) => f.key)).toEqual([
+      "service",
+      "text",
+      "mode",
+      "due_at",
+    ]);
+    expect(fieldsFor("gbp_post")?.map((f) => f.key)).toEqual([
+      "summary",
+      "topic_type",
+      "cta_action",
+      "cta_url",
+    ]);
+    expect(fieldsFor("gbp_review_reply")?.map((f) => f.key)).toEqual([
+      "comment",
+    ]);
+    expect(TYPE_LABEL.buffer_post).toBe("Buffer social post");
+    expect(TYPE_LABEL.gbp_post).toBe("Google Business Profile post");
+    expect(TYPE_LABEL.gbp_review_reply).toBe("GBP review reply");
+    expect(targetLabel("buffer_post")).toBe("Buffer channel id");
+    expect(targetLabel("gbp_post")).toBe("GBP location resource");
+    expect(targetLabel("gbp_review_reply")).toBe("GBP review resource");
+    expect(
+      isDryRunReceipt(
+        approval({
+          action_type: "gbp_post",
+          status: "approved",
+          execution_result: { state: "dry_run" },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      approvalStatusLabel(
+        approval({
+          action_type: "gbp_post",
+          status: "executed",
+          execution_result: { state: "published", google_state: "LIVE" },
+        }),
+      ),
+    ).toBe("Published");
+    expect(
+      approvalStatusLabel(
+        approval({
+          action_type: "gbp_post",
+          status: "approved",
+          execution_result: { state: "processing", google_state: "PROCESSING" },
+        }),
+      ),
+    ).toBe("Processing on Google");
+    expect(
+      approvalStatusLabel(
+        approval({
+          action_type: "gbp_post",
+          status: "failed",
+          execution_result: { state: "rejected", google_state: "REJECTED" },
+        }),
+      ),
+    ).toBe("Rejected by Google");
+  });
+
+  it("initializes and normalizes alias-based GBP payloads without keeping conflicting aliases", () => {
+    mocks.rows = [
+      approval({
+        id: "gbp-alias-1",
+        action_type: "gbp_post",
+        title: "GBP alias draft",
+        target: "accounts/100001/locations/200001",
+        payload: { text: "Original alias copy", topicType: "STANDARD" },
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("GBP alias draft"));
+    const summaryInput = screen.getByLabelText<HTMLTextAreaElement>(
+      "GBP post text (no phone numbers, emails, or URLs)",
+    );
+    expect(summaryInput.value).toBe("Original alias copy");
+    // Untouched alias-based payload should not require saving before approval.
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Save edits" })
+        .disabled,
+    ).toBe(true);
+
+    fireEvent.change(summaryInput, { target: { value: "Edited canonical copy" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save edits" }));
+    expect(mocks.edit).toHaveBeenCalledWith({
+      id: "gbp-alias-1",
+      edit: {
+        target: "accounts/100001/locations/200001",
+        payload: { summary: "Edited canonical copy", topicType: "STANDARD" },
+      },
+    });
   });
 });
