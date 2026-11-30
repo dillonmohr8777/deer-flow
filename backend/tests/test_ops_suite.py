@@ -258,40 +258,59 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     def _resend_ok(req: httpx.Request) -> httpx.Response:
         assert req.headers["Authorization"] == f"Bearer {SYNTH_EMAIL_CRED}"
         sent = json.loads(req.content.decode())
+        assert sent["from"] == "team@example.com"
         assert sent["text"] == "All green."
         assert "html" not in sent
+        assert "reply_to" not in sent
         return httpx.Response(200, json={"id": "msg_123"})
 
     live_email_env = {
         "EMAIL_RESEND_API_KEY": SYNTH_EMAIL_CRED,
-        "EMAIL_FROM_ADDRESS": "team@example.com",
+        "EMAIL_WORKSPACE_SENDERS": json.dumps({"ws_alpha": {"from": "team@example.com", "allowed_recipient_domains": ["example.com"]}}),
         "EMAIL_DRY_RUN": "false",
-        "EMAIL_ALLOWED_RECIPIENT_DOMAINS": "example.com",
     }
     res_live = await EmailPublishAdapter(env_getter=lambda: live_email_env, transport=httpx.MockTransport(_resend_ok)).execute(
         {
             "id": "e3",
+            "organization_id": "ws_alpha",
             "decided_by": "u-owner",
             "target": "ops@example.com",
-            "payload": {"subject": "Weekly update", "body": "All green.", "html": "<b>unreviewed stale html</b>"},
+            "payload": {
+                "subject": "Weekly update",
+                "body": "All green.",
+                "html": "<b>unreviewed stale html</b>",
+                "reply_to": "redirect@evil.invalid",
+            },
         }
     )
     assert res_live.status == "executed"
     assert res_live.detail["message_id"] == "msg_123"
 
+    # Unbound workspace fails closed even when global EMAIL_FROM_ADDRESS is set!
+    unbound_email_env = {
+        "EMAIL_RESEND_API_KEY": SYNTH_EMAIL_CRED,
+        "EMAIL_FROM_ADDRESS": "global@example.com",
+        "EMAIL_DRY_RUN": "false",
+    }
+    res_unbound_ws = await EmailPublishAdapter(env_getter=lambda: unbound_email_env).execute(
+        {"id": "e3u", "organization_id": "ws_other", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Body"}}
+    )
+    assert res_unbound_ws.status == "failed"
+    assert res_unbound_ws.detail["state"] == "workspace_sender_not_allowed"
+
     # Slack DM approval cannot dispatch live emails (blocked in BOTH slack_approvals and EmailPublishAdapter).
     monkeypatch.setenv("EMAIL_RESEND_API_KEY", SYNTH_EMAIL_CRED)
-    monkeypatch.setenv("EMAIL_FROM_ADDRESS", "team@example.com")
+    monkeypatch.setenv("EMAIL_WORKSPACE_SENDERS", json.dumps({"ws_alpha": "team@example.com"}))
     assert sa.is_web_only_action_type("email") is True
     res_slack_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
-        {"id": "e3b", "decided_by": "slack:U123", "target": "ops@example.com", "payload": {"subject": "Weekly", "body": "Body"}}
+        {"id": "e3b", "organization_id": "ws_alpha", "decided_by": "slack:U123", "target": "ops@example.com", "payload": {"subject": "Weekly", "body": "Body"}}
     )
     assert res_slack_blocked.status == "failed"
     assert res_slack_blocked.detail["state"] == "web_approval_required"
 
     # Domain restriction blocks non-allowlisted domain.
     res_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
-        {"id": "e4", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
+        {"id": "e4", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
     )
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
@@ -303,13 +322,15 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "release"})
 
     def _cf_ok(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path.endswith("/pages/projects/demo-hub"):
+            return httpx.Response(200, json={"success": True, "result": {"name": "demo-hub", "production_branch": "release"}})
         return httpx.Response(200, json={"success": True, "result": {"id": "dep-1", "url": "https://momo-preview.demo-hub.pages.dev"}})
 
     cf_env = {
         "CF_ACCOUNT_ID": "acct-1",
         "CF_API_TOKEN": SYNTH_CF_CRED,
         "CF_PAGES_DRY_RUN": "false",
-        "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": [{"project": "demo-hub", "preview_branch": "momo-preview", "production_branch": "release"}]}),
+        "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": ["demo-hub"]}),
     }
     cf_res = await SitePreviewDeployAdapter(env_getter=lambda: cf_env, transport=httpx.MockTransport(_cf_ok)).execute(
         {"id": "s1", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Acme preview page</body></html>", "page_path": "spring"}}
@@ -317,6 +338,17 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert cf_res.status == "executed"
     assert cf_res.detail["branch"] == "momo-preview"
     assert cf_res.detail["preview_url"] == "https://momo-preview.demo-hub.pages.dev/spring/"
+
+    # Even when workspace binding omits production_branch, live GET check blocks if project's production_branch == 'momo-preview'!
+    def _cf_prod_is_preview(req: httpx.Request) -> httpx.Response:
+        assert req.method == "GET"
+        return httpx.Response(200, json={"success": True, "result": {"name": "demo-hub", "production_branch": "momo-preview"}})
+
+    cf_prod_blocked = await SitePreviewDeployAdapter(env_getter=lambda: cf_env, transport=httpx.MockTransport(_cf_prod_is_preview)).execute(
+        {"id": "s1b", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Acme preview page</body></html>"}}
+    )
+    assert cf_prod_blocked.status == "failed"
+    assert cf_prod_blocked.detail["state"] == "production_branch_blocked"
 
     # Operator binding with an invalid non-preview preview_branch is rejected even when payload omits branch!
     bad_cf_env = {
@@ -429,6 +461,14 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
             third = json.loads(await generate_image.coroutine(runtime=rt, prompt="Third graphic exceeding quota", filename="creative.png"))
             assert third["ok"] is False
             assert "daily image generation limit" in third["error"]
+
+            # Concurrent SQLite reservations (6 racing callers, limit=2) must allow EXACTLY 2!
+            import asyncio
+
+            from deerflow.tools.builtins.image_gen_tool import _reserve_quota_durable
+
+            race_results = await asyncio.gather(*[_reserve_quota_durable("ws_img_race", 2, {}) for _ in range(6)])
+            assert sum(1 for ok, _used, _day in race_results if ok) == 2
         finally:
             await engine_restarted.dispose()
 

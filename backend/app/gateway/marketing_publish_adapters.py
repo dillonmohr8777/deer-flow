@@ -40,6 +40,7 @@ from deerflow.integrations.marketing_validators import (
 EMAIL_RESEND_API_KEY_ENV = "EMAIL_RESEND_API_KEY"
 RESEND_API_KEY_ENV = "RESEND_API_KEY"
 EMAIL_FROM_ADDRESS_ENV = "EMAIL_FROM_ADDRESS"
+EMAIL_WORKSPACE_SENDERS_ENV = "EMAIL_WORKSPACE_SENDERS"
 EMAIL_DRY_RUN_ENV = "EMAIL_DRY_RUN"
 EMAIL_ALLOWED_RECIPIENT_DOMAINS_ENV = "EMAIL_ALLOWED_RECIPIENT_DOMAINS"
 EMAIL_API_URL_ENV = "EMAIL_RESEND_API_URL"
@@ -119,18 +120,23 @@ class EmailPublishAdapter:
 
     async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
         env = self._env()
+        action_id = str(action.get("id") or "")
         api_cred = (env.get(EMAIL_RESEND_API_KEY_ENV) or env.get(RESEND_API_KEY_ENV) or "").strip()
-        from_addr = (env.get(EMAIL_FROM_ADDRESS_ENV) or "").strip()
-        if not api_cred or not from_addr:
+        global_from = (env.get(EMAIL_FROM_ADDRESS_ENV) or "").strip()
+        try:
+            ws_senders = _parse_json_map(env, EMAIL_WORKSPACE_SENDERS_ENV)
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "resend", "state": "config_error", "action_id": action_id}, error=str(exc))
+
+        if not api_cred or (not ws_senders and not global_from):
             return AdapterOutcome(
                 "approved",
                 {
                     "state": "ready_to_send",
-                    "note": "Approved. Email sending is not configured yet (set EMAIL_RESEND_API_KEY and EMAIL_FROM_ADDRESS); send this manually.",
+                    "note": "Approved. Email sending is not configured yet (set EMAIL_RESEND_API_KEY and EMAIL_WORKSPACE_SENDERS); send this manually.",
                 },
             )
 
-        action_id = str(action.get("id") or "")
         decided_by = str(action.get("decided_by") or "").strip().lower()
         if decided_by.startswith("slack:"):
             return AdapterOutcome(
@@ -142,33 +148,76 @@ class EmailPublishAdapter:
         payload = action.get("payload") if isinstance(action.get("payload"), dict) else {}
         subject = str(payload.get("subject") or "").strip()
         body = str(payload.get("body") or "").strip()
+        ws_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
 
         if "\r" in target or "\n" in target or not _EMAIL_ADDR_RE.fullmatch(target):
             return AdapterOutcome("failed", {"provider": "resend", "state": "invalid_recipient", "action_id": action_id}, error="Invalid recipient email address")
         if "\r" in subject or "\n" in subject or not subject or not body:
             return AdapterOutcome("failed", {"provider": "resend", "state": "invalid_payload", "action_id": action_id}, error="Email requires single-line subject and non-empty body")
 
-        allowed_domains_raw = (env.get(EMAIL_ALLOWED_RECIPIENT_DOMAINS_ENV) or "").strip()
-        if allowed_domains_raw:
-            allowed_domains = {d.strip().lower() for d in allowed_domains_raw.split(",") if d.strip()}
-            recipient_domain = target.rsplit("@", 1)[-1].lower()
-            if recipient_domain not in allowed_domains:
-                return AdapterOutcome(
-                    "failed",
-                    {"provider": "resend", "state": "recipient_domain_blocked", "action_id": action_id},
-                    error=f"Recipient domain {recipient_domain!r} is not in EMAIL_ALLOWED_RECIPIENT_DOMAINS",
-                )
+        # Resolve explicit workspace-to-sender binding (fail closed for unbound workspaces in live mode).
+        raw_binding = ws_senders.get(ws_id) if ws_id else None
+        bound_from = ""
+        bound_domains: set[str] | None = None
+        if isinstance(raw_binding, str):
+            bound_from = raw_binding.strip()
+        elif isinstance(raw_binding, dict):
+            bound_from = str(raw_binding.get("from") or raw_binding.get("from_address") or "").strip()
+            raw_doms = raw_binding.get("allowed_recipient_domains")
+            if isinstance(raw_doms, list):
+                cleaned_doms = {str(d).strip().lower() for d in raw_doms if isinstance(d, str) and d.strip()}
+                if cleaned_doms:
+                    bound_domains = cleaned_doms
 
         dry_run = _env_dry_run(env, EMAIL_DRY_RUN_ENV, default=True) or bool(payload.get("dry_run"))
+        effective_from = bound_from or (global_from if dry_run and not ws_senders else "")
         base_receipt = {
             "provider": "resend",
             "action_id": action_id,
+            "workspace_id": ws_id or None,
             "to": target,
-            "from": from_addr,
+            "from": effective_from,
             "subject": subject[:200],
             "dry_run": dry_run,
             "timestamp_utc": datetime.now(UTC).isoformat(),
         }
+
+        if not ws_id or not bound_from:
+            if dry_run and not ws_senders and global_from:
+                return AdapterOutcome(
+                    "approved",
+                    {
+                        **base_receipt,
+                        "state": "dry_run",
+                        "note": "Validated in dry-run mode (EMAIL_DRY_RUN=true). Bind EMAIL_WORKSPACE_SENDERS to send live email.",
+                    },
+                )
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "workspace_sender_not_allowed"},
+                error=f"Workspace {ws_id or '<unset>'!r} has no operator sender binding in EMAIL_WORKSPACE_SENDERS",
+            )
+
+        if "\r" in bound_from or "\n" in bound_from:
+            return AdapterOutcome("failed", {**base_receipt, "state": "config_error"}, error="Bound workspace sender address contains invalid characters")
+
+        recipient_domain = target.rsplit("@", 1)[-1].lower()
+        if bound_domains is not None and recipient_domain not in bound_domains:
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "recipient_domain_blocked"},
+                error=f"Recipient domain {recipient_domain!r} is not allowed for workspace {ws_id!r}",
+            )
+        allowed_domains_raw = (env.get(EMAIL_ALLOWED_RECIPIENT_DOMAINS_ENV) or "").strip()
+        if allowed_domains_raw:
+            allowed_domains = {d.strip().lower() for d in allowed_domains_raw.split(",") if d.strip()}
+            if recipient_domain not in allowed_domains:
+                return AdapterOutcome(
+                    "failed",
+                    {**base_receipt, "state": "recipient_domain_blocked"},
+                    error=f"Recipient domain {recipient_domain!r} is not in EMAIL_ALLOWED_RECIPIENT_DOMAINS",
+                )
+
         if dry_run:
             return AdapterOutcome("approved", {**base_receipt, "state": "dry_run", "note": "Validated in dry-run mode (EMAIL_DRY_RUN=true). No live email sent."})
 
@@ -177,17 +226,14 @@ class EmailPublishAdapter:
         except InvalidPayloadError as exc:
             return AdapterOutcome("failed", {**base_receipt, "state": "config_error"}, error=str(exc))
 
-        # Always send the exact human-reviewed plain-text body; never forward an unexposed
-        # payload.html field that could diverge from reviewer edits in the approval form.
+        # Always send only the exact operator-bound sender and human-reviewed fields (to, subject, text);
+        # never forward unexposed payload.html or payload.reply_to fields from the approval payload.
         req_body: dict[str, Any] = {
-            "from": from_addr,
+            "from": bound_from,
             "to": [target],
             "subject": subject,
             "text": body,
         }
-        reply_to = payload.get("reply_to")
-        if isinstance(reply_to, str) and _EMAIL_ADDR_RE.fullmatch(reply_to.strip()):
-            req_body["reply_to"] = reply_to.strip()
 
         kw: dict[str, Any] = {"timeout": 20.0, "follow_redirects": False}
         if self._transport is not None:
@@ -361,24 +407,65 @@ class SitePreviewDeployAdapter:
         manifest_path = f"/{page_path}/index.html" if page_path else "/index.html"
         file_hash = hashlib.md5(html_bytes).hexdigest()  # noqa: S324 - Cloudflare Pages manifest requires MD5/SHA key
         manifest = json.dumps({manifest_path: file_hash})
-        url = f"{api_base}/accounts/{account_id}/pages/projects/{target}/deployments"
+        project_url = f"{api_base}/accounts/{account_id}/pages/projects/{target}"
+        deploy_endpoint = f"{project_url}/deployments"
         kw: dict[str, Any] = {"timeout": 30.0, "follow_redirects": False}
         if self._transport is not None:
             kw["transport"] = self._transport
-        try:
-            async with httpx.AsyncClient(**kw) as client:
+        async with httpx.AsyncClient(**kw) as client:
+            # Verify the Cloudflare project's live production_branch before deploying so an
+            # incomplete operator binding can never target the actual production branch.
+            try:
+                proj_resp = await client.get(
+                    project_url,
+                    headers={"Authorization": f"Bearer {cf_cred}"},
+                )
+            except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                return AdapterOutcome(
+                    "failed",
+                    {**base_receipt, "state": "production_branch_unverified"},
+                    error=_scrub(f"Could not verify Cloudflare Pages production_branch ({type(exc).__name__})", (cf_cred,)),
+                )
+            if proj_resp.status_code != 200:
+                return AdapterOutcome(
+                    "failed",
+                    {**base_receipt, "state": "production_branch_unverified", "http_status": proj_resp.status_code},
+                    error=_scrub(
+                        f"Could not verify Cloudflare Pages project production_branch before deploy (HTTP {proj_resp.status_code})",
+                        (cf_cred,),
+                    ),
+                )
+            try:
+                proj_body = proj_resp.json()
+                proj_result = proj_body.get("result") if isinstance(proj_body, dict) else None
+                live_prod_branch = str((proj_result or {}).get("production_branch") or "").strip().lower()
+            except Exception:
+                live_prod_branch = ""
+            if not live_prod_branch:
+                return AdapterOutcome(
+                    "failed",
+                    {**base_receipt, "state": "production_branch_unverified"},
+                    error=f"Cloudflare Pages project {target!r} did not report a production_branch; refusing live deploy.",
+                )
+            if branch == live_prod_branch:
+                return AdapterOutcome(
+                    "failed",
+                    {**base_receipt, "state": "production_branch_blocked", "production_branch": live_prod_branch},
+                    error=f"Refusing to deploy to live Cloudflare Pages production branch {live_prod_branch!r}",
+                )
+            try:
                 resp = await client.post(
-                    url,
+                    deploy_endpoint,
                     headers={"Authorization": f"Bearer {cf_cred}"},
                     data={"branch": branch, "manifest": manifest},
                     files={file_hash: ("index.html", html_bytes, "text/html; charset=utf-8")},
                 )
-        except (httpx.TimeoutException, httpx.HTTPError) as exc:
-            return AdapterOutcome(
-                "approved",
-                {**base_receipt, "state": "outcome_unknown"},
-                error=_scrub(f"outcome_unknown: Cloudflare Pages deploy transport error ({type(exc).__name__})", (cf_cred,)),
-            )
+            except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                return AdapterOutcome(
+                    "approved",
+                    {**base_receipt, "state": "outcome_unknown"},
+                    error=_scrub(f"outcome_unknown: Cloudflare Pages deploy transport error ({type(exc).__name__})", (cf_cred,)),
+                )
 
         if resp.status_code >= 500:
             return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "http_status": resp.status_code}, error=f"Cloudflare Pages returned HTTP {resp.status_code}")

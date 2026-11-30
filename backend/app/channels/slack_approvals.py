@@ -43,8 +43,8 @@ def is_web_only_action_type(action_type: str | None) -> bool:
         return True
     if action_type == "email":
         has_cred = bool((os.environ.get("EMAIL_RESEND_API_KEY") or os.environ.get("RESEND_API_KEY") or "").strip())
-        has_from = bool((os.environ.get("EMAIL_FROM_ADDRESS") or "").strip())
-        if has_cred and has_from:
+        has_sender = bool((os.environ.get("EMAIL_WORKSPACE_SENDERS") or os.environ.get("EMAIL_FROM_ADDRESS") or "").strip())
+        if has_cred and has_sender:
             return True
     return False
 

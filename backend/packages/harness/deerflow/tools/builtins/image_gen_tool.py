@@ -29,8 +29,8 @@ from urllib.parse import urlparse
 
 import httpx
 from langchain.tools import tool
-from sqlalchemy import DateTime, Integer, String, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import DateTime, Integer, String, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
@@ -206,35 +206,58 @@ async def _reserve_quota_durable(scope_key: str, limit: int, env: Mapping[str, s
         return ok, used, day
 
     await _ensure_quota_table(factory)
-    for _attempt in range(3):
+    for attempt in range(6):
         try:
             async with factory() as session, session.begin():
-                row = (
-                    await session.execute(
-                        select(WorkspaceImageQuotaRow)
-                        .where(
+                # Atomic conditional UPDATE executes safely under both SQLite write locks
+                # and PostgreSQL row locks without relying on SELECT ... FOR UPDATE.
+                upd = await session.execute(
+                    update(WorkspaceImageQuotaRow)
+                    .where(
+                        WorkspaceImageQuotaRow.workspace_id == scope_key,
+                        WorkspaceImageQuotaRow.usage_date == day,
+                        WorkspaceImageQuotaRow.used_count < limit,
+                    )
+                    .values(
+                        used_count=WorkspaceImageQuotaRow.used_count + 1,
+                        updated_at=now,
+                    )
+                )
+                if upd.rowcount and upd.rowcount > 0:
+                    new_used = await session.scalar(
+                        select(WorkspaceImageQuotaRow.used_count).where(
                             WorkspaceImageQuotaRow.workspace_id == scope_key,
                             WorkspaceImageQuotaRow.usage_date == day,
                         )
-                        .with_for_update()
                     )
-                ).scalar_one_or_none()
-                if row is None:
-                    row = WorkspaceImageQuotaRow(
+                    return True, int(new_used or 1), day
+
+                existing = await session.scalar(
+                    select(WorkspaceImageQuotaRow.used_count).where(
+                        WorkspaceImageQuotaRow.workspace_id == scope_key,
+                        WorkspaceImageQuotaRow.usage_date == day,
+                    )
+                )
+                if existing is not None:
+                    return False, int(existing), day
+
+                session.add(
+                    WorkspaceImageQuotaRow(
                         workspace_id=scope_key,
                         usage_date=day,
                         used_count=1,
                         updated_at=now,
                     )
-                    session.add(row)
-                    return True, 1, day
-                if row.used_count >= limit:
-                    return False, row.used_count, day
-                row.used_count += 1
-                row.updated_at = now
-                return True, row.used_count, day
+                )
+                return True, 1, day
         except IntegrityError:
-            # Concurrent first insert for this (workspace_id, day); retry under row lock.
+            # Concurrent first insert for this (workspace_id, day); retry via atomic UPDATE.
+            continue
+        except OperationalError:
+            # Transient SQLite write-lock contention under concurrent reservations.
+            if attempt == 5:
+                raise
+            await asyncio.sleep(0.02 * (attempt + 1))
             continue
     return False, limit, day
 
@@ -249,19 +272,18 @@ async def _refund_quota_durable(scope_key: str, day: str, env: Mapping[str, str]
         return
     await _ensure_quota_table(factory)
     async with factory() as session, session.begin():
-        row = (
-            await session.execute(
-                select(WorkspaceImageQuotaRow)
-                .where(
-                    WorkspaceImageQuotaRow.workspace_id == scope_key,
-                    WorkspaceImageQuotaRow.usage_date == day,
-                )
-                .with_for_update()
+        await session.execute(
+            update(WorkspaceImageQuotaRow)
+            .where(
+                WorkspaceImageQuotaRow.workspace_id == scope_key,
+                WorkspaceImageQuotaRow.usage_date == day,
+                WorkspaceImageQuotaRow.used_count > 0,
             )
-        ).scalar_one_or_none()
-        if row is not None and row.used_count > 0:
-            row.used_count -= 1
-            row.updated_at = now
+            .values(
+                used_count=WorkspaceImageQuotaRow.used_count - 1,
+                updated_at=now,
+            )
+        )
 
 
 def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes) -> tuple[str, Path]:
