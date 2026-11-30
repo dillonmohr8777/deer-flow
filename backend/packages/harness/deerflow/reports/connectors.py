@@ -53,6 +53,8 @@ class ConnectorHealthSnapshot:
     last_synced_at: datetime | None
     detail: str
     required_credential_refs: tuple[str, ...]
+    sync_window_start: datetime | None = None
+    sync_window_end: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +65,8 @@ class ConnectorHealthSnapshot:
             "capability_summary": self.capability_summary,
             "external_account_ref": self.external_account_ref,
             "last_synced_at": self.last_synced_at.isoformat() if self.last_synced_at else None,
+            "sync_window_start": self.sync_window_start.isoformat() if self.sync_window_start else None,
+            "sync_window_end": self.sync_window_end.isoformat() if self.sync_window_end else None,
             "detail": self.detail,
             "required_credential_refs": list(self.required_credential_refs),
         }
@@ -88,6 +92,17 @@ def _utc_aware(ts: datetime | None) -> datetime | None:
     if ts.tzinfo is None:
         return ts.replace(tzinfo=UTC)
     return ts.astimezone(UTC)
+
+
+def _parse_metadata_dt(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return _utc_aware(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return _utc_aware(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
 
 
 class ReportReadConnector(ABC):
@@ -153,6 +168,7 @@ class ReportReadConnector(ABC):
         if binding is not None and binding.workspace_id != workspace_id:
             raise ValueError("Connector binding workspace mismatch")
         status, detail = self._effective_status(binding, now=now)
+        meta = binding.metadata if binding else {}
         return ConnectorHealthSnapshot(
             connector_key=self.key,
             display_name=self.display_name,
@@ -161,6 +177,8 @@ class ReportReadConnector(ABC):
             capability_summary=self.capability_summary,
             external_account_ref=binding.external_account_ref if binding else None,
             last_synced_at=_utc_aware(binding.last_synced_at) if binding else None,
+            sync_window_start=_parse_metadata_dt(meta.get("synced_window_start")),
+            sync_window_end=_parse_metadata_dt(meta.get("synced_window_end")),
             detail=detail,
             required_credential_refs=self.required_credential_refs,
         )

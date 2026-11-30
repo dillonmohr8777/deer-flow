@@ -480,57 +480,96 @@ class ReportsRepository:
                 "synced": False,
                 "status": read_result.status,
                 "ingested_count": None,
+                "updated_count": 0,
+                "quarantined_count": 0,
                 "detail": read_result.detail,
             }
 
         synced_at = _utc_dt(read_result.synced_at) if read_result.synced_at is not None else anchor
         ingested = 0
+        updated = 0
+        quarantined = 0
         async with self.session_factory() as session, session.begin():
             for item in read_result.records:
                 lead_name = str(item.get("lead_name") or "").strip()
                 if not lead_name:
+                    quarantined += 1
                     continue
-                category = validate_lead_category(item.get("lead_type"))
-                ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else None
-                if ext_id:
-                    dup = (
-                        await session.execute(
-                            select(ReportLeadRecordRow).where(
-                                ReportLeadRecordRow.workspace_id == workspace_id,
-                                ReportLeadRecordRow.source_connector == connector_key,
-                                ReportLeadRecordRow.external_lead_id == ext_id,
-                            )
-                        )
-                    ).scalar_one_or_none()
-                    if dup is not None:
-                        continue
                 raw_occurred = item.get("occurred_at")
+                occurred_at: datetime | None = None
                 if isinstance(raw_occurred, datetime):
                     occurred_at = _utc_dt(raw_occurred)
                 elif isinstance(raw_occurred, str) and raw_occurred.strip():
-                    occurred_at = _utc_dt(datetime.fromisoformat(raw_occurred.strip().replace("Z", "+00:00")))
-                else:
-                    occurred_at = synced_at
+                    try:
+                        occurred_at = _utc_dt(datetime.fromisoformat(raw_occurred.strip().replace("Z", "+00:00")))
+                    except ValueError:
+                        occurred_at = None
+                if occurred_at is None:
+                    # Never fabricate an event date from sync time; quarantine undated records.
+                    quarantined += 1
+                    continue
+
+                category = validate_lead_category(item.get("lead_type"))
+                ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else None
+                channel_val = (str(item.get("channel") or connector_key).strip() or "unknown")[:64]
+                campaign_val = str(item.get("campaign_name") or "").strip()[:255]
+                notes_val = str(item.get("notes") or "").strip()
                 match_status = str(item.get("match_status") or "pending_verification")
                 if match_status not in VALID_MATCH_STATUSES:
                     match_status = "pending_verification"
                 match_confidence = str(item.get("match_confidence") or "unverified")
                 if match_confidence not in VALID_MATCH_CONFIDENCES:
                     match_confidence = "unverified"
+
+                if ext_id:
+                    dup = (
+                        await session.execute(
+                            select(ReportLeadRecordRow)
+                            .where(
+                                ReportLeadRecordRow.workspace_id == workspace_id,
+                                ReportLeadRecordRow.source_connector == connector_key,
+                                ReportLeadRecordRow.external_lead_id == ext_id,
+                            )
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if dup is not None:
+                        changed = False
+                        for attr, new_val in (
+                            ("lead_name", lead_name[:255]),
+                            ("lead_type", category),
+                            ("channel", channel_val),
+                            ("campaign_name", campaign_val),
+                            ("match_status", match_status),
+                            ("match_confidence", match_confidence),
+                            ("occurred_at", occurred_at),
+                            ("notes", notes_val),
+                        ):
+                            cur_val = getattr(dup, attr)
+                            if attr == "occurred_at" and isinstance(cur_val, datetime):
+                                cur_val = _utc_dt(cur_val)
+                            if cur_val != new_val:
+                                setattr(dup, attr, new_val)
+                                changed = True
+                        if changed:
+                            dup.updated_at = synced_at
+                            updated += 1
+                        continue
+
                 session.add(
                     ReportLeadRecordRow(
                         id=str(uuid.uuid4()),
                         workspace_id=workspace_id,
                         lead_name=lead_name[:255],
                         lead_type=category,
-                        channel=(str(item.get("channel") or connector_key).strip() or "unknown")[:64],
+                        channel=channel_val,
                         source_connector=connector_key,
-                        campaign_name=str(item.get("campaign_name") or "").strip()[:255],
+                        campaign_name=campaign_val,
                         external_lead_id=ext_id,
                         match_status=match_status,
                         match_confidence=match_confidence,
                         occurred_at=occurred_at,
-                        notes=str(item.get("notes") or "").strip(),
+                        notes=notes_val,
                         created_at=synced_at,
                         updated_at=synced_at,
                     )
@@ -548,6 +587,24 @@ class ReportsRepository:
                     )
                 ).scalar_one_or_none()
                 if row_to_update is not None:
+                    meta = dict(row_to_update.metadata_json or {})
+                    cov_start = start_at
+                    cov_end = end_at
+                    prev_s_raw = meta.get("synced_window_start")
+                    prev_e_raw = meta.get("synced_window_end")
+                    if isinstance(prev_s_raw, str) and isinstance(prev_e_raw, str):
+                        try:
+                            prev_s = _utc_dt(datetime.fromisoformat(prev_s_raw.replace("Z", "+00:00")))
+                            prev_e = _utc_dt(datetime.fromisoformat(prev_e_raw.replace("Z", "+00:00")))
+                            # Expand coverage only when the windows overlap or touch contiguously.
+                            if prev_s <= cov_end and cov_start <= prev_e:
+                                cov_start = min(prev_s, cov_start)
+                                cov_end = max(prev_e, cov_end)
+                        except ValueError:
+                            pass
+                    meta["synced_window_start"] = cov_start.isoformat()
+                    meta["synced_window_end"] = cov_end.isoformat()
+                    row_to_update.metadata_json = meta
                     row_to_update.status = "connected"
                     row_to_update.last_synced_at = synced_at
                     row_to_update.detail = read_result.detail
@@ -557,6 +614,8 @@ class ReportsRepository:
             "synced": True,
             "status": "connected",
             "ingested_count": ingested,
+            "updated_count": updated,
+            "quarantined_count": quarantined,
             "detail": read_result.detail,
         }
 

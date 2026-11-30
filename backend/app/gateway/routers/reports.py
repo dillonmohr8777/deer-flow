@@ -127,6 +127,8 @@ class ConnectorHealthResponse(BaseModel):
     capability_summary: str
     external_account_ref: str | None = None
     last_synced_at: str | None = None
+    sync_window_start: str | None = None
+    sync_window_end: str | None = None
     detail: str
     required_credential_refs: list[str]
 

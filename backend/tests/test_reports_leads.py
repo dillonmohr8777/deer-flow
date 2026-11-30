@@ -105,28 +105,45 @@ def test_strict_integer_kpi_invariants_and_missing_feeds_never_zero():
     assert unsynced_summary.data_state == "pending"
     assert unsynced_summary.total_leads is None
 
-    # Connected connector whose last sync predates the requested period -> MUST stay pending / None (NEVER 0).
+    # Connected connector whose coverage window only covers last 7d -> MUST stay pending / None for full 30d period!
     period_start = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
     period_end = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
-    pre_window_connected = [
+    partial_window_connected = [
         {
             "connector_key": "google_ads",
             "status": "connected",
             "provides_leads": True,
-            "last_synced_at": datetime(2026, 10, 15, 0, 0, tzinfo=UTC).isoformat(),
+            "last_synced_at": datetime(2026, 11, 30, 0, 0, tzinfo=UTC).isoformat(),
+            "sync_window_start": datetime(2026, 11, 23, 0, 0, tzinfo=UTC).isoformat(),
+            "sync_window_end": datetime(2026, 11, 30, 0, 0, tzinfo=UTC).isoformat(),
         },
     ]
-    pre_window_summary = aggregate_lead_kpis([], pre_window_connected, period_start=period_start, period_end=period_end)
-    assert pre_window_summary.data_state == "pending"
-    assert pre_window_summary.total_leads is None
+    partial_window_summary = aggregate_lead_kpis([], partial_window_connected, period_start=period_start, period_end=period_end)
+    assert partial_window_summary.data_state == "pending"
+    assert partial_window_summary.total_leads is None
 
-    # Explicitly connected lead connector WITH a completed sync covering the period -> verified integer 0.
+    # Connected connector with last_synced_at but NO coverage window -> MUST stay pending / None!
+    no_window_connected = [
+        {
+            "connector_key": "google_ads",
+            "status": "connected",
+            "provides_leads": True,
+            "last_synced_at": datetime(2026, 11, 30, 0, 0, tzinfo=UTC).isoformat(),
+        },
+    ]
+    no_window_summary = aggregate_lead_kpis([], no_window_connected, period_start=period_start, period_end=period_end)
+    assert no_window_summary.data_state == "pending"
+    assert no_window_summary.total_leads is None
+
+    # Explicitly connected lead connector WITH a completed sync covering the full requested period -> verified integer 0.
     connected_connectors = [
         {
             "connector_key": "google_ads",
             "status": "connected",
             "provides_leads": True,
-            "last_synced_at": datetime(2026, 11, 29, 12, 0, tzinfo=UTC).isoformat(),
+            "last_synced_at": datetime(2026, 11, 30, 0, 0, tzinfo=UTC).isoformat(),
+            "sync_window_start": datetime(2026, 11, 1, 0, 0, tzinfo=UTC).isoformat(),
+            "sync_window_end": datetime(2026, 11, 30, 0, 0, tzinfo=UTC).isoformat(),
         },
     ]
     zero_verified = aggregate_lead_kpis([], connected_connectors, period_start=period_start, period_end=period_end)
@@ -507,7 +524,10 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     assert unwired_summary["kpis"]["data_state"] == "pending"
     assert unwired_summary["kpis"]["total_leads"] is None
 
-    # 2. Live fetcher bound: sync_connector ingests verified leads idempotently and unlocks verified counts.
+    # 2. Live fetcher bound: sync_connector ingests verified leads, quarantines undated rows,
+    # updates mutable match-back fields on re-sync, and enforces period-window coverage for zero counts.
+    sync_state = {"matched": False}
+
     async def live_gads_fetcher(_ws, _binding, _start, _end):
         return [
             {
@@ -516,11 +536,20 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
                 "channel": "google_ads",
                 "campaign_name": "Search Core",
                 "external_lead_id": "gads-lead-001",
-                "match_status": "matched",
-                "match_confidence": "high",
+                "match_status": "matched" if sync_state["matched"] else "pending_verification",
+                "match_confidence": "high" if sync_state["matched"] else "unverified",
                 "occurred_at": now - timedelta(days=1),
-            }
+            },
+            {
+                "lead_name": "Undated Record Must Be Quarantined",
+                "lead_type": "call",
+                "channel": "google_ads",
+                "external_lead_id": "gads-undated-001",
+            },
         ]
+
+    async def empty_gads_fetcher(_ws, _binding, _start, _end):
+        return []
 
     custom_registry = ConnectorRegistry(
         adapters=(
@@ -532,14 +561,47 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     first_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
     assert first_sync["synced"] is True
     assert first_sync["ingested_count"] == 1
-    # Re-running sync with the same external_lead_id deduplicates cleanly.
-    second_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
-    assert second_sync["synced"] is True
-    assert second_sync["ingested_count"] == 0
+    assert first_sync["updated_count"] == 0
+    assert first_sync["quarantined_count"] == 1
+    # Identical re-sync makes zero mutations.
+    noop_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert noop_sync["ingested_count"] == 0
+    assert noop_sync["updated_count"] == 0
+    # Re-sync with updated match-back state updates the existing lead and matched_leads KPI!
+    sync_state["matched"] = True
+    updated_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert updated_sync["ingested_count"] == 0
+    assert updated_sync["updated_count"] == 1
     synced_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
     assert synced_summary["kpis"]["data_state"] == "verified"
     assert synced_summary["kpis"]["total_leads"] == 1
     assert synced_summary["kpis"]["forms"] == 1
+    assert synced_summary["kpis"]["matched_leads"] == 1
+
+    # Syncing ONLY last_7d with zero leads gives verified 0 for last_7d, but MUST stay pending/None for last_30d!
+    empty_registry = ConnectorRegistry(
+        adapters=(
+            GoogleAdsReadConnector(live_fetcher=empty_gads_fetcher),
+            GscBigQueryReadConnector(),
+        )
+    )
+    empty_repo = ReportsRepository(org_world, connector_registry=empty_registry)
+    await empty_repo.upsert_connector_binding(
+        ORG_B,
+        connector_key="google_ads",
+        status="connected",
+        external_account_ref="acct-7d-only",
+        credential_ref="GOOGLE_ADS_OAUTH_REF",
+        last_synced_at=None,
+    )
+    res_7d = await empty_repo.sync_connector(ORG_B, "google_ads", period="last_7d", now=now)
+    assert res_7d["synced"] is True
+    sum_7d = await empty_repo.get_summary(ORG_B, period="last_7d", now=now)
+    assert sum_7d["kpis"]["data_state"] == "verified"
+    assert sum_7d["kpis"]["total_leads"] == 0
+    sum_30d = await empty_repo.get_summary(ORG_B, period="last_30d", now=now)
+    assert sum_30d["kpis"]["data_state"] == "pending"
+    assert sum_30d["kpis"]["total_leads"] is None
 
     # 3. Concurrent review-doc comments are inserted as separate rows so neither reviewer's comment is lost.
     doc = await default_repo.create_review_doc(

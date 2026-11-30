@@ -177,16 +177,26 @@ def _parse_sync_timestamp(raw: Any) -> datetime | None:
 def _has_verified_sync_for_period(
     snap: Mapping[str, Any],
     period_start: datetime | None,
+    period_end: datetime | None,
 ) -> bool:
     if snap.get("status") not in ("connected", "stale"):
         return False
     synced_at = _parse_sync_timestamp(snap.get("last_synced_at"))
     if synced_at is None:
         return False
-    if period_start is not None:
-        bound_start = period_start.replace(tzinfo=UTC) if period_start.tzinfo is None else period_start.astimezone(UTC)
-        if synced_at < bound_start:
+    if period_start is not None or period_end is not None:
+        cov_start = _parse_sync_timestamp(snap.get("sync_window_start"))
+        cov_end = _parse_sync_timestamp(snap.get("sync_window_end"))
+        if cov_start is None or cov_end is None:
             return False
+        if period_start is not None:
+            bound_start = period_start.replace(tzinfo=UTC) if period_start.tzinfo is None else period_start.astimezone(UTC)
+            if cov_start > bound_start:
+                return False
+        if period_end is not None:
+            bound_end = period_end.replace(tzinfo=UTC) if period_end.tzinfo is None else period_end.astimezone(UTC)
+            if cov_end < bound_end:
+                return False
     return True
 
 
@@ -199,18 +209,17 @@ def aggregate_lead_kpis(
     period_end: datetime | None = None,
 ) -> LeadKpiSummary:
     """Compute strict integer lead KPIs while refusing to treat missing feeds as 0."""
-    _ = period_end
     label = appointment_label.strip() or DEFAULT_APPOINTMENT_LABEL
     lead_sources = [snap for snap in connector_snapshots if snap.get("provides_leads", False)]
     verified_connected = tuple(
         str(snap["connector_key"])
         for snap in lead_sources
-        if _has_verified_sync_for_period(snap, period_start)
+        if _has_verified_sync_for_period(snap, period_start, period_end)
     )
     unverified_connected = tuple(
         str(snap["connector_key"])
         for snap in lead_sources
-        if snap.get("status") in ("connected", "stale") and not _has_verified_sync_for_period(snap, period_start)
+        if snap.get("status") in ("connected", "stale") and not _has_verified_sync_for_period(snap, period_start, period_end)
     )
     pending = tuple(
         dict.fromkeys(
@@ -221,7 +230,7 @@ def aggregate_lead_kpis(
         )
     )
     unavailable = tuple(str(snap["connector_key"]) for snap in lead_sources if snap.get("status") == "unavailable")
-    stale_only = any(snap.get("status") == "stale" for snap in lead_sources if _has_verified_sync_for_period(snap, period_start))
+    stale_only = any(snap.get("status") == "stale" for snap in lead_sources if _has_verified_sync_for_period(snap, period_start, period_end))
 
     lead_list = list(leads)
     # Fail closed: require evidence of a completed sync covering the requested period
