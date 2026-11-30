@@ -135,6 +135,17 @@ def test_strict_integer_kpi_invariants_and_missing_feeds_never_zero():
     assert no_window_summary.data_state == "pending"
     assert no_window_summary.total_leads is None
 
+    # Stored rows with NO verified connector coverage -> MUST still return None / pending (NEVER numeric partial totals)!
+    stored_row = [{"lead_type": "form", "source_connector": "google_ads"}]
+    unverified_with_rows = aggregate_lead_kpis(
+        stored_row,
+        [{"connector_key": "google_ads", "status": "unavailable", "provides_leads": True}],
+        period_start=period_start,
+        period_end=period_end,
+    )
+    assert unverified_with_rows.data_state == "unavailable"
+    assert unverified_with_rows.total_leads is None
+
     # Explicitly connected lead connector WITH a completed sync covering the full requested period -> verified integer 0.
     connected_connectors = [
         {
@@ -152,6 +163,21 @@ def test_strict_integer_kpi_invariants_and_missing_feeds_never_zero():
     assert zero_verified.forms == 0
     assert zero_verified.calls == 0
     assert zero_verified.appointments == 0
+
+    # Rows belonging to an unverified/unavailable connector are excluded even when another connector is verified.
+    mixed_connectors = [
+        *connected_connectors,
+        {"connector_key": "meta_ads", "status": "unavailable", "provides_leads": True},
+    ]
+    mixed_leads = [
+        {"lead_type": "form", "source_connector": "google_ads"},
+        {"lead_type": "call", "source_connector": "meta_ads"},
+    ]
+    mixed_summary = aggregate_lead_kpis(mixed_leads, mixed_connectors, period_start=period_start, period_end=period_end)
+    assert mixed_summary.data_state == "partial"
+    assert mixed_summary.total_leads == 1
+    assert mixed_summary.forms == 1
+    assert mixed_summary.calls == 0
 
 
 def test_google_doc_url_validation_and_period_windows():
@@ -286,7 +312,12 @@ async def test_reports_api_missing_feeds_pending_never_zero_and_workspace_isolat
     repo: ReportsRepository = app.state.reports_repo
     now = datetime.now(UTC)
 
-    # Seed ORG_A with connected lead sources + custom appointment label + 4 verified leads (1 outside 7d).
+    # Seed ORG_A with connected lead sources + verified sync window coverage + custom appointment label + 3 leads.
+    cov_meta = {
+        "synced_window_start": (now - timedelta(days=31)).isoformat(),
+        "synced_window_end": now.isoformat(),
+        "coverage_complete": True,
+    }
     await repo.set_appointment_label(ORG_A, "Booked consultations", updated_by=USER_A)
     await repo.upsert_connector_binding(
         ORG_A,
@@ -295,6 +326,7 @@ async def test_reports_api_missing_feeds_pending_never_zero_and_workspace_isolat
         external_account_ref="ads-acct-synthetic-a",
         credential_ref="GOOGLE_ADS_OAUTH_REF",
         last_synced_at=now - timedelta(hours=2),
+        metadata=cov_meta,
     )
     await repo.upsert_connector_binding(
         ORG_A,
@@ -303,6 +335,7 @@ async def test_reports_api_missing_feeds_pending_never_zero_and_workspace_isolat
         external_account_ref="wc-profile-synthetic-a",
         credential_ref="WHATCONVERTS_API_TOKEN_REF",
         last_synced_at=now - timedelta(hours=1),
+        metadata=cov_meta,
     )
     await repo.record_lead(
         ORG_A,
@@ -572,10 +605,10 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     assert first_sync["updated_count"] == 0
     assert first_sync["quarantined_count"] == 1
     assert first_sync["coverage_complete"] is False
-    # Quarantined record prevents marking the summary fully verified.
+    # Quarantined record leaves coverage incomplete -> no verified source -> summary stays pending / None!
     partial_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
-    assert partial_summary["kpis"]["data_state"] == "partial"
-    assert partial_summary["kpis"]["total_leads"] == 1
+    assert partial_summary["kpis"]["data_state"] == "pending"
+    assert partial_summary["kpis"]["total_leads"] is None
 
     # Once undated records are resolved and match-back updates arrive, re-sync updates existing lead
     # and unlocks verified coverage.
@@ -655,12 +688,52 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     )
     res_7d = await empty_repo.sync_connector(ORG_B, "google_ads", period="last_7d", now=now)
     assert res_7d["synced"] is True
+    # Rolling freshness tolerance handles both slight clock skew (-10m) and rolling window advancement (+10m),
+    # while a longer period (last_30d) still stays pending/None!
+    sum_7d_skew = await empty_repo.get_summary(ORG_B, period="last_7d", now=now - timedelta(minutes=10))
+    assert sum_7d_skew["kpis"]["data_state"] == "verified"
+    assert sum_7d_skew["kpis"]["total_leads"] == 0
     sum_7d_later = await empty_repo.get_summary(ORG_B, period="last_7d", now=now + timedelta(minutes=10))
     assert sum_7d_later["kpis"]["data_state"] == "verified"
     assert sum_7d_later["kpis"]["total_leads"] == 0
     sum_30d = await empty_repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
     assert sum_30d["kpis"]["data_state"] == "pending"
     assert sum_30d["kpis"]["total_leads"] is None
+
+    # Rebinding the connector MID-FETCH fences and abandons the stale fetch result without writing old leads!
+    async def racing_rebind_fetcher(_ws, _binding, _start, _end):
+        await default_repo.upsert_connector_binding(
+            ORG_B,
+            connector_key="google_ads",
+            status="connected",
+            external_account_ref="acct-rebound-mid-fetch",
+            credential_ref="GOOGLE_ADS_OAUTH_REF",
+            last_synced_at=None,
+        )
+        return [
+            {
+                "lead_name": "Stale Old Account Lead",
+                "lead_type": "form",
+                "channel": "google_ads",
+                "external_lead_id": "stale-race-1",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    race_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(
+            adapters=(GoogleAdsReadConnector(live_fetcher=racing_rebind_fetcher), GscBigQueryReadConnector())
+        ),
+    )
+    race_res = await race_repo.sync_connector(ORG_B, "google_ads", period="last_7d", now=now)
+    assert race_res["synced"] is False
+    assert race_res["ingested_count"] is None
+    race_leads, race_total = await race_repo.list_leads(ORG_B, period="last_30d", now=now)
+    assert race_total == 0 and race_leads == []
+    race_sum = await race_repo.get_summary(ORG_B, period="last_7d", now=now)
+    assert race_sum["kpis"]["data_state"] == "pending"
+    assert race_sum["kpis"]["total_leads"] is None
 
     # If every returned record is undated (quarantined), summary MUST NOT report verified zero!
     undated_repo = ReportsRepository(

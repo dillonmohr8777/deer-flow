@@ -257,6 +257,7 @@ async def list_report_leads(
         lead_type=validated_type,
         match_status=match_status,
         channel=channel,
+        allowed_connectors=summary["kpis"]["connected_lead_sources"],
         limit=limit,
         offset=offset,
     )

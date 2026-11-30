@@ -210,10 +210,12 @@ class ReportsRepository:
         async with self.session_factory() as session, session.begin():
             existing = (
                 await session.execute(
-                    select(ReportConnectorBindingRow).where(
+                    select(ReportConnectorBindingRow)
+                    .where(
                         ReportConnectorBindingRow.workspace_id == workspace_id,
                         ReportConnectorBindingRow.connector_key == connector_key,
                     )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if existing is None:
@@ -347,6 +349,7 @@ class ReportsRepository:
         lead_type: LeadCategory | None = None,
         match_status: MatchStatus | None = None,
         channel: str | None = None,
+        allowed_connectors: list[str] | tuple[str, ...] | None = None,
         limit: int = 100,
         offset: int = 0,
         now: datetime | None = None,
@@ -358,12 +361,16 @@ class ReportsRepository:
             lead_type = validate_lead_category(lead_type)
         if match_status is not None and match_status not in VALID_MATCH_STATUSES:
             raise ValueError(f"Unsupported match_status: {match_status}")
+        if allowed_connectors is not None and not allowed_connectors:
+            return [], 0
         start_at, end_at = resolve_period_window(period, now=now)
         filters = [
             ReportLeadRecordRow.workspace_id == workspace_id,
             ReportLeadRecordRow.occurred_at >= start_at,
             ReportLeadRecordRow.occurred_at <= end_at,
         ]
+        if allowed_connectors is not None:
+            filters.append(ReportLeadRecordRow.source_connector.in_(list(allowed_connectors)))
         if lead_type is not None:
             filters.append(ReportLeadRecordRow.lead_type == lead_type)
         if match_status is not None:
@@ -410,7 +417,10 @@ class ReportsRepository:
             period_key=period,
         )
 
-        matched_count = sum(1 for row in lead_rows if row.match_status == "matched")
+        verified_sources = set(kpi_summary.connected_lead_sources)
+        matched_count = sum(
+            1 for row in lead_rows if row.source_connector in verified_sources and row.match_status == "matched"
+        )
         connector_counts = {
             "connected": sum(1 for item in connectors if item["status"] == "connected"),
             "stale": sum(1 for item in connectors if item["status"] == "stale"),
@@ -476,6 +486,9 @@ class ReportsRepository:
                 )
             ).scalar_one_or_none()
 
+        expected_binding_id = existing.id if existing is not None else None
+        expected_account_ref = existing.external_account_ref if existing is not None else None
+        expected_cred_ref = existing.credential_ref if existing is not None else None
         binding = (
             ConnectorBindingContext(
                 workspace_id=existing.workspace_id,
@@ -512,6 +525,37 @@ class ReportsRepository:
         seen_row_ids: set[str] = set()
         batch_key_counts: dict[str, int] = {}
         async with self.session_factory() as session, session.begin():
+            # Fence sync writes under the binding row lock BEFORE mutating any leads:
+            # if the binding was removed or rebound to a different account/credential mid-fetch,
+            # abandon the stale fetch result cleanly without inserting old-account leads.
+            row_to_update = (
+                await session.execute(
+                    select(ReportConnectorBindingRow)
+                    .where(
+                        ReportConnectorBindingRow.workspace_id == workspace_id,
+                        ReportConnectorBindingRow.connector_key == connector_key,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if (
+                row_to_update is None
+                or row_to_update.id != expected_binding_id
+                or row_to_update.external_account_ref != expected_account_ref
+                or row_to_update.credential_ref != expected_cred_ref
+            ):
+                return {
+                    "connector_key": connector_key,
+                    "synced": False,
+                    "status": "pending",
+                    "ingested_count": None,
+                    "updated_count": 0,
+                    "removed_count": 0,
+                    "quarantined_count": 0,
+                    "coverage_complete": False,
+                    "detail": "Connector binding changed during sync; abandoned stale fetch result.",
+                }
+
             for item in read_result.records:
                 lead_name = str(item.get("lead_name") or "").strip()
                 if not lead_name:
@@ -627,56 +671,44 @@ class ReportsRepository:
                 )
                 removed = int(del_res.rowcount or 0)
 
-            if existing is not None:
-                row_to_update = (
-                    await session.execute(
-                        select(ReportConnectorBindingRow)
-                        .where(
-                            ReportConnectorBindingRow.workspace_id == workspace_id,
-                            ReportConnectorBindingRow.connector_key == connector_key,
-                        )
-                        .with_for_update()
-                    )
-                ).scalar_one_or_none()
-                if row_to_update is not None:
-                    meta = dict(row_to_update.metadata_json or {})
-                    if quarantined > 0:
-                        # Incomplete coverage: do not mark window verified while records were quarantined.
-                        meta.pop("synced_window_start", None)
-                        meta.pop("synced_window_end", None)
-                        meta["coverage_complete"] = False
-                        meta["quarantined_count"] = quarantined
-                        row_to_update.detail = (
-                            f"Sync incomplete: {quarantined} undated or invalid lead record(s) quarantined; "
-                            "resolve rejected records before period counts are fully verified."
-                        )
-                    else:
-                        cov_start = start_at
-                        cov_end = end_at
-                        prev_s_raw = meta.get("synced_window_start")
-                        prev_e_raw = meta.get("synced_window_end")
-                        if (
-                            meta.get("coverage_complete", True) is not False
-                            and isinstance(prev_s_raw, str)
-                            and isinstance(prev_e_raw, str)
-                        ):
-                            try:
-                                prev_s = _utc_dt(datetime.fromisoformat(prev_s_raw.replace("Z", "+00:00")))
-                                prev_e = _utc_dt(datetime.fromisoformat(prev_e_raw.replace("Z", "+00:00")))
-                                if prev_s <= cov_end and cov_start <= prev_e:
-                                    cov_start = min(prev_s, cov_start)
-                                    cov_end = max(prev_e, cov_end)
-                            except ValueError:
-                                pass
-                        meta["synced_window_start"] = cov_start.isoformat()
-                        meta["synced_window_end"] = cov_end.isoformat()
-                        meta["coverage_complete"] = True
-                        meta["quarantined_count"] = 0
-                        row_to_update.detail = read_result.detail
-                    row_to_update.metadata_json = meta
-                    row_to_update.status = "connected"
-                    row_to_update.last_synced_at = synced_at
-                    row_to_update.updated_at = synced_at
+            meta = dict(row_to_update.metadata_json or {})
+            if quarantined > 0:
+                # Incomplete coverage: do not mark window verified while records were quarantined.
+                meta.pop("synced_window_start", None)
+                meta.pop("synced_window_end", None)
+                meta["coverage_complete"] = False
+                meta["quarantined_count"] = quarantined
+                row_to_update.detail = (
+                    f"Sync incomplete: {quarantined} undated or invalid lead record(s) quarantined; "
+                    "resolve rejected records before period counts are fully verified."
+                )
+            else:
+                cov_start = start_at
+                cov_end = end_at
+                prev_s_raw = meta.get("synced_window_start")
+                prev_e_raw = meta.get("synced_window_end")
+                if (
+                    meta.get("coverage_complete", True) is not False
+                    and isinstance(prev_s_raw, str)
+                    and isinstance(prev_e_raw, str)
+                ):
+                    try:
+                        prev_s = _utc_dt(datetime.fromisoformat(prev_s_raw.replace("Z", "+00:00")))
+                        prev_e = _utc_dt(datetime.fromisoformat(prev_e_raw.replace("Z", "+00:00")))
+                        if prev_s <= cov_end and cov_start <= prev_e:
+                            cov_start = min(prev_s, cov_start)
+                            cov_end = max(prev_e, cov_end)
+                    except ValueError:
+                        pass
+                meta["synced_window_start"] = cov_start.isoformat()
+                meta["synced_window_end"] = cov_end.isoformat()
+                meta["coverage_complete"] = True
+                meta["quarantined_count"] = 0
+                row_to_update.detail = read_result.detail
+            row_to_update.metadata_json = meta
+            row_to_update.status = "connected"
+            row_to_update.last_synced_at = synced_at
+            row_to_update.updated_at = synced_at
         return {
             "connector_key": connector_key,
             "synced": True,

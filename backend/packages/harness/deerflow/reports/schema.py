@@ -176,6 +176,7 @@ def _parse_sync_timestamp(raw: Any) -> datetime | None:
 
 ROLLING_PERIODS: frozenset[ReportingPeriod] = frozenset({"last_7d", "last_30d", "this_month"})
 DEFAULT_ROLLING_FRESHNESS_HOURS = 48
+DEFAULT_ROLLING_START_TOLERANCE_HOURS = 1
 
 
 def _has_verified_sync_for_period(
@@ -185,6 +186,7 @@ def _has_verified_sync_for_period(
     *,
     period_key: ReportingPeriod | None = None,
     rolling_freshness_hours: int = DEFAULT_ROLLING_FRESHNESS_HOURS,
+    rolling_start_tolerance_hours: int = DEFAULT_ROLLING_START_TOLERANCE_HOURS,
 ) -> bool:
     if snap.get("status") not in ("connected", "stale"):
         return False
@@ -196,19 +198,34 @@ def _has_verified_sync_for_period(
     if period_start is not None or period_end is not None:
         cov_start = _parse_sync_timestamp(snap.get("sync_window_start"))
         cov_end = _parse_sync_timestamp(snap.get("sync_window_end"))
-        if cov_start is None or cov_end is None:
+        if cov_start is None or cov_end is None or cov_end < cov_start:
             return False
-        if period_start is not None:
-            bound_start = period_start.replace(tzinfo=UTC) if period_start.tzinfo is None else period_start.astimezone(UTC)
-            if cov_start > bound_start or cov_end < bound_start:
-                return False
-        if period_end is not None:
-            bound_end = period_end.replace(tzinfo=UTC) if period_end.tzinfo is None else period_end.astimezone(UTC)
-            if period_key in ROLLING_PERIODS:
-                tolerance = timedelta(hours=max(1, int(rolling_freshness_hours)))
-                if cov_end < bound_end - tolerance:
+        bound_start = (
+            (period_start.replace(tzinfo=UTC) if period_start.tzinfo is None else period_start.astimezone(UTC))
+            if period_start is not None
+            else None
+        )
+        bound_end = (
+            (period_end.replace(tzinfo=UTC) if period_end.tzinfo is None else period_end.astimezone(UTC))
+            if period_end is not None
+            else None
+        )
+        if period_key in ROLLING_PERIODS:
+            end_tol = timedelta(hours=max(1, int(rolling_freshness_hours)))
+            start_tol = timedelta(hours=max(1, int(rolling_start_tolerance_hours)))
+            if bound_start is not None:
+                if cov_start > bound_start + start_tol or cov_end < bound_start:
                     return False
-            elif cov_end < bound_end:
+            if bound_end is not None and cov_end < bound_end - end_tol:
+                return False
+            if bound_start is not None and bound_end is not None:
+                # Guarantee a shorter rolling sync (e.g. last_7d) can never satisfy a longer rolling window (e.g. last_30d).
+                if (cov_end - cov_start) < (bound_end - bound_start) - start_tol:
+                    return False
+        else:
+            if bound_start is not None and (cov_start > bound_start or cov_end < bound_start):
+                return False
+            if bound_end is not None and cov_end < bound_end:
                 return False
     return True
 
@@ -251,10 +268,10 @@ def aggregate_lead_kpis(
         if _has_verified_sync_for_period(snap, period_start, period_end, period_key=period_key)
     )
 
-    lead_list = list(leads)
-    # Fail closed: require evidence of a completed sync covering the requested period
-    # before reporting integer zero when no lead rows exist.
-    if not verified_connected and not lead_list:
+    # Fail closed: require at least one lead source with verified period coverage before
+    # returning integer totals; stored rows from unverified/pending/unavailable feeds
+    # must never populate numeric KPI totals.
+    if not verified_connected:
         data_state: DataState = "unavailable" if (unavailable and not pending) else "pending"
         return LeadKpiSummary(
             total_leads=None,
@@ -268,10 +285,14 @@ def aggregate_lead_kpis(
             unavailable_lead_sources=unavailable,
         )
 
+    verified_set = set(verified_connected)
     forms = 0
     calls = 0
     appointments = 0
-    for record in lead_list:
+    for record in leads:
+        source_key = record.get("source_connector")
+        if source_key is not None and str(source_key) not in verified_set:
+            continue
         category = validate_lead_category(record.get("lead_type"))
         if category == "form":
             forms += 1
@@ -281,7 +302,7 @@ def aggregate_lead_kpis(
             appointments += 1
 
     total = forms + calls + appointments
-    if pending or unavailable or stale_only or not verified_connected:
+    if pending or unavailable or stale_only:
         state: DataState = "partial"
     else:
         state = "verified"
