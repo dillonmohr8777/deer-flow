@@ -272,12 +272,21 @@ describe("approvals-data", () => {
       "text",
       "mode",
       "due_at",
+      "scheduling_type",
     ]);
     expect(fieldsFor("gbp_post")?.map((f) => f.key)).toEqual([
       "summary",
       "topic_type",
+      "language_code",
       "cta_action",
       "cta_url",
+      "media_url",
+      "event_title",
+      "event_start_date",
+      "event_end_date",
+      "offer_coupon_code",
+      "offer_redeem_url",
+      "offer_terms",
     ]);
     expect(fieldsFor("gbp_review_reply")?.map((f) => f.key)).toEqual([
       "comment",
@@ -327,6 +336,8 @@ describe("approvals-data", () => {
   });
 
   it("initializes and normalizes alias-based GBP payloads without keeping conflicting aliases", () => {
+    cleanup();
+    mocks.edit.mockClear();
     mocks.rows = [
       approval({
         id: "gbp-alias-1",
@@ -355,6 +366,60 @@ describe("approvals-data", () => {
       edit: {
         target: "accounts/100001/locations/200001",
         payload: { summary: "Edited canonical copy", topicType: "STANDARD" },
+      },
+    });
+  });
+
+  it("opens full editable JSON automatically when a Buffer post includes assets or metadata", () => {
+    cleanup();
+    mocks.edit.mockClear();
+    mocks.rows = [
+      approval({
+        id: "buf-assets-1",
+        action_type: "buffer_post",
+        title: "LinkedIn post with image asset",
+        target: "ch-1",
+        payload: {
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+          assets: { images: [{ url: "https://example.com/photo.jpg" }] },
+        },
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("LinkedIn post with image asset"));
+    const jsonBox = screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
+    expect(jsonBox.value).toContain("https://example.com/photo.jpg");
+    expect(jsonBox.value).toContain('"assets"');
+
+    // Removing assets in JSON and switching to form must preserve the removal and stay dirty.
+    fireEvent.change(jsonBox, {
+      target: {
+        value: JSON.stringify({
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+        }),
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch to form fields" }),
+    );
+    const saveBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Save edits",
+    });
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+    expect(mocks.edit).toHaveBeenCalledWith({
+      id: "buf-assets-1",
+      edit: {
+        target: "ch-1",
+        payload: {
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+        },
       },
     });
   });
