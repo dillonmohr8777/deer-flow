@@ -620,8 +620,9 @@ class GoogleAdsDraftAdapter:
         except InvalidPayloadError as exc:
             return AdapterOutcome("failed", {"provider": "google_ads", "state": "config_error", "action_id": action_id}, error=str(exc))
 
-        # Preserve existing manual ready_to_send behavior when Google Ads draft bindings are not configured.
-        if not ws_customers:
+        # Preserve existing manual ready_to_send behavior when Google Ads draft bindings are not configured
+        # OR when a legacy ad_change uses a descriptive campaign/account target instead of a 10-digit customer ID.
+        if not ws_customers or not _ADS_CUSTOMER_RE.fullmatch(target):
             return AdapterOutcome(
                 "approved",
                 {
@@ -629,9 +630,6 @@ class GoogleAdsDraftAdapter:
                     "note": "Approved. Ad changes are never applied automatically; apply this manually.",
                 },
             )
-
-        if not _ADS_CUSTOMER_RE.fullmatch(target):
-            return AdapterOutcome("failed", {"provider": "google_ads", "state": "invalid_target", "action_id": action_id}, error="Google Ads target must be a 10-digit customer ID (e.g. 123-456-7890)")
 
         norm_cid = target.replace("-", "")
         ws_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()

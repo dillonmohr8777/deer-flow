@@ -325,6 +325,10 @@ def _resolve_outputs_dir(runtime: Runtime) -> Path | None:
     return out_dir
 
 
+class _PreGenerationError(RuntimeError):
+    """Failure known to have occurred before OpenAI billed/generated an image (safe to refund quota)."""
+
+
 async def _generate_png_bytes(
     *,
     prompt: str,
@@ -335,13 +339,13 @@ async def _generate_png_bytes(
 ) -> bytes:
     cred = _resolve_image_cred(env)
     if not cred:
-        raise RuntimeError("Image generation is not configured (set OPENAI_IMAGE_API_KEY or OPENAI_API_KEY)")
+        raise _PreGenerationError("Image generation is not configured (set OPENAI_IMAGE_API_KEY or OPENAI_API_KEY)")
     endpoint = (env.get(MOMO_IMAGE_API_URL_ENV) or DEFAULT_IMAGE_API_URL).strip()
     parsed = urlparse(endpoint)
     if parsed.scheme not in {"https", "http"} or not parsed.netloc:
-        raise RuntimeError("MOMO_IMAGE_API_URL must be a valid HTTP(S) URL")
+        raise _PreGenerationError("MOMO_IMAGE_API_URL must be a valid HTTP(S) URL")
     if parsed.scheme == "http" and (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
-        raise RuntimeError("MOMO_IMAGE_API_URL must use https for non-loopback hosts")
+        raise _PreGenerationError("MOMO_IMAGE_API_URL must use https for non-loopback hosts")
     model = (env.get(MOMO_IMAGE_MODEL_ENV) or DEFAULT_IMAGE_MODEL).strip() or DEFAULT_IMAGE_MODEL
 
     body: dict[str, Any] = {
@@ -362,9 +366,9 @@ async def _generate_png_bytes(
                 json=body,
             )
     except httpx.TimeoutException as exc:
-        raise RuntimeError("Image generation request timed out") from exc
+        raise RuntimeError("Image generation request timed out (outcome unknown; quota reservation retained)") from exc
     except httpx.HTTPError as exc:
-        raise RuntimeError(f"Image generation network error ({type(exc).__name__})") from exc
+        raise RuntimeError(f"Image generation network error ({type(exc).__name__}; outcome unknown; quota reservation retained)") from exc
 
     if resp.status_code != 200:
         msg = f"HTTP {resp.status_code}"
@@ -374,6 +378,8 @@ async def _generate_png_bytes(
                 msg = str(err_body["error"].get("message") or msg)
         except Exception:
             pass
+        if 400 <= resp.status_code < 500:
+            raise _PreGenerationError(_scrub(f"Image generation rejected: {msg}", cred))
         raise RuntimeError(_scrub(f"Image generation failed: {msg}", cred))
 
     try:
@@ -446,15 +452,19 @@ async def generate_image(
             quality=norm_quality,
             env=os.environ,
         )
-    except Exception as exc:
+    except _PreGenerationError as exc:
+        # Known pre-generation failure (missing config, invalid URL, or 4xx rejection): safe to refund.
         await _refund_quota_durable(ws_id, quota_day, os.environ)
+        return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
+    except Exception as exc:
+        # Timeout / network / 5xx / malformed response: provider outcome is unknown so retain quota reservation.
         return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
 
     safe_name = _sanitize_filename(filename)
     try:
         final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes)
     except (ValueError, OSError):
-        await _refund_quota_durable(ws_id, quota_day, os.environ)
+        # Image was already generated/billed by the provider; do not refund quota on local write failure.
         return json.dumps({"ok": False, "error": "Invalid output filename."})
 
     virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{final_name}"

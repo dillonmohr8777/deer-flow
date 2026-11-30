@@ -400,6 +400,13 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert ok_ads.detail["state"] == "dry_run"
     assert ok_ads.detail["status"] == "PAUSED"
 
+    # Legacy descriptive ad_change target preserves manual ready_to_send workflow even when GOOGLE_ADS_WORKSPACE_CUSTOMERS is set.
+    legacy_ads = await ads_adapter.execute(
+        {"id": "a4", "organization_id": "ws_alpha", "target": "Search - Brand Campaign", "payload": {"action": "adjust_bid"}}
+    )
+    assert legacy_ads.status == "approved"
+    assert legacy_ads.detail["state"] == "ready_to_send"
+
 
 @async_test
 async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(monkeypatch, tmp_path):
@@ -469,6 +476,21 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
 
             race_results = await asyncio.gather(*[_reserve_quota_durable("ws_img_race", 2, {}) for _ in range(6)])
             assert sum(1 for ok, _used, _day in race_results if ok) == 2
+
+            # Timeout (outcome unknown) MUST NOT refund quota so repeated timeouts cannot exceed daily cost cap.
+            monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "1")
+
+            async def _boom_timeout(**_kw):
+                raise RuntimeError("Image generation request timed out (outcome unknown; quota reservation retained)")
+
+            monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", _boom_timeout)
+            reset_storage_context(tok_s)
+            tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-img", storage_user_id="s-img", organization_id="ws_img_timeout"))
+            t1 = json.loads(await generate_image.coroutine(runtime=rt, prompt="Timeout test image generation", filename="t1.png"))
+            assert t1["ok"] is False
+            t2 = json.loads(await generate_image.coroutine(runtime=rt, prompt="Second attempt after timeout", filename="t2.png"))
+            assert t2["ok"] is False
+            assert "daily image generation limit" in t2["error"]
         finally:
             await engine_restarted.dispose()
 
