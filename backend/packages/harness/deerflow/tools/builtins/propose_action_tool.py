@@ -42,7 +42,7 @@ async def propose_action(
               offer_redeem_url?, offer_terms?, dry_run?};
               never put phone numbers, emails, or URLs in summary text)
             - gbp_review_reply (target = GBP review 'accounts/<id>/locations/<id>/reviews/<id>' from gbp_list_reviews, payload = {comment, dry_run?})
-            - site_preview_deploy (target = Cloudflare Pages project slug, payload = {html, page_path?, branch?: 'preview', dry_run?})
+            - site_preview_deploy (target = Cloudflare Pages project slug, payload = {html, page_path?, branch?: 'momo-preview', dry_run?})
             - wordpress_draft (target = https://client-site.example, payload = {title, content, excerpt?, slug?, status?: 'draft'|'pending', dry_run?})
             - other, or an extension type such as deploy_report.
         title: One-line summary the reviewer sees in the inbox.

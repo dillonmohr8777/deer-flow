@@ -371,6 +371,52 @@ async def gbp_get_performance(runtime: Runtime, location_name: str = "", days: i
     return json.dumps({"ok": True, "provider": "gbp", **metrics})
 
 
+async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
+    """Return True if the active caller is an external client contact (fail-closed guard)."""
+    from deerflow.runtime.user_context import get_current_user, get_storage_context
+
+    current = get_current_user()
+    if getattr(current, "system_role", None) == "client":
+        return True
+    storage_ctx = get_storage_context()
+    if storage_ctx is not None and storage_ctx.role == "client_contact":
+        return True
+    context = runtime.context if isinstance(getattr(runtime, "context", None), dict) else {}
+    if context.get("system_role") == "client" or context.get("organization_role") == "client_contact":
+        return True
+
+    actor_uid = (
+        (storage_ctx.actor_user_id if storage_ctx is not None and storage_ctx.actor_user_id else "")
+        or (str(current.id) if current is not None and getattr(current, "id", None) else "")
+        or str(context.get("actor_user_id") or context.get("user_id") or "")
+    ).strip()
+    if not actor_uid or not ws_id:
+        return False
+
+    try:
+        from sqlalchemy import select
+
+        from deerflow.persistence.clients.model import ClientAssignmentRow
+        from deerflow.persistence.engine import get_session_factory
+
+        factory = get_session_factory()
+        if factory is None:
+            return False
+        async with factory() as session:
+            found = await session.scalar(
+                select(ClientAssignmentRow.client_id)
+                .where(
+                    ClientAssignmentRow.organization_id == ws_id,
+                    ClientAssignmentRow.user_id == actor_uid,
+                    ClientAssignmentRow.role == "client_contact",
+                )
+                .limit(1)
+            )
+            return found is not None
+    except Exception:
+        return False
+
+
 @tool(parse_docstring=True)
 async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
     """List recent Fireflies meeting recaps and action items scoped to the active workspace (read-only).
@@ -384,6 +430,14 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
     ws_id, auth_err = _require_authenticated_workspace(runtime)
     if auth_err or not ws_id:
         return auth_err or json.dumps({"ok": False, "error": "Workspace required."})
+    if await _is_client_caller(runtime, ws_id):
+        return json.dumps(
+            {
+                "ok": False,
+                "provider": "fireflies",
+                "error": "Workspace meeting sync is available to workspace members and staff only.",
+            }
+        )
 
     env = os.environ
     client = FirefliesClient(env=env)
@@ -391,7 +445,7 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
         return json.dumps({"ok": False, "provider": "fireflies", "configured": False, "error": "FIREFLIES_API_KEY is not configured."})
 
     try:
-        bound, keywords, meetings = await client.list_workspace_meetings(ws_id, env=env, limit=max(1, min(20, int(limit))))
+        bound, _binding, meetings = await client.list_workspace_meetings(ws_id, env=env, limit=max(1, min(20, int(limit))))
     except FirefliesError as exc:
         return json.dumps({"ok": False, "provider": "fireflies", "error": scrub_fireflies_secret(str(exc), client.cred_for_scrubbing)})
 
@@ -403,7 +457,7 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
                 "configured": True,
                 "workspace_bound": False,
                 "meetings": [],
-                "note": "Fireflies API is active, but this workspace has no FIREFLIES_WORKSPACE_KEYWORDS binding yet.",
+                "note": "Fireflies API is active, but this workspace has no FIREFLIES_WORKSPACE_BINDINGS entry yet.",
             }
         )
 
@@ -413,7 +467,6 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
             "provider": "fireflies",
             "configured": True,
             "workspace_bound": True,
-            "keywords": keywords,
             "meetings": [m.to_dict() for m in meetings],
         }
     )

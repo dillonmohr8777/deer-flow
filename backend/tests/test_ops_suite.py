@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.channels.slack_approvals import WEB_ONLY_TYPES
+from app.channels import slack_approvals as sa
 from app.gateway import approval_adapters
 from app.gateway.marketing_publish_adapters import (
     SITE_PREVIEW_ACTION_TYPE,
@@ -31,8 +31,9 @@ from app.gateway.routers import meetings as meetings_router
 from deerflow.approvals import InvalidPayloadError
 from deerflow.integrations.fireflies import (
     FirefliesClient,
+    WorkspaceFirefliesBinding,
     extract_action_items,
-    parse_workspace_keywords,
+    parse_workspace_bindings,
 )
 from deerflow.runtime.user_context import (
     WorkspaceStorageContext,
@@ -53,17 +54,35 @@ SYNTH_WP_CRED = "synthetic-wp-pass-999"
 SYNTH_IMG_CRED = "synthetic-img-key-999"
 
 
-def test_fireflies_action_item_extraction_and_workspace_keywords():
+def test_fireflies_action_item_extraction_and_authoritative_bindings():
     raw = "**Alex Owner**\n- Connect Google Business Profile (04:12)\n- Publish spring offer (08:30)\n**Taylor AM**\n- Connect Google Business Profile (09:00)\n"
     items = extract_action_items(raw)
     assert items == ["Connect Google Business Profile", "Publish spring offer"]
 
-    kw = parse_workspace_keywords({"FIREFLIES_WORKSPACE_KEYWORDS": json.dumps({"ws_alpha": ["Acme Demo", "Sandbox"]})})
-    assert kw == {"ws_alpha": ["Acme Demo", "Sandbox"]}
+    bindings = parse_workspace_bindings(
+        {
+            "FIREFLIES_WORKSPACE_BINDINGS": json.dumps(
+                {
+                    "ws_alpha": {
+                        "channel_ids": ["ch-alpha"],
+                        "calendar_series_ids": ["cal-series-alpha"],
+                        "transcript_ids": ["ff-allow-1"],
+                    }
+                }
+            )
+        }
+    )
+    assert bindings == {
+        "ws_alpha": WorkspaceFirefliesBinding(
+            channel_ids=("ch-alpha",),
+            calendar_series_ids=("cal-series-alpha",),
+            transcript_ids=("ff-allow-1",),
+        )
+    }
 
 
 @async_test
-async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
+async def test_fireflies_authoritative_workspace_isolation_and_client_block(monkeypatch):
     def _ff_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -75,6 +94,8 @@ async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
                             "title": "Acme Demo Weekly Sync",
                             "date": 1796000000000,
                             "duration": 32.4,
+                            "cal_id": "cal-series-alpha_20261124T210000Z",
+                            "channels": [],
                             "transcript_url": "https://app.fireflies.ai/view/ff-1",
                             "participants": ["owner@example.com"],
                             "summary": {
@@ -85,12 +106,28 @@ async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
                         },
                         {
                             "id": "ff-2",
-                            "title": "Beta Corp Private Review",
+                            "title": "Beta Corp Private Review mentioning Acme Demo",
                             "date": 1796000000000,
                             "duration": 18,
+                            "cal_id": "cal-series-beta_20261124T220000Z",
+                            "channels": [{"id": "ch-beta", "title": "Beta"}],
                             "transcript_url": "https://app.fireflies.ai/view/ff-2",
                             "participants": ["beta@example.com"],
-                            "summary": {"short_summary": "Confidential beta notes."},
+                            "summary": {
+                                "short_summary": "Confidential beta notes that mention Acme Demo.",
+                                "keywords": ["Acme Demo"],
+                            },
+                        },
+                        {
+                            "id": "ff-3",
+                            "title": "Explicitly Allowlisted One-Off",
+                            "date": 1796000000000,
+                            "duration": 22,
+                            "cal_id": None,
+                            "channels": [],
+                            "transcript_url": "https://app.fireflies.ai/view/ff-3",
+                            "participants": ["owner@example.com"],
+                            "summary": {"short_summary": "Allowlisted recap."},
                         },
                     ]
                 }
@@ -99,23 +136,31 @@ async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
 
     env = {
         "FIREFLIES_API_KEY": SYNTH_FF_CRED,
-        "FIREFLIES_WORKSPACE_KEYWORDS": json.dumps({"ws_alpha": ["Acme Demo"]}),
+        "FIREFLIES_WORKSPACE_BINDINGS": json.dumps(
+            {
+                "ws_alpha": {
+                    "calendar_series_ids": ["cal-series-alpha"],
+                    "transcript_ids": ["ff-3"],
+                }
+            }
+        ),
     }
     for k, v in env.items():
         monkeypatch.setenv(k, v)
 
     client = FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler))
-    bound, keywords, matched = await client.list_workspace_meetings("ws_alpha", env=env)
+    bound, _binding, matched = await client.list_workspace_meetings("ws_alpha")
     assert bound is True
-    assert keywords == ["Acme Demo"]
-    assert [m.id for m in matched] == ["ff-1"]
+    # Only authoritative cal_id series (ff-1) and explicit transcript allowlist (ff-3) match;
+    # ff-2 mentioning "Acme Demo" in title/summary/keywords is NEVER leaked!
+    assert [m.id for m in matched] == ["ff-1", "ff-3"]
 
     # Unbound workspace sees ZERO transcripts (fail closed).
-    bound_b, _kw_b, matched_b = await client.list_workspace_meetings("ws_beta", env=env)
+    bound_b, _b, matched_b = await client.list_workspace_meetings("ws_beta")
     assert bound_b is False
     assert matched_b == []
 
-    # Router test: external client gets 403, workspace member sees only ws_alpha meetings.
+    # Router & tool tests: external client gets 403 on HTTP and blocked in builtin tool; member succeeds.
     app = FastAPI()
     app.include_router(meetings_router.router)
     actor_holder = {"user": SimpleNamespace(id="u-1", system_role="user")}
@@ -124,8 +169,9 @@ async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
         return actor_holder["user"]
 
     monkeypatch.setattr(meetings_router, "get_current_user_from_request", _fake_user)
-    monkeypatch.setattr("app.gateway.client_workspace.is_client_contact", lambda _req, _u: _async_val(False))
+    monkeypatch.setattr("app.gateway.client_workspace.is_client_contact", lambda _u: _async_val(False))
     monkeypatch.setattr(meetings_router, "_get_fireflies_client", lambda: FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler)))
+    monkeypatch.setattr("deerflow.integrations.fireflies.FirefliesClient", lambda **kw: FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler)))
 
     tc = TestClient(app)
     tok_u = set_current_user(SimpleNamespace(id="u-client", system_role="client"))
@@ -134,28 +180,35 @@ async def test_fireflies_workspace_isolation_and_router_and_tool(monkeypatch):
         actor_holder["user"] = SimpleNamespace(id="u-client", system_role="client")
         assert tc.get("/api/meetings/fireflies").status_code == 403
 
+        # Builtin tool ALSO blocks external client callers!
+        client_rt = SimpleNamespace(context={"user_id": "u-client"})
+        client_tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=client_rt, limit=5))
+        assert client_tool_out["ok"] is False
+        assert "staff only" in client_tool_out["error"]
+
+        # Switch to workspace member -> both HTTP route and builtin tool succeed.
+        reset_current_user(tok_u)
+        tok_u = set_current_user(SimpleNamespace(id="u-member", system_role="user"))
         actor_holder["user"] = SimpleNamespace(id="u-member", system_role="user")
         r = tc.get("/api/meetings/fireflies")
         assert r.status_code == 200
         body = r.json()
         assert body["configured"] is True
         assert body["workspace_bound"] is True
-        assert [m["id"] for m in body["meetings"]] == ["ff-1"]
+        assert [m["id"] for m in body["meetings"]] == ["ff-1", "ff-3"]
 
-        # Read-only builtin tool also respects active workspace scope.
-        monkeypatch.setattr("deerflow.integrations.fireflies.FirefliesClient", lambda **kw: FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler)))
         rt = SimpleNamespace(context={"user_id": "u-member"})
         tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt, limit=5))
         assert tool_out["ok"] is True
-        assert [m["id"] for m in tool_out["meetings"]] == ["ff-1"]
+        assert [m["id"] for m in tool_out["meetings"]] == ["ff-1", "ff-3"]
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
 
 
 @async_test
-async def test_email_site_wordpress_and_google_ads_adapters():
-    assert {SITE_PREVIEW_ACTION_TYPE, WORDPRESS_DRAFT_ACTION_TYPE} <= WEB_ONLY_TYPES
+async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
+    assert {SITE_PREVIEW_ACTION_TYPE, WORDPRESS_DRAFT_ACTION_TYPE} <= sa.WEB_ONLY_TYPES
     assert {SITE_PREVIEW_ACTION_TYPE, WORDPRESS_DRAFT_ACTION_TYPE} <= set(approval_adapters._EXTENSION_ADAPTERS.keys())
 
     # 1. Email adapter: unconfigured -> ready_to_send; dry-run -> approved/dry_run; live -> executed/sent.
@@ -180,36 +233,49 @@ async def test_email_site_wordpress_and_google_ads_adapters():
         "EMAIL_ALLOWED_RECIPIENT_DOMAINS": "example.com",
     }
     res_live = await EmailPublishAdapter(env_getter=lambda: live_email_env, transport=httpx.MockTransport(_resend_ok)).execute(
-        {"id": "e3", "target": "ops@example.com", "payload": {"subject": "Weekly update", "body": "All green."}}
+        {"id": "e3", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Weekly update", "body": "All green."}}
     )
     assert res_live.status == "executed"
     assert res_live.detail["message_id"] == "msg_123"
 
+    # Slack DM approval cannot dispatch live emails (blocked in BOTH slack_approvals and EmailPublishAdapter).
+    monkeypatch.setenv("EMAIL_RESEND_API_KEY", SYNTH_EMAIL_CRED)
+    monkeypatch.setenv("EMAIL_FROM_ADDRESS", "team@example.com")
+    assert sa.is_web_only_action_type("email") is True
+    res_slack_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
+        {"id": "e3b", "decided_by": "slack:U123", "target": "ops@example.com", "payload": {"subject": "Weekly", "body": "Body"}}
+    )
+    assert res_slack_blocked.status == "failed"
+    assert res_slack_blocked.detail["state"] == "web_approval_required"
+
     # Domain restriction blocks non-allowlisted domain.
     res_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
-        {"id": "e4", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
+        {"id": "e4", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
     )
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
 
-    # 2. Cloudflare Pages preview: blocks main/production branch, supports live preview deploy.
-    with pytest.raises(InvalidPayloadError, match="preview branches"):
+    # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches (e.g. 'main', 'release'), allows 'momo-preview*'.
+    with pytest.raises(InvalidPayloadError, match="momo-preview"):
         validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "main"})
+    with pytest.raises(InvalidPayloadError, match="momo-preview"):
+        validate_site_preview_payload("demo-hub", {"html": "<html><body>Hello world</body></html>", "branch": "release"})
 
     def _cf_ok(req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"success": True, "result": {"id": "dep-1", "url": "https://preview.demo-hub.pages.dev"}})
+        return httpx.Response(200, json={"success": True, "result": {"id": "dep-1", "url": "https://momo-preview.demo-hub.pages.dev"}})
 
     cf_env = {
         "CF_ACCOUNT_ID": "acct-1",
         "CF_API_TOKEN": SYNTH_CF_CRED,
         "CF_PAGES_DRY_RUN": "false",
-        "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": ["demo-hub"]}),
+        "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": [{"project": "demo-hub", "preview_branch": "momo-preview", "production_branch": "release"}]}),
     }
     cf_res = await SitePreviewDeployAdapter(env_getter=lambda: cf_env, transport=httpx.MockTransport(_cf_ok)).execute(
         {"id": "s1", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Acme preview page</body></html>", "page_path": "spring"}}
     )
     assert cf_res.status == "executed"
-    assert cf_res.detail["preview_url"] == "https://preview.demo-hub.pages.dev/spring/"
+    assert cf_res.detail["branch"] == "momo-preview"
+    assert cf_res.detail["preview_url"] == "https://momo-preview.demo-hub.pages.dev/spring/"
 
     # 3. WordPress draft adapter: refuses live publish status, creates draft cleanly.
     with pytest.raises(InvalidPayloadError, match="never auto-publish"):
@@ -250,10 +316,11 @@ async def test_email_site_wordpress_and_google_ads_adapters():
 
 
 @async_test
-async def test_generate_image_tool_saves_png_and_enforces_daily_limit(monkeypatch, tmp_path):
+async def test_generate_image_tool_never_overwrites_and_enforces_daily_limit(monkeypatch, tmp_path):
     _DAILY_COUNTS.clear()
-    png_stub = b"\x89PNG\r\n\x1a\n" + b"0" * 32
-    b64_png = base64.b64encode(png_stub).decode("ascii")
+    png_stub_1 = b"\x89PNG\r\n\x1a\n" + b"1" * 32
+    png_stub_2 = b"\x89PNG\r\n\x1a\n" + b"2" * 32
+    b64_png = base64.b64encode(png_stub_1).decode("ascii")
 
     def _img_handler(req: httpx.Request) -> httpx.Response:
         assert req.headers["Authorization"] == f"Bearer {SYNTH_IMG_CRED}"
@@ -266,11 +333,12 @@ async def test_generate_image_tool_saves_png_and_enforces_daily_limit(monkeypatc
         env={"OPENAI_IMAGE_API_KEY": SYNTH_IMG_CRED},
         transport=httpx.MockTransport(_img_handler),
     )
-    assert raw == png_stub
+    assert raw == png_stub_1
 
     monkeypatch.setenv("OPENAI_IMAGE_API_KEY", SYNTH_IMG_CRED)
-    monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "1")
-    monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(png_stub))
+    monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "2")
+    outputs_seq = iter([png_stub_1, png_stub_2])
+    monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(next(outputs_seq)))
 
     out_dir = tmp_path / "outputs"
     out_dir.mkdir()
@@ -278,15 +346,22 @@ async def test_generate_image_tool_saves_png_and_enforces_daily_limit(monkeypatc
     tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-img", storage_user_id="s-img", organization_id="ws_img_1"))
     try:
         rt = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(out_dir)}})
-        first = json.loads(await generate_image.coroutine(runtime=rt, prompt="Modern editorial graphic for GBP post", filename="gbp-hero.png"))
+        first = json.loads(await generate_image.coroutine(runtime=rt, prompt="Modern editorial graphic for GBP post", filename="creative.png"))
         assert first["ok"] is True
-        assert first["virtual_path"] == "/mnt/user-data/outputs/gbp-hero.png"
-        assert (out_dir / "gbp-hero.png").read_bytes() == png_stub
+        assert first["virtual_path"] == "/mnt/user-data/outputs/creative.png"
+        assert (out_dir / "creative.png").read_bytes() == png_stub_1
 
-        # Second call in same workspace hits daily limit (1/day).
-        second = json.loads(await generate_image.coroutine(runtime=rt, prompt="Second graphic exceeding quota", filename="second.png"))
-        assert second["ok"] is False
-        assert "daily image generation limit" in second["error"]
+        # Second call with the same filename allocates a unique file instead of overwriting creative.png!
+        second = json.loads(await generate_image.coroutine(runtime=rt, prompt="Second editorial graphic for GBP post", filename="creative.png"))
+        assert second["ok"] is True
+        assert second["virtual_path"] == "/mnt/user-data/outputs/creative-2.png"
+        assert (out_dir / "creative.png").read_bytes() == png_stub_1
+        assert (out_dir / "creative-2.png").read_bytes() == png_stub_2
+
+        # Third call in same workspace hits daily limit (2/day).
+        third = json.loads(await generate_image.coroutine(runtime=rt, prompt="Third graphic exceeding quota", filename="creative.png"))
+        assert third["ok"] is False
+        assert "daily image generation limit" in third["error"]
     finally:
         reset_storage_context(tok_s)
         reset_current_user(tok_u)

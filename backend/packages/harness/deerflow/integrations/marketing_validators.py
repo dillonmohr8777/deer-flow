@@ -14,12 +14,21 @@ from deerflow.approvals import InvalidPayloadError, register_action_type
 
 SITE_PREVIEW_ACTION_TYPE = "site_preview_deploy"
 WORDPRESS_DRAFT_ACTION_TYPE = "wordpress_draft"
+PREVIEW_BRANCH_DEFAULT = "momo-preview"
+PREVIEW_BRANCH_PREFIX = "momo-preview-"
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _PAGE_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,120}$")
 
 MAX_SITE_HTML_BYTES = 512 * 1024
 MAX_WP_CONTENT_BYTES = 256 * 1024
+
+
+def is_allowed_preview_branch(branch: str) -> bool:
+    norm = (branch or "").strip().lower()
+    if not _SLUG_RE.fullmatch(norm):
+        return False
+    return norm == PREVIEW_BRANCH_DEFAULT or norm.startswith(PREVIEW_BRANCH_PREFIX)
 
 
 def validate_https_url(raw: str, label: str, *, allow_loopback: bool = False) -> str:
@@ -55,10 +64,11 @@ def validate_site_preview_payload(target: str, payload: dict[str, Any]) -> None:
         if cleaned_path and (not _PAGE_PATH_RE.fullmatch(cleaned_path) or ".." in cleaned_path):
             raise InvalidPayloadError("site_preview_deploy payload.page_path must be a safe lowercase path segment")
     branch = payload.get("branch")
-    if branch is not None and (not isinstance(branch, str) or not _SLUG_RE.fullmatch(branch.strip().lower())):
-        raise InvalidPayloadError("site_preview_deploy payload.branch must be a safe lowercase slug (e.g. 'preview')")
-    if isinstance(branch, str) and branch.strip().lower() in {"main", "master", "production", "prod"}:
-        raise InvalidPayloadError("site_preview_deploy can only deploy preview branches, never production/main")
+    if branch is not None:
+        if not isinstance(branch, str) or not is_allowed_preview_branch(branch):
+            raise InvalidPayloadError(
+                "site_preview_deploy can only deploy preview branches named 'momo-preview' or 'momo-preview-<slug>', never production branches"
+            )
 
 
 def validate_wordpress_draft_payload(target: str, payload: dict[str, Any]) -> None:

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -101,6 +102,30 @@ def _refund_quota(scope_key: str) -> None:
         used = _DAILY_COUNTS.get(bucket, 0)
         if used > 0:
             _DAILY_COUNTS[bucket] = used - 1
+
+
+def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes) -> tuple[str, Path]:
+    """Create a PNG exclusively without ever overwriting an existing output file."""
+    stem = Path(safe_name).stem[:80] or "generated-image"
+    candidates = [safe_name, *(f"{stem}-{idx}.png" for idx in range(2, 50))]
+    for cand in candidates:
+        dest = (out_dir / cand).resolve()
+        dest.relative_to(out_dir)
+        try:
+            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(png_bytes)
+        return cand, dest
+
+    fallback_name = f"{stem}-{uuid.uuid4().hex[:8]}.png"
+    dest = (out_dir / fallback_name).resolve()
+    dest.relative_to(out_dir)
+    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(png_bytes)
+    return fallback_name, dest
 
 
 def _resolve_outputs_dir(runtime: Runtime) -> Path | None:
@@ -243,20 +268,18 @@ async def generate_image(
         return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
 
     safe_name = _sanitize_filename(filename)
-    dest = (out_dir / safe_name).resolve()
     try:
-        dest.relative_to(out_dir)
-    except ValueError:
+        final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes)
+    except (ValueError, OSError):
         _refund_quota(ws_id)
         return json.dumps({"ok": False, "error": "Invalid output filename."})
 
-    dest.write_bytes(png_bytes)
-    virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{safe_name}"
+    virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{final_name}"
     return json.dumps(
         {
             "ok": True,
             "virtual_path": virtual_path,
-            "filename": safe_name,
+            "filename": final_name,
             "bytes": len(png_bytes),
             "size": norm_size,
             "quality": norm_quality,

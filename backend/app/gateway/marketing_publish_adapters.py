@@ -25,6 +25,7 @@ import httpx
 
 from deerflow.approvals import AdapterOutcome, InvalidPayloadError
 from deerflow.integrations.marketing_validators import (
+    PREVIEW_BRANCH_DEFAULT,
     SITE_PREVIEW_ACTION_TYPE,
     WORDPRESS_DRAFT_ACTION_TYPE,
     validate_site_preview_payload,
@@ -129,6 +130,13 @@ class EmailPublishAdapter:
             )
 
         action_id = str(action.get("id") or "")
+        decided_by = str(action.get("decided_by") or "").strip().lower()
+        if decided_by.startswith("slack:"):
+            return AdapterOutcome(
+                "failed",
+                {"provider": "resend", "state": "web_approval_required", "action_id": action_id},
+                error="Live email dispatch requires approval in the MomoBot web Approvals inbox (Slack DM approval cannot send live emails).",
+            )
         target = str(action.get("target") or "").strip()
         payload = action.get("payload") if isinstance(action.get("payload"), dict) else {}
         subject = str(payload.get("subject") or "").strip()
@@ -257,14 +265,32 @@ class SitePreviewDeployAdapter:
             return AdapterOutcome("failed", {"provider": "cloudflare_pages", "state": "config_error", "action_id": action_id}, error=str(exc))
 
         allowed_projects = ws_projects.get(ws_id) if ws_id else None
-        if isinstance(allowed_projects, str):
-            allowed_list = [allowed_projects.strip().lower()]
+        allowed_cfgs: dict[str, dict[str, str]] = {}
+        if isinstance(allowed_projects, str) and allowed_projects.strip():
+            allowed_cfgs[allowed_projects.strip().lower()] = {}
         elif isinstance(allowed_projects, list):
-            allowed_list = [str(p).strip().lower() for p in allowed_projects if isinstance(p, str)]
-        else:
-            allowed_list = []
+            for entry in allowed_projects:
+                if isinstance(entry, str) and entry.strip():
+                    allowed_cfgs[entry.strip().lower()] = {}
+                elif isinstance(entry, dict):
+                    proj_slug = str(entry.get("project") or "").strip().lower()
+                    if proj_slug:
+                        allowed_cfgs[proj_slug] = {
+                            "preview_branch": str(entry.get("preview_branch") or "").strip().lower(),
+                            "production_branch": str(entry.get("production_branch") or "").strip().lower(),
+                        }
+        elif isinstance(allowed_projects, dict):
+            proj_slug = str(allowed_projects.get("project") or "").strip().lower()
+            if proj_slug:
+                allowed_cfgs[proj_slug] = {
+                    "preview_branch": str(allowed_projects.get("preview_branch") or "").strip().lower(),
+                    "production_branch": str(allowed_projects.get("production_branch") or "").strip().lower(),
+                }
 
-        branch = str(payload.get("branch") or "preview").strip().lower()
+        proj_cfg = allowed_cfgs.get(target, {})
+        pinned_preview_branch = proj_cfg.get("preview_branch") or ""
+        configured_prod_branch = proj_cfg.get("production_branch") or ""
+        branch = str(payload.get("branch") or pinned_preview_branch or PREVIEW_BRANCH_DEFAULT).strip().lower()
         page_path = str(payload.get("page_path") or "").strip().strip("/")
         html_bytes = str(payload["html"]).encode("utf-8")
         content_sha = hashlib.sha256(html_bytes).hexdigest()[:16]
@@ -281,13 +307,25 @@ class SitePreviewDeployAdapter:
             "timestamp_utc": datetime.now(UTC).isoformat(),
         }
 
-        if not ws_id or target not in allowed_list:
+        if not ws_id or target not in allowed_cfgs:
             if dry_run and not ws_projects:
                 return AdapterOutcome("approved", {**base_receipt, "state": "dry_run", "note": "Validated HTML preview in dry-run mode. Bind CF_PAGES_WORKSPACE_PROJECTS to publish live previews."})
             return AdapterOutcome(
                 "failed",
                 {**base_receipt, "state": "workspace_project_not_allowed"},
                 error=f"Cloudflare Pages project {target!r} is not bound to workspace {ws_id or '<unset>'!r}",
+            )
+        if configured_prod_branch and branch == configured_prod_branch:
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "production_branch_blocked"},
+                error=f"Refusing to deploy to configured production branch {configured_prod_branch!r}",
+            )
+        if pinned_preview_branch and branch != pinned_preview_branch:
+            return AdapterOutcome(
+                "failed",
+                {**base_receipt, "state": "preview_branch_mismatch"},
+                error=f"Project {target!r} is pinned to operator preview branch {pinned_preview_branch!r}",
             )
 
         account_id = (env.get(CF_ACCOUNT_ID_ENV) or "").strip()

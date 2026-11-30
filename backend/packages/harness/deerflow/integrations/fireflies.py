@@ -2,12 +2,16 @@
 
 Read-only integration. Never mutates Fireflies state.
 
-Strict workspace isolation:
+Strict authoritative workspace isolation:
 - ``FIREFLIES_API_KEY`` provides the bearer key for ``https://api.fireflies.ai/graphql``.
-- ``FIREFLIES_WORKSPACE_KEYWORDS`` (JSON object mapping ``workspace_id`` -> list of
-  case-insensitive match strings) controls which transcripts each workspace may view.
-- Fail closed: a workspace without an explicit keyword list receives zero transcripts
-  so client calls can never bleed across workspaces.
+- ``FIREFLIES_WORKSPACE_BINDINGS`` (JSON object mapping ``workspace_id`` ->
+  ``{"channel_ids": [...], "calendar_series_ids": [...], "transcript_ids": [...]}``)
+  controls which transcripts each workspace may view using ONLY authoritative
+  Fireflies identifiers (Fireflies channel ID, Google Calendar recurring series
+  ``cal_id``, or explicit transcript ID allowlist).
+- Fail closed: a workspace without an explicit authoritative binding receives zero
+  transcripts, and free-text keyword occurrences in titles or summaries are NEVER
+  used for access control.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -24,7 +28,7 @@ from urllib.parse import urlparse
 import httpx
 
 FIREFLIES_API_KEY_ENV = "FIREFLIES_API_KEY"
-FIREFLIES_WORKSPACE_KEYWORDS_ENV = "FIREFLIES_WORKSPACE_KEYWORDS"
+FIREFLIES_WORKSPACE_BINDINGS_ENV = "FIREFLIES_WORKSPACE_BINDINGS"
 FIREFLIES_API_URL_ENV = "FIREFLIES_API_URL"
 FIREFLIES_TIMEOUT_ENV = "FIREFLIES_TIMEOUT_SECONDS"
 
@@ -39,6 +43,11 @@ query RecentTranscripts($limit: Int) {
     date
     duration
     transcript_url
+    cal_id
+    channels {
+      id
+      title
+    }
     participants
     summary {
       short_summary
@@ -78,31 +87,71 @@ def _validate_endpoint_url(raw_url: str) -> str:
     return raw_url.strip()
 
 
-def parse_workspace_keywords(env: Mapping[str, str] | None = None) -> dict[str, list[str]]:
-    """Parse ``FIREFLIES_WORKSPACE_KEYWORDS`` JSON object into workspace -> lowercase keywords."""
+@dataclass(frozen=True)
+class WorkspaceFirefliesBinding:
+    """Authoritative Fireflies identifiers bound to one MomoBot workspace."""
+
+    channel_ids: tuple[str, ...] = ()
+    calendar_series_ids: tuple[str, ...] = ()
+    transcript_ids: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.channel_ids or self.calendar_series_ids or self.transcript_ids)
+
+    def to_dict(self) -> dict[str, list[str]]:
+        return {
+            "channel_ids": list(self.channel_ids),
+            "calendar_series_ids": list(self.calendar_series_ids),
+            "transcript_ids": list(self.transcript_ids),
+        }
+
+
+def _clean_id_list(raw: Any, field_name: str, ws_id: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = [x for x in raw if isinstance(x, str)]
+        if len(items) != len(raw):
+            raise FirefliesError(f"FIREFLIES_WORKSPACE_BINDINGS[{ws_id!r}].{field_name} must contain only strings")
+    else:
+        raise FirefliesError(f"FIREFLIES_WORKSPACE_BINDINGS[{ws_id!r}].{field_name} must be a list of strings")
+    cleaned = list(dict.fromkeys(x.strip() for x in items if x.strip()))
+    return tuple(cleaned)
+
+
+def parse_workspace_bindings(env: Mapping[str, str] | None = None) -> dict[str, WorkspaceFirefliesBinding]:
+    """Parse ``FIREFLIES_WORKSPACE_BINDINGS`` JSON into authoritative workspace bindings."""
     source = os.environ if env is None else env
-    raw = (source.get(FIREFLIES_WORKSPACE_KEYWORDS_ENV) or "").strip()
+    raw = (source.get(FIREFLIES_WORKSPACE_BINDINGS_ENV) or "").strip()
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise FirefliesError("FIREFLIES_WORKSPACE_KEYWORDS must be valid JSON") from exc
+        raise FirefliesError("FIREFLIES_WORKSPACE_BINDINGS must be valid JSON") from exc
     if not isinstance(parsed, dict):
-        raise FirefliesError("FIREFLIES_WORKSPACE_KEYWORDS must be a JSON object")
-    out: dict[str, list[str]] = {}
-    for ws_id, kw_list in parsed.items():
+        raise FirefliesError("FIREFLIES_WORKSPACE_BINDINGS must be a JSON object")
+    out: dict[str, WorkspaceFirefliesBinding] = {}
+    for ws_id, cfg in parsed.items():
         if not isinstance(ws_id, str) or not ws_id.strip():
             continue
-        if isinstance(kw_list, str):
-            items = [kw_list]
-        elif isinstance(kw_list, list):
-            items = [str(x) for x in kw_list if isinstance(x, str)]
-        else:
-            raise FirefliesError(f"FIREFLIES_WORKSPACE_KEYWORDS[{ws_id!r}] must be a list of strings")
-        cleaned = [k.strip() for k in items if k.strip()]
-        if cleaned:
-            out[ws_id.strip()] = cleaned
+        if not isinstance(cfg, dict):
+            raise FirefliesError(
+                f"FIREFLIES_WORKSPACE_BINDINGS[{ws_id!r}] must be an object with channel_ids, calendar_series_ids, or transcript_ids"
+            )
+        unknown = set(cfg.keys()) - {"channel_ids", "calendar_series_ids", "transcript_ids"}
+        if unknown:
+            raise FirefliesError(f"FIREFLIES_WORKSPACE_BINDINGS[{ws_id!r}] has unsupported keys: {sorted(unknown)}")
+        binding = WorkspaceFirefliesBinding(
+            channel_ids=_clean_id_list(cfg.get("channel_ids"), "channel_ids", ws_id),
+            calendar_series_ids=_clean_id_list(cfg.get("calendar_series_ids"), "calendar_series_ids", ws_id),
+            transcript_ids=_clean_id_list(cfg.get("transcript_ids"), "transcript_ids", ws_id),
+        )
+        if not binding.is_empty:
+            out[ws_id.strip()] = binding
     return out
 
 
@@ -143,7 +192,6 @@ def _iso_from_fireflies_date(raw_date: Any) -> str | None:
     if raw_date is None:
         return None
     if isinstance(raw_date, (int, float)):
-        # Fireflies returns epoch milliseconds for transcript.date
         ts = float(raw_date)
         if ts > 1e11:
             ts = ts / 1000.0
@@ -167,6 +215,8 @@ class FirefliesMeeting:
     short_summary: str
     action_items: tuple[str, ...]
     keywords: tuple[str, ...]
+    cal_id: str | None = None
+    channel_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,17 +229,25 @@ class FirefliesMeeting:
             "short_summary": self.short_summary,
             "action_items": list(self.action_items),
             "keywords": list(self.keywords),
+            "cal_id": self.cal_id,
+            "channel_ids": list(self.channel_ids),
         }
 
 
-def matches_workspace_keywords(meeting: FirefliesMeeting, keywords: Iterable[str]) -> bool:
-    """Return True if any configured workspace keyword matches title, participants, or keywords."""
-    haystack_parts = [meeting.title, *meeting.participants, *meeting.keywords]
-    haystack = " ".join(haystack_parts).lower()
-    for kw in keywords:
-        needle = kw.strip().lower()
-        if needle and needle in haystack:
+def matches_workspace_binding(meeting: FirefliesMeeting, binding: WorkspaceFirefliesBinding) -> bool:
+    """Return True ONLY when *meeting* matches an authoritative Fireflies workspace identifier."""
+    if binding.is_empty:
+        return False
+    if meeting.id and meeting.id in binding.transcript_ids:
+        return True
+    if meeting.channel_ids and binding.channel_ids:
+        if any(cid in binding.channel_ids for cid in meeting.channel_ids):
             return True
+    if meeting.cal_id and binding.calendar_series_ids:
+        cal_val = meeting.cal_id.strip()
+        for series_id in binding.calendar_series_ids:
+            if cal_val == series_id or cal_val.startswith(f"{series_id}_"):
+                return True
     return False
 
 
@@ -289,6 +347,14 @@ class FirefliesClient:
             action_items = tuple(extract_action_items(summary.get("action_items")))
             raw_kw = summary.get("keywords") or []
             keywords = tuple(str(k).strip() for k in raw_kw if isinstance(k, str) and k.strip())
+            raw_cal = item.get("cal_id")
+            cal_id = str(raw_cal).strip() if isinstance(raw_cal, str) and raw_cal.strip() else None
+            raw_channels = item.get("channels") or []
+            channel_ids = tuple(
+                str(ch.get("id")).strip()
+                for ch in raw_channels
+                if isinstance(ch, dict) and isinstance(ch.get("id"), str) and ch.get("id").strip()
+            )
             meetings.append(
                 FirefliesMeeting(
                     id=mid,
@@ -300,6 +366,8 @@ class FirefliesClient:
                     short_summary=short_summary,
                     action_items=action_items,
                     keywords=keywords,
+                    cal_id=cal_id,
+                    channel_ids=channel_ids,
                 )
             )
         return meetings
@@ -310,12 +378,12 @@ class FirefliesClient:
         *,
         env: Mapping[str, str] | None = None,
         limit: int = 12,
-    ) -> tuple[bool, list[str], list[FirefliesMeeting]]:
-        """Return ``(workspace_bound, keywords, matched_meetings)`` strictly scoped to ``workspace_id``."""
-        kw_map = parse_workspace_keywords(self._env if env is None else env)
-        keywords = kw_map.get(workspace_id.strip(), [])
-        if not keywords:
-            return False, [], []
+    ) -> tuple[bool, WorkspaceFirefliesBinding | None, list[FirefliesMeeting]]:
+        """Return ``(workspace_bound, binding, matched_meetings)`` strictly scoped to ``workspace_id``."""
+        bindings = parse_workspace_bindings(self._env if env is None else env)
+        binding = bindings.get(workspace_id.strip())
+        if binding is None or binding.is_empty:
+            return False, None, []
         recent = await self.list_recent_meetings(limit=50)
-        matched = [m for m in recent if matches_workspace_keywords(m, keywords)][: max(1, min(25, limit))]
-        return True, keywords, matched
+        matched = [m for m in recent if matches_workspace_binding(m, binding)][: max(1, min(25, limit))]
+        return True, binding, matched

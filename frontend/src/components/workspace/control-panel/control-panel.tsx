@@ -162,7 +162,7 @@ type FirefliesMeetingsResponsePayload = {
   configured: boolean;
   reachable: boolean;
   workspace_bound: boolean;
-  keywords: string[];
+  keywords?: string[];
   meetings: FirefliesMeetingPayload[];
   error?: string | null;
 };

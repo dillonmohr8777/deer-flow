@@ -16,7 +16,7 @@ from app.gateway.deps import get_current_user_from_request
 from deerflow.integrations.fireflies import (
     FirefliesClient,
     FirefliesError,
-    parse_workspace_keywords,
+    parse_workspace_bindings,
     scrub_fireflies_secret,
 )
 from deerflow.runtime.user_context import resolve_organization_id
@@ -26,7 +26,7 @@ async def _staff_meetings_only(request: Request) -> None:
     from app.gateway.client_workspace import is_client_contact
 
     user = await get_current_user_from_request(request)
-    if getattr(user, "system_role", None) == CLIENT_ROLE or await is_client_contact(request, user):
+    if getattr(user, "system_role", None) == CLIENT_ROLE or await is_client_contact(user):
         raise HTTPException(403, "Workspace meeting sync is available to workspace members and staff only")
 
 
@@ -47,6 +47,8 @@ class FirefliesMeetingItem(BaseModel):
     short_summary: str = ""
     action_items: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
+    cal_id: str | None = None
+    channel_ids: list[str] = Field(default_factory=list)
 
 
 class FirefliesMeetingsResponse(BaseModel):
@@ -54,7 +56,6 @@ class FirefliesMeetingsResponse(BaseModel):
     configured: bool
     reachable: bool
     workspace_bound: bool
-    keywords: list[str] = Field(default_factory=list)
     meetings: list[FirefliesMeetingItem] = Field(default_factory=list)
     error: str | None = None
 
@@ -77,7 +78,7 @@ async def get_fireflies_meetings(
     cred = client.cred_for_scrubbing
 
     try:
-        kw_map = parse_workspace_keywords(os.environ)
+        bindings = parse_workspace_bindings(os.environ)
     except FirefliesError as exc:
         return FirefliesMeetingsResponse(
             workspace_id=ws_id,
@@ -87,34 +88,31 @@ async def get_fireflies_meetings(
             error=scrub_fireflies_secret(str(exc), cred),
         )
 
-    keywords = kw_map.get(ws_id, [])
+    binding = bindings.get(ws_id)
     if not client.is_configured:
         return FirefliesMeetingsResponse(
             workspace_id=ws_id,
             configured=False,
             reachable=False,
-            workspace_bound=bool(keywords),
-            keywords=keywords,
+            workspace_bound=bool(binding and not binding.is_empty),
         )
 
-    if not keywords:
+    if binding is None or binding.is_empty:
         return FirefliesMeetingsResponse(
             workspace_id=ws_id,
             configured=True,
             reachable=True,
             workspace_bound=False,
-            keywords=[],
         )
 
     try:
-        _bound, matched_kw, meetings = await client.list_workspace_meetings(ws_id, env=os.environ, limit=limit)
+        _bound, _matched_binding, meetings = await client.list_workspace_meetings(ws_id, env=os.environ, limit=limit)
     except FirefliesError as exc:
         return FirefliesMeetingsResponse(
             workspace_id=ws_id,
             configured=True,
             reachable=False,
             workspace_bound=True,
-            keywords=keywords,
             error=scrub_fireflies_secret(str(exc), cred),
         )
 
@@ -123,7 +121,6 @@ async def get_fireflies_meetings(
         configured=True,
         reachable=True,
         workspace_bound=True,
-        keywords=matched_kw,
         meetings=[FirefliesMeetingItem(**m.to_dict()) for m in meetings],
     )
 
