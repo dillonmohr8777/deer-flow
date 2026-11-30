@@ -396,16 +396,22 @@ class FirefliesClient:
         data = payload.get("data")
         return data if isinstance(data, dict) else {}
 
-    async def list_recent_meetings(self, *, limit: int = DEFAULT_PAGE_SIZE, skip: int = 0) -> list[FirefliesMeeting]:
+    async def _list_recent_meetings_page(self, *, limit: int = DEFAULT_PAGE_SIZE, skip: int = 0) -> tuple[int, list[FirefliesMeeting]]:
         clamped = max(1, min(DEFAULT_PAGE_SIZE, int(limit)))
         offset = max(0, int(skip))
         data = await self._graphql(_TRANSCRIPTS_QUERY, {"limit": clamped, "skip": offset})
-        raw_list = data.get("transcripts") or []
+        raw_list = data.get("transcripts")
+        if not isinstance(raw_list, list):
+            return 0, []
         meetings: list[FirefliesMeeting] = []
         for item in raw_list:
             parsed = self._parse_meeting_item(item)
             if parsed is not None:
                 meetings.append(parsed)
+        return len(raw_list), meetings
+
+    async def list_recent_meetings(self, *, limit: int = DEFAULT_PAGE_SIZE, skip: int = 0) -> list[FirefliesMeeting]:
+        _raw_count, meetings = await self._list_recent_meetings_page(limit=limit, skip=skip)
         return meetings
 
     async def get_transcript(self, transcript_id: str) -> FirefliesMeeting | None:
@@ -441,11 +447,11 @@ class FirefliesClient:
         if binding.channel_ids or binding.calendar_series_ids:
             pages = max(1, min(MAX_PAGINATION_PAGES, int(max_pages)))
             for page_idx in range(pages):
-                batch = await self.list_recent_meetings(limit=DEFAULT_PAGE_SIZE, skip=page_idx * DEFAULT_PAGE_SIZE)
+                raw_count, batch = await self._list_recent_meetings_page(limit=DEFAULT_PAGE_SIZE, skip=page_idx * DEFAULT_PAGE_SIZE)
                 for m in batch:
                     if matches_workspace_binding(m, binding):
                         matched_by_id[m.id] = m
-                if len(matched_by_id) >= target_limit or len(batch) < DEFAULT_PAGE_SIZE:
+                if len(matched_by_id) >= target_limit or raw_count < DEFAULT_PAGE_SIZE:
                     break
 
         # 2. Fetch any explicitly allowlisted transcript_ids directly if not already loaded.

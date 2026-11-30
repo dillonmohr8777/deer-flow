@@ -177,15 +177,14 @@ class EmailPublishAdapter:
         except InvalidPayloadError as exc:
             return AdapterOutcome("failed", {**base_receipt, "state": "config_error"}, error=str(exc))
 
+        # Always send the exact human-reviewed plain-text body; never forward an unexposed
+        # payload.html field that could diverge from reviewer edits in the approval form.
         req_body: dict[str, Any] = {
             "from": from_addr,
             "to": [target],
             "subject": subject,
             "text": body,
         }
-        html_body = payload.get("html")
-        if isinstance(html_body, str) and html_body.strip():
-            req_body["html"] = html_body
         reply_to = payload.get("reply_to")
         if isinstance(reply_to, str) and _EMAIL_ADDR_RE.fullmatch(reply_to.strip()):
             req_body["reply_to"] = reply_to.strip()

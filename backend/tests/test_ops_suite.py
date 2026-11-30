@@ -85,8 +85,8 @@ def test_fireflies_action_item_extraction_and_authoritative_bindings():
 
 @async_test
 async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(monkeypatch, tmp_path):
-    # Simulate 50 unrelated transcripts on page 0, bound calendar series transcript on page 1,
-    # and an older explicitly allowlisted transcript fetched directly by ID!
+    # Simulate 50 raw transcripts on page 0 (including 1 untitled/unparseable row so parsed
+    # count is 49 < 50), bound calendar series transcript on page 1, and an older allowlisted ID!
     page_0_noise = [
         {
             "id": f"ff-noise-{i}",
@@ -99,8 +99,8 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
             "participants": ["other@example.com"],
             "summary": {"short_summary": "Mentions Acme Demo.", "keywords": ["Acme Demo"]},
         }
-        for i in range(50)
-    ]
+        for i in range(49)
+    ] + [{"id": "ff-unparseable", "title": ""}]
     page_1_match = [
         {
             "id": "ff-1",
@@ -257,6 +257,9 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
 
     def _resend_ok(req: httpx.Request) -> httpx.Response:
         assert req.headers["Authorization"] == f"Bearer {SYNTH_EMAIL_CRED}"
+        sent = json.loads(req.content.decode())
+        assert sent["text"] == "All green."
+        assert "html" not in sent
         return httpx.Response(200, json={"id": "msg_123"})
 
     live_email_env = {
@@ -266,7 +269,12 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "EMAIL_ALLOWED_RECIPIENT_DOMAINS": "example.com",
     }
     res_live = await EmailPublishAdapter(env_getter=lambda: live_email_env, transport=httpx.MockTransport(_resend_ok)).execute(
-        {"id": "e3", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Weekly update", "body": "All green."}}
+        {
+            "id": "e3",
+            "decided_by": "u-owner",
+            "target": "ops@example.com",
+            "payload": {"subject": "Weekly update", "body": "All green.", "html": "<b>unreviewed stale html</b>"},
+        }
     )
     assert res_live.status == "executed"
     assert res_live.detail["message_id"] == "msg_123"
