@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from deerflow.persistence.reports.model import (
     ReportConnectorBindingRow,
     ReportLeadRecordRow,
+    ReportReviewDocCommentRow,
     ReportReviewDocRow,
     ReportsBase,
     ReportWorkspaceSettingRow,
@@ -78,8 +79,35 @@ def _lead_to_dict(row: ReportLeadRecordRow) -> dict[str, Any]:
     }
 
 
-def _review_doc_to_dict(row: ReportReviewDocRow) -> dict[str, Any]:
-    comments = row.comments_json if isinstance(row.comments_json, list) else []
+def _comment_row_to_dict(row: ReportReviewDocCommentRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "author_id": row.author_id,
+        "author_label": row.author_label,
+        "body": row.body,
+        "created_at": _utc_iso(row.created_at) or "",
+    }
+
+
+def _review_doc_to_dict(row: ReportReviewDocRow, *, comments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    legacy_comments = [c for c in (row.comments_json or []) if isinstance(c, dict)] if isinstance(row.comments_json, list) else []
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in legacy_comments:
+        cid = str(item.get("id") or "")
+        if cid and cid in seen_ids:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        merged.append(dict(item))
+    for item in comments or []:
+        cid = str(item.get("id") or "")
+        if cid and cid in seen_ids:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        merged.append(dict(item))
+    merged.sort(key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
     return {
         "id": row.id,
         "workspace_id": row.workspace_id,
@@ -90,7 +118,7 @@ def _review_doc_to_dict(row: ReportReviewDocRow) -> dict[str, Any]:
         "created_by": row.created_by,
         "decided_by": row.decided_by,
         "decided_at": _utc_iso(row.decided_at),
-        "comments": list(comments),
+        "comments": merged,
         "created_at": _utc_iso(row.created_at),
         "updated_at": _utc_iso(row.updated_at),
     }
@@ -356,7 +384,13 @@ class ReportsRepository:
             doc_rows = (await session.scalars(select(ReportReviewDocRow).where(ReportReviewDocRow.workspace_id == workspace_id))).all()
 
         lead_dicts = [_lead_to_dict(row) for row in lead_rows]
-        kpi_summary = aggregate_lead_kpis(lead_dicts, connectors, appointment_label=appointment_label)
+        kpi_summary = aggregate_lead_kpis(
+            lead_dicts,
+            connectors,
+            appointment_label=appointment_label,
+            period_start=start_at,
+            period_end=end_at,
+        )
 
         matched_count = sum(1 for row in lead_rows if row.match_status == "matched")
         connector_counts = {
@@ -393,6 +427,162 @@ class ReportsRepository:
             "review_docs_summary": review_counts,
         }
 
+    async def sync_connector(
+        self,
+        workspace_id: str,
+        connector_key: ConnectorKey,
+        *,
+        period: ReportingPeriod = "last_30d",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run a Plane 0 read sync for one bound connector and persist verified leads.
+
+        Keeps the binding fail-closed (never marks ``last_synced_at``) when no live
+        fetcher is wired or the feed returns ``records=None``.
+        """
+        await self.ensure_tables()
+        if connector_key not in VALID_CONNECTOR_KEYS:
+            raise ValueError(f"Unsupported connector_key: {connector_key}")
+        if period not in VALID_PERIODS:
+            raise ValueError(f"Unsupported reporting period: {period}")
+        anchor = _utc_dt(now) if now is not None else datetime.now(UTC)
+        start_at, end_at = resolve_period_window(period, now=anchor)
+
+        async with self.session_factory() as session:
+            existing = (
+                await session.execute(
+                    select(ReportConnectorBindingRow).where(
+                        ReportConnectorBindingRow.workspace_id == workspace_id,
+                        ReportConnectorBindingRow.connector_key == connector_key,
+                    )
+                )
+            ).scalar_one_or_none()
+
+        binding = (
+            ConnectorBindingContext(
+                workspace_id=existing.workspace_id,
+                connector_key=existing.connector_key,  # type: ignore[arg-type]
+                status=existing.status,  # type: ignore[arg-type]
+                external_account_ref=existing.external_account_ref,
+                credential_ref=existing.credential_ref,
+                last_synced_at=existing.last_synced_at,
+                detail=existing.detail,
+                metadata=dict(existing.metadata_json or {}),
+            )
+            if existing is not None
+            else None
+        )
+        adapter = self.connector_registry.get(connector_key)
+        read_result = await adapter.fetch_leads(workspace_id, binding, start_at, end_at, now=anchor)
+        if read_result.records is None:
+            return {
+                "connector_key": connector_key,
+                "synced": False,
+                "status": read_result.status,
+                "ingested_count": None,
+                "detail": read_result.detail,
+            }
+
+        synced_at = _utc_dt(read_result.synced_at) if read_result.synced_at is not None else anchor
+        ingested = 0
+        async with self.session_factory() as session, session.begin():
+            for item in read_result.records:
+                lead_name = str(item.get("lead_name") or "").strip()
+                if not lead_name:
+                    continue
+                category = validate_lead_category(item.get("lead_type"))
+                ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else None
+                if ext_id:
+                    dup = (
+                        await session.execute(
+                            select(ReportLeadRecordRow).where(
+                                ReportLeadRecordRow.workspace_id == workspace_id,
+                                ReportLeadRecordRow.source_connector == connector_key,
+                                ReportLeadRecordRow.external_lead_id == ext_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if dup is not None:
+                        continue
+                raw_occurred = item.get("occurred_at")
+                if isinstance(raw_occurred, datetime):
+                    occurred_at = _utc_dt(raw_occurred)
+                elif isinstance(raw_occurred, str) and raw_occurred.strip():
+                    occurred_at = _utc_dt(datetime.fromisoformat(raw_occurred.strip().replace("Z", "+00:00")))
+                else:
+                    occurred_at = synced_at
+                match_status = str(item.get("match_status") or "pending_verification")
+                if match_status not in VALID_MATCH_STATUSES:
+                    match_status = "pending_verification"
+                match_confidence = str(item.get("match_confidence") or "unverified")
+                if match_confidence not in VALID_MATCH_CONFIDENCES:
+                    match_confidence = "unverified"
+                session.add(
+                    ReportLeadRecordRow(
+                        id=str(uuid.uuid4()),
+                        workspace_id=workspace_id,
+                        lead_name=lead_name[:255],
+                        lead_type=category,
+                        channel=(str(item.get("channel") or connector_key).strip() or "unknown")[:64],
+                        source_connector=connector_key,
+                        campaign_name=str(item.get("campaign_name") or "").strip()[:255],
+                        external_lead_id=ext_id,
+                        match_status=match_status,
+                        match_confidence=match_confidence,
+                        occurred_at=occurred_at,
+                        notes=str(item.get("notes") or "").strip(),
+                        created_at=synced_at,
+                        updated_at=synced_at,
+                    )
+                )
+                ingested += 1
+            if existing is not None:
+                row_to_update = (
+                    await session.execute(
+                        select(ReportConnectorBindingRow)
+                        .where(
+                            ReportConnectorBindingRow.workspace_id == workspace_id,
+                            ReportConnectorBindingRow.connector_key == connector_key,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if row_to_update is not None:
+                    row_to_update.status = "connected"
+                    row_to_update.last_synced_at = synced_at
+                    row_to_update.detail = read_result.detail
+                    row_to_update.updated_at = synced_at
+        return {
+            "connector_key": connector_key,
+            "synced": True,
+            "status": "connected",
+            "ingested_count": ingested,
+            "detail": read_result.detail,
+        }
+
+    async def _load_comments_by_doc(
+        self,
+        session: AsyncSession,
+        workspace_id: str,
+        doc_ids: list[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not doc_ids:
+            return {}
+        rows = (
+            await session.scalars(
+                select(ReportReviewDocCommentRow)
+                .where(
+                    ReportReviewDocCommentRow.workspace_id == workspace_id,
+                    ReportReviewDocCommentRow.review_doc_id.in_(doc_ids),
+                )
+                .order_by(ReportReviewDocCommentRow.created_at.asc(), ReportReviewDocCommentRow.id.asc())
+            )
+        ).all()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for c in rows:
+            grouped.setdefault(c.review_doc_id, []).append(_comment_row_to_dict(c))
+        return grouped
+
     async def list_review_docs(
         self,
         workspace_id: str,
@@ -412,7 +602,8 @@ class ReportsRepository:
             filters.append(ReportReviewDocRow.status == status)
         async with self.session_factory() as session:
             rows = (await session.scalars(select(ReportReviewDocRow).where(*filters).order_by(ReportReviewDocRow.created_at.desc(), ReportReviewDocRow.id.desc()))).all()
-        return [_review_doc_to_dict(row) for row in rows]
+            comments_map = await self._load_comments_by_doc(session, workspace_id, [r.id for r in rows])
+        return [_review_doc_to_dict(row, comments=comments_map.get(row.id)) for row in rows]
 
     async def get_review_doc(self, workspace_id: str, doc_id: str) -> dict[str, Any] | None:
         await self.ensure_tables()
@@ -425,7 +616,10 @@ class ReportsRepository:
                     )
                 )
             ).scalar_one_or_none()
-        return _review_doc_to_dict(row) if row is not None else None
+            if row is None:
+                return None
+            comments_map = await self._load_comments_by_doc(session, workspace_id, [row.id])
+        return _review_doc_to_dict(row, comments=comments_map.get(row.id))
 
     async def create_review_doc(
         self,
@@ -486,26 +680,29 @@ class ReportsRepository:
         async with self.session_factory() as session, session.begin():
             row = (
                 await session.execute(
-                    select(ReportReviewDocRow).where(
+                    select(ReportReviewDocRow)
+                    .where(
                         ReportReviewDocRow.id == doc_id,
                         ReportReviewDocRow.workspace_id == workspace_id,
                     )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if row is None:
                 return None
             if cleaned_comment:
-                existing_comments = list(row.comments_json) if isinstance(row.comments_json, list) else []
-                existing_comments.append(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "author_id": actor_id,
-                        "author_label": actor_label.strip() or "Team member",
-                        "body": cleaned_comment,
-                        "created_at": now.isoformat(),
-                    }
+                session.add(
+                    ReportReviewDocCommentRow(
+                        id=str(uuid.uuid4()),
+                        review_doc_id=row.id,
+                        workspace_id=workspace_id,
+                        author_id=actor_id,
+                        author_label=(actor_label.strip() or "Team member")[:128],
+                        body=cleaned_comment,
+                        created_at=now,
+                    )
                 )
-                row.comments_json = existing_comments
+                await session.flush()
             if status is not None:
                 row.status = status
                 if status in ("approved", "needs_edits"):
@@ -515,4 +712,5 @@ class ReportsRepository:
                     row.decided_by = None
                     row.decided_at = None
             row.updated_at = now
-            return _review_doc_to_dict(row)
+            comments_map = await self._load_comments_by_doc(session, workspace_id, [row.id])
+            return _review_doc_to_dict(row, comments=comments_map.get(row.id))

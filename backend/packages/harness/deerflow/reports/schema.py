@@ -162,24 +162,71 @@ class LeadKpiSummary:
             raise ValueError(f"total_leads ({total}) must equal forms + calls + appointments ({forms + calls + appointments})")
 
 
+def _parse_sync_timestamp(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return None
+
+
+def _has_verified_sync_for_period(
+    snap: Mapping[str, Any],
+    period_start: datetime | None,
+) -> bool:
+    if snap.get("status") not in ("connected", "stale"):
+        return False
+    synced_at = _parse_sync_timestamp(snap.get("last_synced_at"))
+    if synced_at is None:
+        return False
+    if period_start is not None:
+        bound_start = period_start.replace(tzinfo=UTC) if period_start.tzinfo is None else period_start.astimezone(UTC)
+        if synced_at < bound_start:
+            return False
+    return True
+
+
 def aggregate_lead_kpis(
     leads: Iterable[Mapping[str, Any]],
     connector_snapshots: Iterable[Mapping[str, Any]],
     *,
     appointment_label: str = DEFAULT_APPOINTMENT_LABEL,
+    period_start: datetime | None = None,
+    period_end: datetime | None = None,
 ) -> LeadKpiSummary:
     """Compute strict integer lead KPIs while refusing to treat missing feeds as 0."""
+    _ = period_end
     label = appointment_label.strip() or DEFAULT_APPOINTMENT_LABEL
     lead_sources = [snap for snap in connector_snapshots if snap.get("provides_leads", False)]
-    connected = tuple(str(snap["connector_key"]) for snap in lead_sources if snap.get("status") in ("connected", "stale"))
-    pending = tuple(str(snap["connector_key"]) for snap in lead_sources if snap.get("status") == "pending")
+    verified_connected = tuple(
+        str(snap["connector_key"])
+        for snap in lead_sources
+        if _has_verified_sync_for_period(snap, period_start)
+    )
+    unverified_connected = tuple(
+        str(snap["connector_key"])
+        for snap in lead_sources
+        if snap.get("status") in ("connected", "stale") and not _has_verified_sync_for_period(snap, period_start)
+    )
+    pending = tuple(
+        dict.fromkeys(
+            [
+                *(str(snap["connector_key"]) for snap in lead_sources if snap.get("status") == "pending"),
+                *unverified_connected,
+            ]
+        )
+    )
     unavailable = tuple(str(snap["connector_key"]) for snap in lead_sources if snap.get("status") == "unavailable")
-    stale_only = any(snap.get("status") == "stale" for snap in lead_sources)
+    stale_only = any(snap.get("status") == "stale" for snap in lead_sources if _has_verified_sync_for_period(snap, period_start))
 
     lead_list = list(leads)
-    # Fail closed: if no lead-bearing connector is connected/stale and no verified
-    # lead rows have ever been ingested for this workspace, emit None instead of 0.
-    if not connected and not lead_list:
+    # Fail closed: require evidence of a completed sync covering the requested period
+    # before reporting integer zero when no lead rows exist.
+    if not verified_connected and not lead_list:
         data_state: DataState = "unavailable" if (unavailable and not pending) else "pending"
         return LeadKpiSummary(
             total_leads=None,
@@ -188,7 +235,7 @@ def aggregate_lead_kpis(
             appointments=None,
             appointment_label=label,
             data_state=data_state,
-            connected_lead_sources=connected,
+            connected_lead_sources=verified_connected,
             pending_lead_sources=pending,
             unavailable_lead_sources=unavailable,
         )
@@ -206,7 +253,7 @@ def aggregate_lead_kpis(
             appointments += 1
 
     total = forms + calls + appointments
-    if pending or unavailable or stale_only or not connected:
+    if pending or unavailable or stale_only or not verified_connected:
         state: DataState = "partial"
     else:
         state = "verified"
@@ -218,7 +265,7 @@ def aggregate_lead_kpis(
         appointments=appointments,
         appointment_label=label,
         data_state=state,
-        connected_lead_sources=connected,
+        connected_lead_sources=verified_connected,
         pending_lead_sources=pending,
         unavailable_lead_sources=unavailable,
     )

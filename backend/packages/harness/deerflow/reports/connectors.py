@@ -102,6 +102,10 @@ class ReportReadConnector(ABC):
     def __init__(self, *, live_fetcher: LiveLeadFetcher | None = None) -> None:
         self._live_fetcher = live_fetcher
 
+    @property
+    def live_fetch_supported(self) -> bool:
+        return self._live_fetcher is not None
+
     def _effective_status(
         self,
         binding: ConnectorBindingContext | None,
@@ -127,9 +131,14 @@ class ReportReadConnector(ABC):
             stale_hours = DEFAULT_STALE_AFTER_HOURS
 
         synced = _utc_aware(binding.last_synced_at)
+        if synced is None:
+            return (
+                "pending",
+                binding.detail or "Binding configured, awaiting first completed feed sync before counts can be reported.",
+            )
         if binding.status == "stale":
             return "stale", binding.detail or f"Last sync is older than {stale_hours} hours."
-        if synced is not None and anchor - synced > timedelta(hours=stale_hours):
+        if anchor - synced > timedelta(hours=stale_hours):
             return "stale", binding.detail or f"Last sync is older than {stale_hours} hours."
         return "connected", binding.detail or "Read-only feed connected."
 
@@ -186,10 +195,26 @@ class ReportReadConnector(ABC):
                 detail="Visibility connector does not emit lead records.",
                 synced_at=health.last_synced_at,
             )
-        if binding is None or health.status in ("pending", "unavailable"):
+        if binding is None:
             return ConnectorReadResult(
                 connector_key=self.key,
-                status=health.status,
+                status="pending",
+                records=None,
+                detail=health.detail,
+                synced_at=health.last_synced_at,
+            )
+        if binding.status == "unavailable" or binding.status not in VALID_CONNECTOR_STATUSES:
+            return ConnectorReadResult(
+                connector_key=self.key,
+                status="unavailable",
+                records=None,
+                detail=health.detail,
+                synced_at=health.last_synced_at,
+            )
+        if binding.status == "pending" or (not binding.external_account_ref and not binding.credential_ref):
+            return ConnectorReadResult(
+                connector_key=self.key,
+                status="pending",
                 records=None,
                 detail=health.detail,
                 synced_at=health.last_synced_at,
@@ -197,9 +222,9 @@ class ReportReadConnector(ABC):
         if self._live_fetcher is None:
             return ConnectorReadResult(
                 connector_key=self.key,
-                status=health.status,
+                status="pending",
                 records=None,
-                detail="Using persisted synced records; no live Plane 0 fetcher bound in this process.",
+                detail="Live Plane 0 read fetcher is not yet wired in this runtime; feed stays pending until a real sync succeeds.",
                 synced_at=health.last_synced_at,
             )
         raw_records = await self._live_fetcher(workspace_id, binding, start_at, end_at)
@@ -207,12 +232,13 @@ class ReportReadConnector(ABC):
         for item in raw_records:
             category = validate_lead_category(item.get("lead_type"))
             validated.append({**item, "lead_type": category, "source_connector": self.key})
+        synced_now = _utc_aware(now) or datetime.now(UTC)
         return ConnectorReadResult(
             connector_key=self.key,
-            status=health.status,
+            status="connected",
             records=tuple(validated),
-            detail=health.detail,
-            synced_at=_utc_aware(now) or datetime.now(UTC),
+            detail=binding.detail or "Read-only feed synced.",
+            synced_at=synced_now,
         )
 
 

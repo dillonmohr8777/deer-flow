@@ -90,6 +90,23 @@ class ReportReviewDocRow(ReportsBase):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now)
 
 
+class ReportReviewDocCommentRow(ReportsBase):
+    """Individually inserted comment on a workspace review document (concurrency-safe)."""
+
+    __tablename__ = "report_review_doc_comments"
+    __table_args__ = (
+        Index("ix_report_review_doc_comments_doc_created", "workspace_id", "review_doc_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    review_doc_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    workspace_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    author_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    author_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utc_now)
+
+
 class ReportWorkspaceSettingRow(ReportsBase):
     """Workspace-level reporting display settings such as the vertical appointment label."""
 

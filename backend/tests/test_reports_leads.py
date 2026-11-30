@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -21,6 +22,7 @@ from deerflow.persistence.user.model import UserRow
 from deerflow.reports.connectors import (
     DEFAULT_CONNECTOR_REGISTRY,
     ConnectorBindingContext,
+    ConnectorRegistry,
     GoogleAdsReadConnector,
     GscBigQueryReadConnector,
 )
@@ -95,11 +97,39 @@ def test_strict_integer_kpi_invariants_and_missing_feeds_never_zero():
     assert unavailable_summary.data_state == "unavailable"
     assert unavailable_summary.total_leads is None
 
-    # Explicitly connected lead connector with zero leads -> verified integer 0.
-    connected_connectors = [
-        {"connector_key": "google_ads", "status": "connected", "provides_leads": True},
+    # Connected connector WITHOUT a completed sync timestamp -> MUST stay pending / None (NEVER 0).
+    unsynced_connected = [
+        {"connector_key": "google_ads", "status": "connected", "provides_leads": True, "last_synced_at": None},
     ]
-    zero_verified = aggregate_lead_kpis([], connected_connectors)
+    unsynced_summary = aggregate_lead_kpis([], unsynced_connected)
+    assert unsynced_summary.data_state == "pending"
+    assert unsynced_summary.total_leads is None
+
+    # Connected connector whose last sync predates the requested period -> MUST stay pending / None (NEVER 0).
+    period_start = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    period_end = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
+    pre_window_connected = [
+        {
+            "connector_key": "google_ads",
+            "status": "connected",
+            "provides_leads": True,
+            "last_synced_at": datetime(2026, 10, 15, 0, 0, tzinfo=UTC).isoformat(),
+        },
+    ]
+    pre_window_summary = aggregate_lead_kpis([], pre_window_connected, period_start=period_start, period_end=period_end)
+    assert pre_window_summary.data_state == "pending"
+    assert pre_window_summary.total_leads is None
+
+    # Explicitly connected lead connector WITH a completed sync covering the period -> verified integer 0.
+    connected_connectors = [
+        {
+            "connector_key": "google_ads",
+            "status": "connected",
+            "provides_leads": True,
+            "last_synced_at": datetime(2026, 11, 29, 12, 0, tzinfo=UTC).isoformat(),
+        },
+    ]
+    zero_verified = aggregate_lead_kpis([], connected_connectors, period_start=period_start, period_end=period_end)
     assert zero_verified.data_state == "verified"
     assert zero_verified.total_leads == 0
     assert zero_verified.forms == 0
@@ -146,6 +176,22 @@ async def test_plane0_connector_adapters_fail_closed_and_detect_staleness():
     unbound_read = await gads.fetch_leads("ws-1", None, now - timedelta(days=7), now, now=now)
     assert unbound_read.status == "pending"
     assert unbound_read.records is None
+
+    # Configuring a binding without a completed sync stays fail-closed pending, and default
+    # unimplemented adapters keep fetch_leads status pending with records=None.
+    unsynced_binding = ConnectorBindingContext(
+        workspace_id="ws-1",
+        connector_key="google_ads",
+        status="connected",
+        external_account_ref="acct-001",
+        credential_ref="GOOGLE_ADS_OAUTH_REF",
+        last_synced_at=None,
+    )
+    unsynced_health = await gads.check_health("ws-1", unsynced_binding, now=now)
+    assert unsynced_health.status == "pending"
+    unimplemented_read = await gads.fetch_leads("ws-1", unsynced_binding, now - timedelta(days=7), now, now=now)
+    assert unimplemented_read.status == "pending"
+    assert unimplemented_read.records is None
 
     stale_binding = ConnectorBindingContext(
         workspace_id="ws-1",
@@ -440,6 +486,92 @@ async def test_review_doc_lifecycle_and_cross_workspace_isolation(reports_app):
 
 
 @async_test
+async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world):  # noqa: F811
+    now = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
+
+    # 1. Default registry (no live fetcher wired): configuring a binding alone keeps feed pending and totals None.
+    default_repo = ReportsRepository(org_world)
+    await default_repo.upsert_connector_binding(
+        ORG_A,
+        connector_key="google_ads",
+        status="connected",
+        external_account_ref="acct-unsynced",
+        credential_ref="GOOGLE_ADS_OAUTH_REF",
+        last_synced_at=None,
+    )
+    unwired_res = await default_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert unwired_res["synced"] is False
+    assert unwired_res["status"] == "pending"
+    assert unwired_res["ingested_count"] is None
+    unwired_summary = await default_repo.get_summary(ORG_A, period="last_30d", now=now)
+    assert unwired_summary["kpis"]["data_state"] == "pending"
+    assert unwired_summary["kpis"]["total_leads"] is None
+
+    # 2. Live fetcher bound: sync_connector ingests verified leads idempotently and unlocks verified counts.
+    async def live_gads_fetcher(_ws, _binding, _start, _end):
+        return [
+            {
+                "lead_name": "Synced Form Lead",
+                "lead_type": "form",
+                "channel": "google_ads",
+                "campaign_name": "Search Core",
+                "external_lead_id": "gads-lead-001",
+                "match_status": "matched",
+                "match_confidence": "high",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    custom_registry = ConnectorRegistry(
+        adapters=(
+            GoogleAdsReadConnector(live_fetcher=live_gads_fetcher),
+            GscBigQueryReadConnector(),
+        )
+    )
+    live_repo = ReportsRepository(org_world, connector_registry=custom_registry)
+    first_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert first_sync["synced"] is True
+    assert first_sync["ingested_count"] == 1
+    # Re-running sync with the same external_lead_id deduplicates cleanly.
+    second_sync = await live_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert second_sync["synced"] is True
+    assert second_sync["ingested_count"] == 0
+    synced_summary = await live_repo.get_summary(ORG_A, period="last_30d", now=now)
+    assert synced_summary["kpis"]["data_state"] == "verified"
+    assert synced_summary["kpis"]["total_leads"] == 1
+    assert synced_summary["kpis"]["forms"] == 1
+
+    # 3. Concurrent review-doc comments are inserted as separate rows so neither reviewer's comment is lost.
+    doc = await default_repo.create_review_doc(
+        ORG_S,
+        title="Concurrent QA Report",
+        doc_url="https://docs.google.com/document/d/synthetic-concurrent-1/edit",
+        period_key="last_30d",
+        created_by=USER_A,
+    )
+    await asyncio.gather(
+        default_repo.update_review_doc(
+            ORG_S,
+            doc["id"],
+            actor_id=USER_A,
+            actor_label="Reviewer A",
+            comment="First concurrent comment",
+        ),
+        default_repo.update_review_doc(
+            ORG_S,
+            doc["id"],
+            actor_id=USER_C,
+            actor_label="Reviewer C",
+            comment="Second concurrent comment",
+        ),
+    )
+    refreshed = await default_repo.get_review_doc(ORG_S, doc["id"])
+    assert refreshed is not None
+    bodies = {c["body"] for c in refreshed["comments"]}
+    assert bodies == {"First concurrent comment", "Second concurrent comment"}
+
+
+@async_test
 async def test_reports_repository_ensure_tables_is_idempotent(tmp_path):
     db = tmp_path / "reports_bootstrap.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db}")
@@ -447,6 +579,7 @@ async def test_reports_repository_ensure_tables_is_idempotent(tmp_path):
         "report_connector_bindings",
         "report_lead_records",
         "report_review_docs",
+        "report_review_doc_comments",
         "report_workspace_settings",
     }
     try:

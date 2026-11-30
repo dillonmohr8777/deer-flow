@@ -20,6 +20,7 @@ const mocks = {
   summary: null as ReportSummary | null,
   summaryError: false,
   leads: [] as LeadRecord[],
+  leadsTotalCount: null as number | null,
   leadsDataState: "verified" as
     | "verified"
     | "partial"
@@ -28,6 +29,11 @@ const mocks = {
   connectors: [] as ConnectorHealth[],
   reviewDocs: [] as ReviewDoc[],
   requestedPeriods: [] as ReportingPeriod[],
+  requestedLeadPages: [] as Array<{
+    period: ReportingPeriod;
+    limit?: number;
+    offset?: number;
+  }>,
   createDoc: rs.fn(async () => undefined as unknown as ReviewDoc),
   updateDoc: rs.fn(async () => undefined as unknown as ReviewDoc),
 };
@@ -47,19 +53,30 @@ rs.mock("@/core/reports", () => ({
       refetch: rs.fn(),
     };
   },
-  useReportLeads: () => ({
-    data: {
-      workspace_id: "ws-synthetic",
-      period: "last_30d",
-      data_state: mocks.leadsDataState,
-      total_count: mocks.leads.length,
-      leads: mocks.leads,
-    },
-    isLoading: false,
-    isError: false,
-    error: null,
-    refetch: rs.fn(),
-  }),
+  useReportLeads: (params: {
+    period: ReportingPeriod;
+    limit?: number;
+    offset?: number;
+  }) => {
+    mocks.requestedLeadPages.push({
+      period: params.period,
+      limit: params.limit,
+      offset: params.offset,
+    });
+    return {
+      data: {
+        workspace_id: "ws-synthetic",
+        period: params.period,
+        data_state: mocks.leadsDataState,
+        total_count: mocks.leadsTotalCount ?? mocks.leads.length,
+        leads: mocks.leads,
+      },
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch: rs.fn(),
+    };
+  },
   useReportConnectors: () => ({
     data: {
       workspace_id: "ws-synthetic",
@@ -196,10 +213,12 @@ beforeEach(() => {
   mocks.summary = null;
   mocks.summaryError = false;
   mocks.leads = [];
+  mocks.leadsTotalCount = null;
   mocks.leadsDataState = "pending";
   mocks.connectors = [];
   mocks.reviewDocs = [];
   mocks.requestedPeriods = [];
+  mocks.requestedLeadPages = [];
   mocks.createDoc.mockReset();
   mocks.updateDoc.mockReset();
 });
@@ -350,6 +369,53 @@ describe("ReportsBody", () => {
           comment: "Looks accurate across form and call counts.",
         },
       });
+    });
+  });
+
+  it("paginates leads with explicit limit/offset when total_count exceeds page size and resets on filter change", () => {
+    seedConnectedWorkspace();
+    mocks.leadsTotalCount = 135;
+    render(<ReportsBody />);
+
+    expect(mocks.requestedLeadPages.at(-1)).toEqual({
+      period: "last_30d",
+      limit: 50,
+      offset: 0,
+    });
+    const nav = screen.getByTestId("leads-pagination");
+    expect(nav.textContent).toContain("Page 1 of 3");
+
+    const prevBtn = screen.getByRole("button", { name: "Previous" });
+    const nextBtn = screen.getByRole("button", { name: "Next" });
+    expect(prevBtn.hasAttribute("disabled")).toBe(true);
+    expect(nextBtn.hasAttribute("disabled")).toBe(false);
+
+    fireEvent.click(nextBtn);
+    expect(mocks.requestedLeadPages.at(-1)).toEqual({
+      period: "last_30d",
+      limit: 50,
+      offset: 50,
+    });
+    expect(screen.getByTestId("leads-pagination").textContent).toContain(
+      "Page 2 of 3",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(mocks.requestedLeadPages.at(-1)).toEqual({
+      period: "last_30d",
+      limit: 50,
+      offset: 100,
+    });
+    expect(
+      screen.getByRole("button", { name: "Next" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    // Switching reporting period resets offset back to 0.
+    fireEvent.click(screen.getByRole("button", { name: "Last 7d" }));
+    expect(mocks.requestedLeadPages.at(-1)).toEqual({
+      period: "last_7d",
+      limit: 50,
+      offset: 0,
     });
   });
 });

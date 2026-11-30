@@ -69,21 +69,54 @@ export function Reports() {
   );
 }
 
+const LEADS_PAGE_SIZE = 50;
+
 export function ReportsBody() {
   const [period, setPeriod] = useState<ReportingPeriod>("last_30d");
   const [leadTypeFilter, setLeadTypeFilter] = useState<LeadCategory | "all">(
     "all",
   );
   const [matchFilter, setMatchFilter] = useState<MatchStatus | "all">("all");
+  const [leadsPage, setLeadsPage] = useState(0);
 
   const summary = useReportSummary(period);
   const leads = useReportLeads({
     period,
     leadType: leadTypeFilter === "all" ? undefined : leadTypeFilter,
     matchStatus: matchFilter === "all" ? undefined : matchFilter,
+    limit: LEADS_PAGE_SIZE,
+    offset: leadsPage * LEADS_PAGE_SIZE,
   });
   const connectors = useReportConnectors();
   const reviewDocs = useReviewDocs();
+
+  const totalLeadCount = leads.data?.total_count ?? 0;
+  const totalLeadPages = Math.max(
+    1,
+    Math.ceil(totalLeadCount / LEADS_PAGE_SIZE),
+  );
+  const currentLeadCount = leads.data?.leads.length ?? 0;
+  const rangeStart =
+    totalLeadCount === 0 ? 0 : leadsPage * LEADS_PAGE_SIZE + 1;
+  const rangeEnd = Math.min(
+    totalLeadCount,
+    leadsPage * LEADS_PAGE_SIZE + currentLeadCount,
+  );
+  const hasPrevPage = leadsPage > 0;
+  const hasNextPage = (leadsPage + 1) * LEADS_PAGE_SIZE < totalLeadCount;
+
+  const handlePeriodChange = (next: ReportingPeriod) => {
+    setPeriod(next);
+    setLeadsPage(0);
+  };
+  const handleLeadTypeChange = (next: LeadCategory | "all") => {
+    setLeadTypeFilter(next);
+    setLeadsPage(0);
+  };
+  const handleMatchFilterChange = (next: MatchStatus | "all") => {
+    setMatchFilter(next);
+    setLeadsPage(0);
+  };
 
   const kpis = summary.data?.kpis;
   const activeDataState = kpis?.data_state ?? "pending";
@@ -111,7 +144,7 @@ export function ReportsBody() {
         label="Reporting period"
         showLabel
         value={period}
-        onChange={setPeriod}
+        onChange={handlePeriodChange}
         options={PERIOD_OPTIONS}
       />
 
@@ -215,14 +248,14 @@ export function ReportsBody() {
             label="Lead type"
             showLabel
             value={leadTypeFilter}
-            onChange={setLeadTypeFilter}
+            onChange={handleLeadTypeChange}
             options={LEAD_TYPE_OPTIONS}
           />
           <FilterGroup
             label="Match status"
             showLabel
             value={matchFilter}
-            onChange={setMatchFilter}
+            onChange={handleMatchFilterChange}
             options={MATCH_STATUS_OPTIONS}
           />
         </div>
@@ -337,6 +370,38 @@ export function ReportsBody() {
             </table>
           </div>
         )}
+        {leads.data && (totalLeadCount > LEADS_PAGE_SIZE || leadsPage > 0) ? (
+          <nav
+            aria-label="Leads pagination"
+            className={styles.paginationRow}
+            data-testid="leads-pagination"
+          >
+            <span className={styles.paginationSummary}>
+              Showing {rangeStart}-{rangeEnd} of {totalLeadCount} (Page{" "}
+              {leadsPage + 1} of {totalLeadPages})
+            </span>
+            <div className={styles.paginationControls}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!hasPrevPage}
+                onClick={() => setLeadsPage((prev) => Math.max(0, prev - 1))}
+              >
+                Previous
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!hasNextPage}
+                onClick={() => setLeadsPage((prev) => prev + 1)}
+              >
+                Next
+              </Button>
+            </div>
+          </nav>
+        ) : null}
       </section>
 
       <div className={styles.lowerGrid}>

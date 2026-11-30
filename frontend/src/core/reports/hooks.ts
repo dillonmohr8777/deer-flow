@@ -50,8 +50,12 @@ export function useReportLeads(params: {
   period: ReportingPeriod;
   leadType?: LeadCategory;
   matchStatus?: MatchStatus;
+  limit?: number;
+  offset?: number;
 }) {
   const { userId, workspaceId } = useReportsScope();
+  const limit = params.limit ?? 100;
+  const offset = params.offset ?? 0;
   return useQuery<ReportLeadsResponse>({
     queryKey: [
       ...REPORTS_QUERY_KEY,
@@ -61,12 +65,16 @@ export function useReportLeads(params: {
       params.period,
       params.leadType ?? null,
       params.matchStatus ?? null,
+      limit,
+      offset,
     ],
     queryFn: ({ signal }) =>
       listReportLeads({
         period: params.period,
         leadType: params.leadType,
         matchStatus: params.matchStatus,
+        limit,
+        offset,
         workspaceId,
         signal,
       }),
