@@ -10,10 +10,12 @@ import {
 import { ReportsBody } from "@/components/workspace/reports/reports";
 import type {
   ConnectorHealth,
+  ConnectorKey,
   LeadRecord,
   ReportingPeriod,
   ReportSummary,
   ReviewDoc,
+  SyncConnectorResponse,
 } from "@/core/reports";
 
 const mocks = {
@@ -36,6 +38,22 @@ const mocks = {
   }>,
   createDoc: rs.fn(async () => undefined as unknown as ReviewDoc),
   updateDoc: rs.fn(async () => undefined as unknown as ReviewDoc),
+  syncConnector: rs.fn(
+    async (args: {
+      connectorKey: ConnectorKey;
+      period: ReportingPeriod;
+    }): Promise<SyncConnectorResponse> => ({
+      connector_key: args.connectorKey,
+      synced: true,
+      status: "connected",
+      ingested_count: 2,
+      updated_count: 0,
+      removed_count: 0,
+      quarantined_count: 0,
+      coverage_complete: true,
+      detail: "Synced live feed.",
+    }),
+  ),
 };
 
 rs.mock("@/components/workspace/command-center/appearance-provider", () => ({
@@ -105,6 +123,10 @@ rs.mock("@/core/reports", () => ({
     mutateAsync: mocks.updateDoc,
     isPending: false,
   }),
+  useSyncReportConnector: () => ({
+    mutateAsync: mocks.syncConnector,
+    isPending: false,
+  }),
 }));
 
 function seedConnectedWorkspace() {
@@ -167,8 +189,21 @@ function seedConnectedWorkspace() {
       capability_summary: "Verified form and call conversions",
       external_account_ref: "acct-synthetic-1",
       last_synced_at: "2026-11-24T10:00:00Z",
+      live_fetch_supported: false,
       detail: "Read-only feed connected.",
       required_credential_refs: ["GOOGLE_ADS_OAUTH_REF"],
+    },
+    {
+      connector_key: "whatconverts",
+      display_name: "WhatConverts",
+      status: "connected",
+      provides_leads: true,
+      capability_summary: "Named-lead match-back across tracked calls and forms",
+      external_account_ref: "wc-acct-1",
+      last_synced_at: "2026-11-24T10:00:00Z",
+      live_fetch_supported: true,
+      detail: "Read-only feed connected.",
+      required_credential_refs: ["WHATCONVERTS_API_CREDS"],
     },
     {
       connector_key: "meta_ads",
@@ -178,6 +213,7 @@ function seedConnectedWorkspace() {
       capability_summary: "Lead form submissions",
       external_account_ref: null,
       last_synced_at: null,
+      live_fetch_supported: false,
       detail: "Awaiting workspace account and credential binding.",
       required_credential_refs: ["META_ADS_TOKEN_REF"],
     },
@@ -221,6 +257,7 @@ beforeEach(() => {
   mocks.requestedLeadPages = [];
   mocks.createDoc.mockReset();
   mocks.updateDoc.mockReset();
+  mocks.syncConnector.mockClear();
 });
 
 describe("ReportsBody", () => {
@@ -420,5 +457,27 @@ describe("ReportsBody", () => {
       limit: 50,
       offset: 0,
     });
+  });
+
+  it("exposes live Sync now only for live-supported bound connectors and labels preview-only adapters honestly", async () => {
+    seedConnectedWorkspace();
+    render(<ReportsBody />);
+
+    expect(screen.getByTestId("connector-google_ads").textContent).toContain(
+      "Preview only: live sync adapter not enabled yet.",
+    );
+    const syncButtons = screen.getAllByRole("button", { name: "Sync now" });
+    expect(syncButtons).toHaveLength(1);
+
+    fireEvent.click(syncButtons[0]!);
+    await waitFor(() => {
+      expect(mocks.syncConnector).toHaveBeenCalledWith({
+        connectorKey: "whatconverts",
+        period: "last_30d",
+      });
+    });
+    expect(screen.getByTestId("connector-whatconverts").textContent).toContain(
+      "Synced (2 new, 0 updated).",
+    );
   });
 });

@@ -26,6 +26,7 @@ from app.gateway.deps import get_current_user_from_request, record_audit_event
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.organizations.model import OrganizationRow
 from deerflow.persistence.reports import ReportsRepository
+from deerflow.reports.live_fetchers import validate_credential_ref_name
 from deerflow.reports.schema import (
     ConnectorKey,
     ConnectorStatus,
@@ -131,6 +132,7 @@ class ConnectorHealthResponse(BaseModel):
     sync_window_end: str | None = None
     coverage_complete: bool = True
     quarantined_count: int = 0
+    live_fetch_supported: bool = False
     detail: str
     required_credential_refs: list[str]
 
@@ -138,6 +140,49 @@ class ConnectorHealthResponse(BaseModel):
 class ReportConnectorsResponse(BaseModel):
     workspace_id: str
     connectors: list[ConnectorHealthResponse]
+
+
+class BindConnectorRequest(_StrictBody):
+    external_account_ref: str | None = Field(default=None, max_length=200)
+    credential_ref: str | None = Field(default=None, max_length=64)
+    sheet_range: str | None = Field(default=None, max_length=120)
+
+    @field_validator("external_account_ref")
+    @classmethod
+    def _clean_account_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("credential_ref")
+    @classmethod
+    def _validate_cred_ref(cls, value: str | None) -> str | None:
+        return validate_credential_ref_name(value)
+
+    @field_validator("sheet_range")
+    @classmethod
+    def _clean_sheet_range(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class SyncConnectorRequest(_StrictBody):
+    period: ReportingPeriod = "last_30d"
+
+
+class SyncConnectorResponse(BaseModel):
+    connector_key: ConnectorKey
+    synced: bool
+    status: ConnectorStatus
+    ingested_count: int | None = None
+    updated_count: int = 0
+    removed_count: int = 0
+    quarantined_count: int = 0
+    coverage_complete: bool = False
+    detail: str
 
 
 class ReviewDocCommentResponse(BaseModel):
@@ -280,6 +325,78 @@ async def list_report_connectors(request: Request) -> ReportConnectorsResponse:
     )
 
 
+async def bind_report_connector(
+    connector_key: ConnectorKey,
+    body: BindConnectorRequest,
+    request: Request,
+) -> ConnectorHealthResponse:
+    actor_id, _actor_label, workspace_id = await _workspace_context(request)
+    if not body.external_account_ref and not body.credential_ref:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide external_account_ref or credential_ref to bind a connector",
+        )
+    repo = _get_reports_repo(request)
+    meta = {"sheet_range": body.sheet_range} if body.sheet_range else {}
+    try:
+        snapshot = await repo.upsert_connector_binding(
+            workspace_id,
+            connector_key=connector_key,
+            status="pending",
+            external_account_ref=body.external_account_ref,
+            credential_ref=body.credential_ref,
+            last_synced_at=None,
+            detail="Binding saved; run sync to verify live feed.",
+            metadata=meta,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await record_audit_event(
+        request,
+        action="reports.connector.bound",
+        outcome="success",
+        actor_user_id=actor_id,
+        organization_id=workspace_id,
+        target_type="report_connector",
+        target_id=connector_key,
+        details={
+            "has_account_ref": bool(body.external_account_ref),
+            "credential_ref": body.credential_ref,
+        },
+    )
+    return ConnectorHealthResponse(**snapshot.to_dict())
+
+
+async def sync_report_connector(
+    connector_key: ConnectorKey,
+    request: Request,
+    body: SyncConnectorRequest | None = None,
+) -> SyncConnectorResponse:
+    actor_id, _actor_label, workspace_id = await _workspace_context(request)
+    period: ReportingPeriod = body.period if body is not None else "last_30d"
+    repo = _get_reports_repo(request)
+    try:
+        result = await repo.sync_connector(workspace_id, connector_key, period=period)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await record_audit_event(
+        request,
+        action="reports.connector.synced",
+        outcome="success" if result.get("synced") else "failure",
+        actor_user_id=actor_id,
+        organization_id=workspace_id,
+        target_type="report_connector",
+        target_id=connector_key,
+        details={
+            "period": period,
+            "synced": bool(result.get("synced")),
+            "status": result.get("status"),
+            "quarantined_count": int(result.get("quarantined_count") or 0),
+        },
+    )
+    return SyncConnectorResponse(**result)
+
+
 async def list_review_docs(
     request: Request,
     period: ReportingPeriod | None = Query(default=None),
@@ -355,6 +472,18 @@ async def update_review_doc(doc_id: str, body: UpdateReviewDocRequest, request: 
 router.add_api_route("/summary", get_report_summary, methods=["GET"], response_model=ReportSummaryResponse)
 router.add_api_route("/leads", list_report_leads, methods=["GET"], response_model=ReportLeadsResponse)
 router.add_api_route("/connectors", list_report_connectors, methods=["GET"], response_model=ReportConnectorsResponse)
+router.add_api_route(
+    "/connectors/{connector_key}/bind",
+    bind_report_connector,
+    methods=["POST"],
+    response_model=ConnectorHealthResponse,
+)
+router.add_api_route(
+    "/connectors/{connector_key}/sync",
+    sync_report_connector,
+    methods=["POST"],
+    response_model=SyncConnectorResponse,
+)
 router.add_api_route("/review-docs", list_review_docs, methods=["GET"], response_model=ReviewDocListResponse)
 router.add_api_route("/review-docs", create_review_doc, methods=["POST"], response_model=ReviewDocResponse, status_code=201)
 router.add_api_route("/review-docs/{doc_id}", update_review_doc, methods=["PATCH"], response_model=ReviewDocResponse)

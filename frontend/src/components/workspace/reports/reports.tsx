@@ -25,7 +25,9 @@ import {
   useReportLeads,
   useReportSummary,
   useReviewDocs,
+  useSyncReportConnector,
   useUpdateReviewDoc,
+  type ConnectorKey,
   type LeadCategory,
   type MatchStatus,
   type ReportingPeriod,
@@ -89,6 +91,49 @@ export function ReportsBody() {
   });
   const connectors = useReportConnectors();
   const reviewDocs = useReviewDocs();
+  const syncConnectorMutation = useSyncReportConnector();
+  const [syncingConnector, setSyncingConnector] = useState<ConnectorKey | null>(
+    null,
+  );
+  const [syncNotice, setSyncNotice] = useState<
+    Partial<Record<ConnectorKey, { ok: boolean; text: string }>>
+  >({});
+
+  const handleSyncConnector = async (connectorKey: ConnectorKey) => {
+    setSyncingConnector(connectorKey);
+    try {
+      const receipt = await syncConnectorMutation.mutateAsync({
+        connectorKey,
+        period,
+      });
+      setSyncNotice((prev) => ({
+        ...prev,
+        [connectorKey]: {
+          ok: receipt.synced,
+          text: receipt.synced
+            ? `Synced (${receipt.ingested_count ?? 0} new, ${receipt.updated_count} updated${
+                receipt.quarantined_count > 0
+                  ? `, ${receipt.quarantined_count} quarantined`
+                  : ""
+              }).`
+            : receipt.detail,
+        },
+      }));
+    } catch (error) {
+      setSyncNotice((prev) => ({
+        ...prev,
+        [connectorKey]: {
+          ok: false,
+          text:
+            error instanceof Error
+              ? error.message
+              : "Could not sync reporting connector.",
+        },
+      }));
+    } finally {
+      setSyncingConnector(null);
+    }
+  };
 
   const totalLeadCount = leads.data?.total_count ?? 0;
   const totalLeadPages = Math.max(
@@ -452,6 +497,11 @@ export function ReportsBody() {
             <ul className={styles.connectorList}>
               {(connectors.data?.connectors ?? []).map((connector) => {
                 const statusMeta = connectorStatusMeta(connector.status);
+                const liveSupported = connector.live_fetch_supported === true;
+                const canSyncNow =
+                  liveSupported && Boolean(connector.external_account_ref);
+                const isSyncing = syncingConnector === connector.connector_key;
+                const notice = syncNotice[connector.connector_key];
                 return (
                   <li
                     key={connector.connector_key}
@@ -479,6 +529,39 @@ export function ReportsBody() {
                           "Not synced yet",
                         )}
                       </span>
+                    </div>
+                    <div className={styles.connectorFooter}>
+                      {canSyncNow ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={syncingConnector !== null}
+                          onClick={() => {
+                            void handleSyncConnector(connector.connector_key);
+                          }}
+                        >
+                          {isSyncing ? "Syncing..." : "Sync now"}
+                        </Button>
+                      ) : (
+                        <span className={styles.fieldHint}>
+                          {liveSupported
+                            ? "Live sync ready once workspace account is bound."
+                            : "Preview only: live sync adapter not enabled yet."}
+                        </span>
+                      )}
+                      {notice ? (
+                        <span
+                          role={notice.ok ? "status" : "alert"}
+                          className={
+                            notice.ok
+                              ? styles.fieldHint
+                              : cn(styles.fieldError, styles.fieldErrorVisible)
+                          }
+                        >
+                          {notice.text}
+                        </span>
+                      ) : null}
                     </div>
                   </li>
                 );

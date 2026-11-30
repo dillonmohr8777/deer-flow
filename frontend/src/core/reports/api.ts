@@ -2,6 +2,7 @@ import { fetch as fetchWithAuth } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
 import type {
+  ConnectorKey,
   CreateReviewDocInput,
   LeadCategory,
   MatchStatus,
@@ -12,6 +13,7 @@ import type {
   ReviewDoc,
   ReviewDocListResponse,
   ReviewDocStatus,
+  SyncConnectorResponse,
   UpdateReviewDocInput,
 } from "./types";
 
@@ -114,6 +116,24 @@ export async function listReportConnectors(
     workspaceId,
   );
   return (await response.json()) as ReportConnectorsResponse;
+}
+
+export async function syncReportConnector(
+  connectorKey: ConnectorKey,
+  period: ReportingPeriod,
+  workspaceId?: string | null,
+): Promise<SyncConnectorResponse> {
+  const response = await send(
+    `/connectors/${encodeURIComponent(connectorKey)}/sync`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ period }),
+    },
+    "Could not sync reporting connector.",
+    workspaceId,
+  );
+  return (await response.json()) as SyncConnectorResponse;
 }
 
 export async function listReviewDocs(params?: {

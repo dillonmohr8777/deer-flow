@@ -365,6 +365,14 @@
   color: var(--muted-foreground);
 }
 
+.connectorFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-top: 0.25rem;
+}
+
 /* Review Doc form + queue (modern-web-guidance: validate-input-after-interaction) */
 .reviewForm {
   display: flex;

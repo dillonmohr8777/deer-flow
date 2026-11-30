@@ -26,6 +26,7 @@ from deerflow.reports.connectors import (
     ConnectorHealthSnapshot,
     ConnectorRegistry,
 )
+from deerflow.reports.live_fetchers import validate_credential_ref_name
 from deerflow.reports.schema import (
     DEFAULT_APPOINTMENT_LABEL,
     VALID_CONNECTOR_KEYS,
@@ -42,6 +43,7 @@ from deerflow.reports.schema import (
     ReportingPeriod,
     ReviewDocStatus,
     aggregate_lead_kpis,
+    deduplicate_verified_leads,
     resolve_period_window,
     validate_google_doc_url,
     validate_lead_category,
@@ -205,6 +207,7 @@ class ReportsRepository:
             raise ValueError(f"Unsupported connector_key: {connector_key}")
         if status not in VALID_CONNECTOR_STATUSES:
             raise ValueError(f"Unsupported connector status: {status}")
+        credential_ref = validate_credential_ref_name(credential_ref)
         now = datetime.now(UTC)
         synced = _utc_dt(last_synced_at) if last_synced_at is not None else None
         async with self.session_factory() as session, session.begin():
@@ -398,11 +401,13 @@ class ReportsRepository:
         async with self.session_factory() as session:
             lead_rows = (
                 await session.scalars(
-                    select(ReportLeadRecordRow).where(
+                    select(ReportLeadRecordRow)
+                    .where(
                         ReportLeadRecordRow.workspace_id == workspace_id,
                         ReportLeadRecordRow.occurred_at >= start_at,
                         ReportLeadRecordRow.occurred_at <= end_at,
                     )
+                    .order_by(ReportLeadRecordRow.occurred_at.asc(), ReportLeadRecordRow.id.asc())
                 )
             ).all()
             doc_rows = (await session.scalars(select(ReportReviewDocRow).where(ReportReviewDocRow.workspace_id == workspace_id))).all()
@@ -418,9 +423,8 @@ class ReportsRepository:
         )
 
         verified_sources = set(kpi_summary.connected_lead_sources)
-        matched_count = sum(
-            1 for row in lead_rows if row.source_connector in verified_sources and row.match_status == "matched"
-        )
+        deduped = deduplicate_verified_leads(lead_dicts, verified_sources) if verified_sources else {}
+        matched_count = sum(1 for _category, is_matched in deduped.values() if is_matched)
         connector_counts = {
             "connected": sum(1 for item in connectors if item["status"] == "connected"),
             "stale": sum(1 for item in connectors if item["status"] == "stale"),
@@ -504,7 +508,14 @@ class ReportsRepository:
             else None
         )
         adapter = self.connector_registry.get(connector_key)
-        read_result = await adapter.fetch_leads(workspace_id, binding, start_at, end_at, now=anchor)
+        read_result = await adapter.fetch_leads(
+            workspace_id,
+            binding,
+            start_at,
+            end_at,
+            now=anchor,
+            quarantine_invalid=True,
+        )
         if read_result.records is None:
             return {
                 "connector_key": connector_key,
@@ -513,7 +524,8 @@ class ReportsRepository:
                 "ingested_count": None,
                 "updated_count": 0,
                 "removed_count": 0,
-                "quarantined_count": 0,
+                "quarantined_count": read_result.quarantined_count,
+                "coverage_complete": False,
                 "detail": read_result.detail,
             }
 
@@ -521,7 +533,7 @@ class ReportsRepository:
         ingested = 0
         updated = 0
         removed = 0
-        quarantined = 0
+        quarantined = read_result.quarantined_count
         seen_row_ids: set[str] = set()
         batch_key_counts: dict[str, int] = {}
         async with self.session_factory() as session, session.begin():
@@ -575,7 +587,12 @@ class ReportsRepository:
                     quarantined += 1
                     continue
 
-                category = validate_lead_category(item.get("lead_type"))
+                try:
+                    category = validate_lead_category(item.get("lead_type"))
+                except ValueError:
+                    # Quarantine invalid or non-lead categories rather than aborting sync.
+                    quarantined += 1
+                    continue
                 channel_val = (str(item.get("channel") or connector_key).strip() or "unknown")[:64]
                 campaign_val = str(item.get("campaign_name") or "").strip()[:255]
                 notes_val = str(item.get("notes") or "").strip()

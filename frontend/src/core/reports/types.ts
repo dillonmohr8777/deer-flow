@@ -95,8 +95,23 @@ export interface ConnectorHealth {
   capability_summary: string;
   external_account_ref: string | null;
   last_synced_at: string | null;
+  live_fetch_supported?: boolean;
+  coverage_complete?: boolean;
+  quarantined_count?: number;
   detail: string;
   required_credential_refs: string[];
+}
+
+export interface SyncConnectorResponse {
+  connector_key: ConnectorKey;
+  synced: boolean;
+  status: ConnectorStatus;
+  ingested_count: number | null;
+  updated_count: number;
+  removed_count: number;
+  quarantined_count: number;
+  coverage_complete: boolean;
+  detail: string;
 }
 
 export interface ReportConnectorsResponse {

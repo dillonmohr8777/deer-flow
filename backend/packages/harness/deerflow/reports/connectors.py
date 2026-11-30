@@ -57,6 +57,7 @@ class ConnectorHealthSnapshot:
     sync_window_end: datetime | None = None
     coverage_complete: bool = True
     quarantined_count: int = 0
+    live_fetch_supported: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +72,7 @@ class ConnectorHealthSnapshot:
             "sync_window_end": self.sync_window_end.isoformat() if self.sync_window_end else None,
             "coverage_complete": self.coverage_complete,
             "quarantined_count": self.quarantined_count,
+            "live_fetch_supported": self.live_fetch_supported,
             "detail": self.detail,
             "required_credential_refs": list(self.required_credential_refs),
         }
@@ -85,6 +87,7 @@ class ConnectorReadResult:
     records: tuple[dict[str, Any], ...] | None
     detail: str = ""
     synced_at: datetime | None = None
+    quarantined_count: int = 0
 
 
 LiveLeadFetcher = Callable[[str, ConnectorBindingContext, datetime, datetime], Awaitable[list[dict[str, Any]]]]
@@ -188,6 +191,7 @@ class ReportReadConnector(ABC):
             sync_window_end=_parse_metadata_dt(meta.get("synced_window_end")) if coverage_complete else None,
             coverage_complete=coverage_complete,
             quarantined_count=quarantined_count,
+            live_fetch_supported=self.live_fetch_supported,
             detail=detail,
             required_credential_refs=self.required_credential_refs,
         )
@@ -201,6 +205,7 @@ class ReportReadConnector(ABC):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
         """Read verified lead records for a period, or return ``records=None`` when unavailable."""
 
@@ -212,6 +217,7 @@ class ReportReadConnector(ABC):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
         health = await self.check_health(workspace_id, binding, now=now)
         if not self.provides_leads:
@@ -238,7 +244,7 @@ class ReportReadConnector(ABC):
                 detail=health.detail,
                 synced_at=health.last_synced_at,
             )
-        if binding.status == "pending" or (not binding.external_account_ref and not binding.credential_ref):
+        if not binding.external_account_ref and not binding.credential_ref:
             return ConnectorReadResult(
                 connector_key=self.key,
                 status="pending",
@@ -251,13 +257,29 @@ class ReportReadConnector(ABC):
                 connector_key=self.key,
                 status="pending",
                 records=None,
-                detail="Live Plane 0 read fetcher is not yet wired in this runtime; feed stays pending until a real sync succeeds.",
+                detail="Live Plane 0 read fetcher is not yet enabled for this connector in this runtime; feed stays pending.",
                 synced_at=health.last_synced_at,
             )
-        raw_records = await self._live_fetcher(workspace_id, binding, start_at, end_at)
+        try:
+            raw_records = await self._live_fetcher(workspace_id, binding, start_at, end_at)
+        except Exception as exc:
+            return ConnectorReadResult(
+                connector_key=self.key,
+                status="unavailable",
+                records=None,
+                detail=f"Live sync failed: {exc}",
+                synced_at=health.last_synced_at,
+            )
         validated: list[dict[str, Any]] = []
+        quarantined = 0
         for item in raw_records:
-            category = validate_lead_category(item.get("lead_type"))
+            try:
+                category = validate_lead_category(item.get("lead_type"))
+            except ValueError:
+                if quarantine_invalid:
+                    quarantined += 1
+                    continue
+                raise
             validated.append({**item, "lead_type": category, "source_connector": self.key})
         synced_now = _utc_aware(now) or datetime.now(UTC)
         return ConnectorReadResult(
@@ -266,6 +288,7 @@ class ReportReadConnector(ABC):
             records=tuple(validated),
             detail=binding.detail or "Read-only feed synced.",
             synced_at=synced_now,
+            quarantined_count=quarantined,
         )
 
 
@@ -284,8 +307,9 @@ class GoogleAdsReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
 
 
 class Ga4ReadConnector(ReportReadConnector):
@@ -303,8 +327,9 @@ class Ga4ReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
 
 
 class GscBigQueryReadConnector(ReportReadConnector):
@@ -322,8 +347,9 @@ class GscBigQueryReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
 
 
 class MetaAdsReadConnector(ReportReadConnector):
@@ -341,8 +367,9 @@ class MetaAdsReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
 
 
 class WhatConvertsReadConnector(ReportReadConnector):
@@ -350,7 +377,7 @@ class WhatConvertsReadConnector(ReportReadConnector):
     display_name = "WhatConverts"
     provides_leads = True
     capability_summary = "Named-lead match-back across tracked calls, web forms, and bookings"
-    required_credential_refs = ("WHATCONVERTS_API_TOKEN_REF",)
+    required_credential_refs = ("WHATCONVERTS_API_CREDS",)
 
     async def fetch_leads(
         self,
@@ -360,8 +387,9 @@ class WhatConvertsReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
 
 
 class GoogleSheetsReadConnector(ReportReadConnector):
@@ -369,7 +397,7 @@ class GoogleSheetsReadConnector(ReportReadConnector):
     display_name = "Google Sheets"
     provides_leads = True
     capability_summary = "Verified lead log and appointment match-back spreadsheets"
-    required_credential_refs = ("GOOGLE_SHEETS_CREDENTIALS_REF",)
+    required_credential_refs = ("GOOGLE_SHEETS_BEARER",)
 
     async def fetch_leads(
         self,
@@ -379,22 +407,29 @@ class GoogleSheetsReadConnector(ReportReadConnector):
         end_at: datetime,
         *,
         now: datetime | None = None,
+        quarantine_invalid: bool = False,
     ) -> ConnectorReadResult:
-        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now)
+        return await self._run_bound_fetch(workspace_id, binding, start_at, end_at, now=now, quarantine_invalid=quarantine_invalid)
+
+
+def _default_connector_adapters() -> tuple[ReportReadConnector, ...]:
+    from deerflow.reports.live_fetchers import make_google_sheets_fetcher, make_whatconverts_fetcher
+
+    return (
+        GoogleAdsReadConnector(),
+        Ga4ReadConnector(),
+        GscBigQueryReadConnector(),
+        MetaAdsReadConnector(),
+        WhatConvertsReadConnector(live_fetcher=make_whatconverts_fetcher()),
+        GoogleSheetsReadConnector(live_fetcher=make_google_sheets_fetcher()),
+    )
 
 
 class ConnectorRegistry:
     """Ordered registry of Plane 0 read connectors."""
 
     def __init__(self, adapters: tuple[ReportReadConnector, ...] | None = None) -> None:
-        items = adapters or (
-            GoogleAdsReadConnector(),
-            Ga4ReadConnector(),
-            GscBigQueryReadConnector(),
-            MetaAdsReadConnector(),
-            WhatConvertsReadConnector(),
-            GoogleSheetsReadConnector(),
-        )
+        items = adapters or _default_connector_adapters()
         self._adapters: dict[ConnectorKey, ReportReadConnector] = {adapter.key: adapter for adapter in items}
 
     def all(self) -> tuple[ReportReadConnector, ...]:

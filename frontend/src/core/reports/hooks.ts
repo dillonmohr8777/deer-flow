@@ -12,9 +12,11 @@ import {
   listReportConnectors,
   listReportLeads,
   listReviewDocs,
+  syncReportConnector,
   updateReviewDoc,
 } from "./api";
 import type {
+  ConnectorKey,
   CreateReviewDocInput,
   LeadCategory,
   MatchStatus,
@@ -25,6 +27,7 @@ import type {
   ReviewDoc,
   ReviewDocListResponse,
   ReviewDocStatus,
+  SyncConnectorResponse,
   UpdateReviewDocInput,
 } from "./types";
 
@@ -131,6 +134,21 @@ export function useUpdateReviewDoc() {
   >({
     mutationFn: ({ docId, input }) =>
       updateReviewDoc(docId, input, workspaceId),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: REPORTS_QUERY_KEY }),
+  });
+}
+
+export function useSyncReportConnector() {
+  const queryClient = useQueryClient();
+  const { workspaceId } = useReportsScope();
+  return useMutation<
+    SyncConnectorResponse,
+    Error,
+    { connectorKey: ConnectorKey; period: ReportingPeriod }
+  >({
+    mutationFn: ({ connectorKey, period }) =>
+      syncReportConnector(connectorKey, period, workspaceId),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: REPORTS_QUERY_KEY }),
   });

@@ -24,7 +24,14 @@ from deerflow.reports.connectors import (
     ConnectorBindingContext,
     ConnectorRegistry,
     GoogleAdsReadConnector,
+    GoogleSheetsReadConnector,
     GscBigQueryReadConnector,
+    WhatConvertsReadConnector,
+)
+from deerflow.reports.live_fetchers import (
+    make_google_sheets_fetcher,
+    make_whatconverts_fetcher,
+    validate_credential_ref_name,
 )
 from deerflow.reports.schema import (
     DEFAULT_APPOINTMENT_LABEL,
@@ -803,3 +810,251 @@ async def test_reports_repository_ensure_tables_is_idempotent(tmp_path):
         assert expected_tables.issubset(after_tables)
     finally:
         await engine.dispose()
+
+
+def test_cross_connector_canonical_lead_deduplication_and_same_connector_preservation():
+    period_start = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    period_end = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
+    connectors = [
+        {
+            "connector_key": "google_ads",
+            "status": "connected",
+            "provides_leads": True,
+            "last_synced_at": period_end.isoformat(),
+            "sync_window_start": period_start.isoformat(),
+            "sync_window_end": period_end.isoformat(),
+        },
+        {
+            "connector_key": "whatconverts",
+            "status": "connected",
+            "provides_leads": True,
+            "last_synced_at": period_end.isoformat(),
+            "sync_window_start": period_start.isoformat(),
+            "sync_window_end": period_end.isoformat(),
+        },
+    ]
+    leads = [
+        # Same named form lead reported by both Google Ads and WhatConverts -> MUST count as 1, not 2.
+        {
+            "lead_name": "Jordan Example",
+            "lead_type": "form",
+            "source_connector": "google_ads",
+            "occurred_at": "2026-11-20T10:00:00Z",
+            "match_status": "pending_verification",
+        },
+        {
+            "lead_name": "  jordan   example ",
+            "lead_type": "form",
+            "source_connector": "whatconverts",
+            "occurred_at": "2026-11-20T10:02:00Z",
+            "match_status": "matched",
+        },
+        # Two distinct anonymous calls within the SAME connector on the same day -> MUST keep both (2).
+        {
+            "lead_name": "Inbound Caller",
+            "lead_type": "call",
+            "source_connector": "whatconverts",
+            "external_lead_id": "wc-c1",
+            "occurred_at": "2026-11-21T09:00:00Z",
+        },
+        {
+            "lead_name": "Inbound Caller",
+            "lead_type": "call",
+            "source_connector": "whatconverts",
+            "external_lead_id": "wc-c2",
+            "occurred_at": "2026-11-21T15:00:00Z",
+        },
+    ]
+    summary = aggregate_lead_kpis(leads, connectors, period_start=period_start, period_end=period_end)
+    assert summary.data_state == "verified"
+    assert summary.forms == 1
+    assert summary.calls == 2
+    assert summary.total_leads == 3
+
+
+@async_test
+async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org_world, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    now = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
+
+    # 1. Default registry ships real live Plane 0 fetchers for WhatConverts and Google Sheets.
+    assert DEFAULT_CONNECTOR_REGISTRY.get("whatconverts").live_fetch_supported is True
+    assert DEFAULT_CONNECTOR_REGISTRY.get("google_sheets").live_fetch_supported is True
+    assert DEFAULT_CONNECTOR_REGISTRY.get("google_ads").live_fetch_supported is False
+    assert DEFAULT_CONNECTOR_REGISTRY.get("gsc_bigquery").live_fetch_supported is False
+
+    # Credential ref validator allows uppercase env-var names only and rejects raw values.
+    assert validate_credential_ref_name("WHATCONVERTS_CREDS_SYNTH") == "WHATCONVERTS_CREDS_SYNTH"
+    with pytest.raises(ValueError, match="uppercase environment variable"):
+        validate_credential_ref_name("raw-value:not-env-name")
+
+    # 2. WhatConverts Plane 0 live fetcher parses leads, skips spam/duplicates/clicks, and scrubs errors.
+    def wc_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path.endswith("/leads")
+        assert request.headers["Authorization"].startswith("Basic ")
+        return httpx.Response(
+            200,
+            json={
+                "total_pages": 1,
+                "leads": [
+                    {
+                        "lead_id": 101,
+                        "lead_type": "Web Form",
+                        "contact_name": "Alex Synthetic",
+                        "lead_source": "google",
+                        "lead_campaign": "Search Core",
+                        "quotable": "yes",
+                        "date_created": (now - timedelta(days=1)).isoformat(),
+                    },
+                    {
+                        "lead_id": 102,
+                        "lead_type": "Phone Call",
+                        "contact_name": "Taylor Synthetic",
+                        "lead_source": "gbp",
+                        "quotable": "no",
+                        "date_created": (now - timedelta(days=2)).isoformat(),
+                    },
+                    {
+                        "lead_id": 103,
+                        "lead_type": "Web Form",
+                        "contact_name": "Spam Entry",
+                        "spam": True,
+                        "date_created": (now - timedelta(days=1)).isoformat(),
+                    },
+                ],
+            },
+        )
+
+    wc_fetcher = make_whatconverts_fetcher(
+        env={"WC_SYNTH_ENV": "synthuser:synthpass"},
+        transport=httpx.MockTransport(wc_handler),
+    )
+    wc_connector = WhatConvertsReadConnector(live_fetcher=wc_fetcher)
+
+    # 3. Google Sheets Plane 0 live fetcher filters by window while passing invalid rows to quarantine.
+    def sheets_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert "/spreadsheets/syntheticSheetId12345/values/" in request.url.path
+        return httpx.Response(
+            200,
+            json={
+                "values": [
+                    ["lead_name", "lead_type", "channel", "occurred_at", "match_status", "external_lead_id"],
+                    # Same Alex Synthetic form lead as WhatConverts -> must dedupe in summary!
+                    ["Alex Synthetic", "form", "google_ads", (now - timedelta(days=1)).isoformat(), "pending_verification", "sh-1"],
+                    # Out-of-window historical row -> filtered by sheets fetcher.
+                    ["Old Lead", "call", "organic", (now - timedelta(days=90)).isoformat(), "matched", "sh-old"],
+                    # Invalid click row -> quarantined cleanly in sync_connector instead of crashing.
+                    ["Bad Click Row", "click", "google_ads", (now - timedelta(days=1)).isoformat(), "unmatched", "sh-bad"],
+                ]
+            },
+        )
+
+    sheets_fetcher = make_google_sheets_fetcher(
+        env={"SHEETS_SYNTH_ENV": "synth-bearer-placeholder"},
+        transport=httpx.MockTransport(sheets_handler),
+    )
+    sheets_connector = GoogleSheetsReadConnector(live_fetcher=sheets_fetcher)
+
+    registry = ConnectorRegistry(
+        adapters=(
+            GoogleAdsReadConnector(),
+            GscBigQueryReadConnector(),
+            wc_connector,
+            sheets_connector,
+        )
+    )
+
+    async def _db_user_from_cookie(request):
+        uid = request.cookies["access_token"]
+        async with org_world() as session:
+            row = await session.get(UserRow, uid)
+        role = row.system_role if row is not None else "user"
+        email = row.email if row is not None else f"{uid}@example.com"
+        return SimpleNamespace(id=uid, system_role=role, email=email)
+
+    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", _db_user_from_cookie)
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.state.reports_repo = ReportsRepository(org_world, connector_registry=registry)
+    app.state.audit_repo = AuditEventRepository(org_world)
+    app.include_router(reports.router)
+
+    async with _http(app) as client:
+        headers_a = auth_headers(USER_A, ORG_A)
+
+        # Reject raw secret in credential_ref (422).
+        bad_bind = await client.post(
+            "/api/reports/connectors/whatconverts/bind",
+            headers=headers_a,
+            json={"external_account_ref": "acct-99", "credential_ref": "raw:inline-cred"},
+        )
+        assert bad_bind.status_code == 422
+
+        # Bind WhatConverts -> stays pending until sync completes.
+        bound_wc = await client.post(
+            "/api/reports/connectors/whatconverts/bind",
+            headers=headers_a,
+            json={"external_account_ref": "acct-99", "credential_ref": "WC_SYNTH_ENV"},
+        )
+        assert bound_wc.status_code == 200, bound_wc.text
+        assert bound_wc.json()["status"] == "pending"
+        assert bound_wc.json()["live_fetch_supported"] is True
+
+        # Trigger live sync via API -> ingests 2 valid leads and transitions to connected.
+        synced_wc = await client.post(
+            "/api/reports/connectors/whatconverts/sync",
+            headers=headers_a,
+            json={"period": "last_30d"},
+        )
+        assert synced_wc.status_code == 200, synced_wc.text
+        body_wc = synced_wc.json()
+        assert body_wc["synced"] is True
+        assert body_wc["status"] == "connected"
+        assert body_wc["ingested_count"] == 2
+        assert body_wc["quarantined_count"] == 0
+        assert body_wc["coverage_complete"] is True
+
+        # Bind & sync Google Sheets with one valid row and one invalid 'click' row:
+        # sync MUST NOT crash; it quarantines the invalid category and marks coverage incomplete.
+        bound_sh = await client.post(
+            "/api/reports/connectors/google_sheets/bind",
+            headers=headers_a,
+            json={"external_account_ref": "syntheticSheetId12345", "credential_ref": "SHEETS_SYNTH_ENV"},
+        )
+        assert bound_sh.status_code == 200, bound_sh.text
+        synced_sh = await client.post(
+            "/api/reports/connectors/google_sheets/sync",
+            headers=headers_a,
+            json={"period": "last_30d"},
+        )
+        assert synced_sh.status_code == 200, synced_sh.text
+        body_sh = synced_sh.json()
+        assert body_sh["synced"] is True
+        assert body_sh["ingested_count"] == 1
+        assert body_sh["quarantined_count"] == 1
+        assert body_sh["coverage_complete"] is False
+
+        # Summary reflects verified WhatConverts counts cleanly (partial because Sheets has quarantined row).
+        summary_res = await client.get("/api/reports/summary?period=last_30d", headers=headers_a)
+        assert summary_res.status_code == 200, summary_res.text
+        kpis = summary_res.json()["kpis"]
+        assert kpis["total_leads"] == 2
+        assert kpis["forms"] == 1
+        assert kpis["calls"] == 1
+        assert kpis["matched_leads"] == 1
+
+        # External client role is denied (403) on /bind and /sync.
+        async with org_world() as session, session.begin():
+            user_b = await session.get(UserRow, USER_B)
+            assert user_b is not None
+            user_b.system_role = "client"
+        assert (
+            await client.post(
+                "/api/reports/connectors/whatconverts/sync",
+                headers=auth_headers(USER_B, ORG_B),
+                json={"period": "last_30d"},
+            )
+        ).status_code == 403
