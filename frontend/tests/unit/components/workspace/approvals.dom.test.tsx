@@ -3,9 +3,12 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ApprovalsBody } from "@/components/workspace/approvals/approvals";
 import {
+  TYPE_LABEL,
   fieldsFor,
+  isDryRunReceipt,
   isReadyToSend,
   statusTone,
+  targetLabel,
 } from "@/components/workspace/approvals/approvals-data";
 import type { Approval } from "@/core/approvals";
 
@@ -263,5 +266,35 @@ describe("approvals-data", () => {
     expect(isReadyToSend(approval({ status: "executed" }))).toBe(false);
     expect(fieldsFor("ad_change")).toBeNull();
     expect(fieldsFor("email")?.map((f) => f.key)).toEqual(["subject", "body"]);
+    expect(fieldsFor("buffer_post")?.map((f) => f.key)).toEqual([
+      "service",
+      "text",
+      "mode",
+      "due_at",
+    ]);
+    expect(fieldsFor("gbp_post")?.map((f) => f.key)).toEqual([
+      "summary",
+      "topic_type",
+      "cta_action",
+      "cta_url",
+    ]);
+    expect(fieldsFor("gbp_review_reply")?.map((f) => f.key)).toEqual([
+      "comment",
+    ]);
+    expect(TYPE_LABEL.buffer_post).toBe("Buffer social post");
+    expect(TYPE_LABEL.gbp_post).toBe("Google Business Profile post");
+    expect(TYPE_LABEL.gbp_review_reply).toBe("GBP review reply");
+    expect(targetLabel("buffer_post")).toBe("Buffer channel id");
+    expect(targetLabel("gbp_post")).toBe("GBP location resource");
+    expect(targetLabel("gbp_review_reply")).toBe("GBP review resource");
+    expect(
+      isDryRunReceipt(
+        approval({
+          action_type: "gbp_post",
+          status: "approved",
+          execution_result: { state: "dry_run" },
+        }),
+      ),
+    ).toBe(true);
   });
 });

@@ -28,7 +28,7 @@ ACTION_PREFIX = "momo_approval_"
 VERBS = ("approve", "edit", "skip")
 SUMMARY_CHARS = 600
 DEFAULT_BASE_URL = "http://127.0.0.1:2026"
-WEB_ONLY_TYPES = frozenset({"buffer_post"})
+WEB_ONLY_TYPES = frozenset({"buffer_post", "gbp_post", "gbp_review_reply"})
 
 _SECRET_RE = re.compile(r"(xox[abprs]-[\w-]+|xapp-[\w-]+|sk-[\w-]{8,}|Bearer\s+[\w.~+/=-]{8,}|(?i:(?:api[_-]?key|token|password|secret)\s*[:=]\s*)\S+)")
 

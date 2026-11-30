@@ -31,11 +31,13 @@ from deerflow.runtime.user_context import (
     set_storage_context,
 )
 
+from deerflow.tools.builtins.publishing_tools import PUBLISHING_READ_TOOL_NAMES
+
 ACTOR = "synthetic-owner"
 ORG = "synthetic-private-org"
 READS = ("brain_now", "brain_client", "brain_open_items", "brain_systems")
 SNAPSHOT = {name: {"synthetic": name} for name in READS}
-STAFF_TOOLS = set(MOMOBOT_MAX_TOOL_NAMES) | {"propose_action"}
+STAFF_TOOLS = set(MOMOBOT_MAX_TOOL_NAMES) | {"propose_action", *PUBLISHING_READ_TOOL_NAMES}
 
 
 class SyntheticModel(BaseChatModel):

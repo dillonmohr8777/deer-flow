@@ -36,6 +36,7 @@ import {
   STATUS_LABEL,
   TYPE_LABEL,
   fieldsFor,
+  isDryRunReceipt,
   isReadyToSend,
   statusTone,
   targetLabel,
@@ -197,10 +198,17 @@ export function ApprovalsBody() {
                     <StatusTag tone={statusTone(row.status)}>
                       {isReadyToSend(row)
                         ? "Ready to send"
-                        : row.action_type === "portal_publish" &&
-                            row.status === "executed"
-                          ? "Published in portal"
-                          : STATUS_LABEL[row.status]}
+                        : isDryRunReceipt(row)
+                          ? "Dry run verified"
+                          : row.action_type === "portal_publish" &&
+                              row.status === "executed"
+                            ? "Published in portal"
+                            : (row.action_type === "buffer_post" ||
+                                  row.action_type === "gbp_post" ||
+                                  row.action_type === "gbp_review_reply") &&
+                                row.status === "executed"
+                              ? "Published"
+                              : STATUS_LABEL[row.status]}
                     </StatusTag>
                   </button>
                 </li>
@@ -262,8 +270,22 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   let parsed: Record<string, unknown> | null = null;
   let parseError: string | null = null;
   if (fields) {
-    // Keep keys the form doesn't show (e.g. thread_ts) so an edit never drops them.
-    parsed = { ...approval.payload, ...values };
+    // Keep keys the form doesn't show (e.g. thread_ts, loop) so an edit never drops them,
+    // and avoid injecting empty optional keys that weren't present on the original payload.
+    const nextPayload: Record<string, unknown> = { ...approval.payload };
+    for (const field of fields) {
+      const val = values[field.key] ?? "";
+      if (field.key in approval.payload) {
+        if (val === "" && (approval.action_type === "buffer_post" || approval.action_type === "gbp_post")) {
+          delete nextPayload[field.key];
+        } else {
+          nextPayload[field.key] = val;
+        }
+      } else if (val.trim() !== "") {
+        nextPayload[field.key] = val;
+      }
+    }
+    parsed = nextPayload;
   } else {
     try {
       const value: unknown = JSON.parse(json);
@@ -319,10 +341,17 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         <StatusTag tone={statusTone(approval.status)}>
           {isReadyToSend(approval)
             ? "Ready to send"
-            : approval.action_type === "portal_publish" &&
-                approval.status === "executed"
-              ? "Published in portal"
-              : STATUS_LABEL[approval.status]}
+            : isDryRunReceipt(approval)
+              ? "Dry run verified"
+              : approval.action_type === "portal_publish" &&
+                  approval.status === "executed"
+                ? "Published in portal"
+                : (approval.action_type === "buffer_post" ||
+                      approval.action_type === "gbp_post" ||
+                      approval.action_type === "gbp_review_reply") &&
+                    approval.status === "executed"
+                  ? "Published"
+                  : STATUS_LABEL[approval.status]}
         </StatusTag>
       </header>
 

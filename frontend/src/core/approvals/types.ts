@@ -2,6 +2,9 @@ export type ApprovalActionType =
   | "slack_message"
   | "email"
   | "ad_change"
+  | "buffer_post"
+  | "gbp_post"
+  | "gbp_review_reply"
   | "deploy_report"
   | "portal_publish"
   | "other";

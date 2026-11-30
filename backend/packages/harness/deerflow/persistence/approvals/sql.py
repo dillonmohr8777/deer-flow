@@ -368,3 +368,28 @@ class PendingActionRepository:
             if result.rowcount != 1:
                 return None
         return await self.get(action_id, user_id=uid)
+
+    async def claim_gbp_execution(self, action_id: str, *, action_type: str, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Durably fence one Google Business Profile write attempt before transport; a crash leaves outcome_unknown."""
+        if action_type not in {"gbp_post", "gbp_review_reply"}:
+            return None
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.claim_gbp_execution")
+        stmt = self._scope(
+            update(PendingActionRow).where(
+                PendingActionRow.id == action_id,
+                PendingActionRow.action_type == action_type,
+                PendingActionRow.status == "approved",
+                PendingActionRow.execution_result.is_(None),
+            ),
+            uid,
+        ).values(
+            execution_result={"provider": "gbp", "state": "outcome_unknown", "attempted": True},
+            error="outcome_unknown: Google Business Profile write attempt claimed; reconcile GBP before retrying",
+            updated_at=datetime.now(UTC),
+        )
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            if result.rowcount != 1:
+                return None
+        return await self.get(action_id, user_id=uid)

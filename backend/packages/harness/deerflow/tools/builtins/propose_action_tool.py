@@ -29,15 +29,27 @@ async def propose_action(
     After calling this, tell the user it is waiting for approval; never claim it was sent.
 
     Args:
-        action_type: slack_message (target = Slack channel id, payload.text), email (target = recipient address, payload.subject and payload.body), ad_change (target = account/campaign, payload = the exact change), other,
-            or an extension type such as deploy_report.
+        action_type: One of:
+            - slack_message (target = Slack channel id, payload.text)
+            - email (target = recipient address, payload.subject and payload.body)
+            - ad_change (target = account/campaign, payload = the exact change)
+            - buffer_post (target = Buffer channel_id from buffer_list_channels, payload = {service, text, mode, due_at?, cta_action?, cta_url?, asset_url?, dry_run?})
+            - gbp_post (target = GBP location 'accounts/<id>/locations/<id>' from gbp_list_locations,
+              payload = {summary, topic_type?: STANDARD|EVENT|OFFER, cta_action?: BOOK|ORDER|SHOP|LEARN_MORE|SIGN_UP|CALL,
+              cta_url?, media_url?, event_title?, event_start_date?, event_end_date?, dry_run?};
+              never put phone numbers, emails, or URLs in summary text)
+            - gbp_review_reply (target = GBP review 'accounts/<id>/locations/<id>/reviews/<id>' from gbp_list_reviews, payload = {comment, dry_run?})
+            - other, or an extension type such as deploy_report.
         title: One-line summary the reviewer sees in the inbox.
-        target: Where it goes: a Slack channel id, an email address, or an ad account/campaign.
+        target: Where it goes: Slack channel id, email address, ad account/campaign, Buffer channel id, GBP location resource name, or GBP review resource name.
         payload: The exact content to send or apply. The reviewer may edit it before approving.
     """
     user_id = resolve_runtime_user_id(runtime)
     if not user_id or user_id == DEFAULT_USER_ID:
         return "propose_action requires an authenticated owner."
+    # Ensure first-party publishing validators (buffer_post, gbp_post, gbp_review_reply) are registered.
+    import deerflow.integrations.buffer  # noqa: F401
+    import deerflow.integrations.gbp  # noqa: F401
     from deerflow.approvals import InvalidPayloadError
     from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.persistence.engine import get_session_factory
