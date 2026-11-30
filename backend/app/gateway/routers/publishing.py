@@ -291,7 +291,6 @@ async def _gbp_status(ws_id: str, *, is_admin: bool) -> GbpStatusResponse:
     )
 
 
-@router.get("/status", response_model=PublishingStatusResponse)
 async def get_publishing_status(request: Request) -> PublishingStatusResponse:
     """Return live Buffer and Google Business Profile connection status for the active workspace."""
     user = await get_current_user_from_request(request)
@@ -308,7 +307,6 @@ async def get_publishing_status(request: Request) -> PublishingStatusResponse:
     )
 
 
-@router.get("/gbp/overview", response_model=GbpOverviewResponse)
 async def get_gbp_overview(
     request: Request,
     location_name: str | None = Query(default=None, max_length=128),
@@ -395,3 +393,7 @@ async def get_gbp_overview(
         performance=performance,
         errors=errors,
     )
+
+
+router.add_api_route("/status", get_publishing_status, methods=["GET"], response_model=PublishingStatusResponse)
+router.add_api_route("/gbp/overview", get_gbp_overview, methods=["GET"], response_model=GbpOverviewResponse)

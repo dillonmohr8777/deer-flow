@@ -43,6 +43,7 @@ from deerflow.tools.builtins.publishing_tools import (  # noqa: E402
 )
 
 LOC_ALPHA = "accounts/100001/locations/200001"
+async_test = pytest.mark.asyncio
 LOC_BETA = "accounts/100002/locations/200002"
 REV_ALPHA = f"{LOC_ALPHA}/reviews/rev_abc_123"
 REV_BETA = f"{LOC_BETA}/reviews/rev_xyz_999"
@@ -181,7 +182,7 @@ def test_build_gbp_review_reply_request_validation():
 # --- GBP Publish Adapters (Safety Gates, Fencing, Live & Failure Modes) ---
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_gbp_post_adapter_dry_run_cannot_be_overridden_and_makes_zero_http_calls():
     calls = {"n": 0}
 
@@ -208,7 +209,7 @@ async def test_gbp_post_adapter_dry_run_cannot_be_overridden_and_makes_zero_http
     assert calls["n"] == 0
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_gbp_post_adapter_fails_closed_when_unconfigured_or_unbound():
     # Unconfigured fails closed
     unconf = GbpPostPublishAdapter(
@@ -259,7 +260,7 @@ async def test_gbp_post_adapter_fails_closed_when_unconfigured_or_unbound():
     assert res_blank.detail["state"] == "invalid_workspace_binding"
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_gbp_post_adapter_live_publish_and_single_claim_fence():
     requests_seen: list[tuple[str, str]] = []
 
@@ -312,7 +313,7 @@ async def test_gbp_post_adapter_live_publish_and_single_claim_fence():
     assert len(requests_seen) == count_before
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub_secrets():
     def _timeout_handler(request: httpx.Request) -> httpx.Response:
         if "oauth2.googleapis.com/token" in str(request.url):
@@ -350,7 +351,7 @@ async def test_gbp_post_adapter_timeout_and_5xx_settle_outcome_unknown_and_scrub
     assert TEST_REFRESH_VAL not in (res_502.error or "")
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_gbp_review_reply_adapter_live_publish_and_web_only_gate(monkeypatch):
     assert {"buffer_post", "gbp_post", "gbp_review_reply"} <= WEB_ONLY_TYPES
 
@@ -410,7 +411,7 @@ async def test_gbp_review_reply_adapter_live_publish_and_web_only_gate(monkeypat
 # --- Read-Only Publishing Agent Tools ---
 
 
-@pytest.mark.asyncio
+@async_test
 async def test_publishing_read_tools_enforce_workspace_isolation_and_read_gbp_data(monkeypatch):
     def _gbp_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)

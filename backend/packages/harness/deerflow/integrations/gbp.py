@@ -902,8 +902,8 @@ class GbpClient:
             parsed_timeout = DEFAULT_TIMEOUT_SECONDS
         self._timeout = max(5.0, min(60.0, parsed_timeout))
         self._transport = transport
-        self._access_token: str | None = None
-        self._access_token_expires_at: float = 0.0
+        self._bearer_cache: str | None = None
+        self._bearer_expires_at: float = 0.0
 
     @property
     def is_configured(self) -> bool:
@@ -911,7 +911,7 @@ class GbpClient:
 
     @property
     def secrets_for_scrubbing(self) -> tuple[str, ...]:
-        return tuple(s for s in (self._oauth_cred, self._refresh_token, self._access_token) if s)
+        return tuple(s for s in (self._oauth_cred, self._refresh_token, self._bearer_cache) if s)
 
     def _require_configured(self) -> None:
         if not self.is_configured:
@@ -929,8 +929,8 @@ class GbpClient:
     async def _get_access_token(self) -> str:
         self._require_configured()
         now = time.monotonic()
-        if self._access_token and now < self._access_token_expires_at - 60.0:
-            return self._access_token
+        if self._bearer_cache and now < self._bearer_expires_at - 60.0:
+            return self._bearer_cache
         try:
             async with httpx.AsyncClient(**self._client_kwargs()) as client:
                 resp = await client.post(
@@ -967,8 +967,8 @@ class GbpClient:
             raise GbpAuthError("Google OAuth token endpoint returned malformed payload") from exc
         if not token:
             raise GbpAuthError("Google OAuth token endpoint returned blank access_token")
-        self._access_token = token
-        self._access_token_expires_at = time.monotonic() + max(60.0, expires_in)
+        self._bearer_cache = token
+        self._bearer_expires_at = time.monotonic() + max(60.0, expires_in)
         return token
 
     async def _request(
@@ -1006,7 +1006,7 @@ class GbpClient:
         status = resp.status_code
 
         if status in {401, 403}:
-            self._access_token = None
+            self._bearer_cache = None
             detail = self._extract_error_message(resp)
             raise GbpAuthError(f"Google Business Profile API rejected authorization (HTTP {status}): {detail}")
         if status == 429:
