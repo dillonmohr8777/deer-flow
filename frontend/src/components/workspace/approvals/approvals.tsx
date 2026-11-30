@@ -253,6 +253,9 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   const rejectMutation = useRejectApproval();
 
   const [rawJsonMode, setRawJsonMode] = useState(requiresFullJson);
+  const [formBasePayload, setFormBasePayload] = useState<
+    Record<string, unknown>
+  >(() => approval.payload);
   const [target, setTarget] = useState(approval.target);
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -277,13 +280,14 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   let parseError: string | null = null;
   if (useStructuredForm && fields) {
     // Keep keys the form doesn't show (e.g. thread_ts, loop) so an edit never drops them,
+    // preserve edits made in JSON mode via formBasePayload,
     // resolve accepted alias keys cleanly when saving so validators never see conflicting aliases,
-    // and avoid injecting empty optional keys that weren't present on the original payload.
-    const nextPayload: Record<string, unknown> = { ...approval.payload };
+    // and avoid injecting empty optional keys that weren't present on the base payload.
+    const nextPayload: Record<string, unknown> = { ...formBasePayload };
     for (const field of fields) {
       const val = values[field.key] ?? "";
       const allKeys = [field.key, ...(field.aliases ?? [])];
-      const presentKey = allKeys.find((k) => k in approval.payload);
+      const presentKey = allKeys.find((k) => k in formBasePayload);
       if (presentKey) {
         if (
           val === "" &&
@@ -293,7 +297,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
           for (const k of allKeys) {
             delete nextPayload[k];
           }
-        } else if (val !== asText(approval.payload[presentKey])) {
+        } else if (val !== asText(formBasePayload[presentKey])) {
           for (const alias of field.aliases ?? []) {
             delete nextPayload[alias];
           }
@@ -402,6 +406,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
                     fields,
                   )
                 ) {
+                  setFormBasePayload(parsed);
                   setValues(
                     Object.fromEntries(
                       fields.map((f) => {

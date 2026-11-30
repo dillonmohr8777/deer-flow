@@ -336,6 +336,8 @@ describe("approvals-data", () => {
   });
 
   it("initializes and normalizes alias-based GBP payloads without keeping conflicting aliases", () => {
+    cleanup();
+    mocks.edit.mockClear();
     mocks.rows = [
       approval({
         id: "gbp-alias-1",
@@ -369,6 +371,8 @@ describe("approvals-data", () => {
   });
 
   it("opens full editable JSON automatically when a Buffer post includes assets or metadata", () => {
+    cleanup();
+    mocks.edit.mockClear();
     mocks.rows = [
       approval({
         id: "buf-assets-1",
@@ -388,5 +392,35 @@ describe("approvals-data", () => {
     const jsonBox = screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
     expect(jsonBox.value).toContain("https://example.com/photo.jpg");
     expect(jsonBox.value).toContain('"assets"');
+
+    // Removing assets in JSON and switching to form must preserve the removal and stay dirty.
+    fireEvent.change(jsonBox, {
+      target: {
+        value: JSON.stringify({
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+        }),
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch to form fields" }),
+    );
+    const saveBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Save edits",
+    });
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(saveBtn);
+    expect(mocks.edit).toHaveBeenCalledWith({
+      id: "buf-assets-1",
+      edit: {
+        target: "ch-1",
+        payload: {
+          service: "linkedin",
+          text: "Spring case study",
+          mode: "addToQueue",
+        },
+      },
+    });
   });
 });
