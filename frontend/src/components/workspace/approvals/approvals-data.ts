@@ -20,6 +20,8 @@ export const TYPE_LABEL: Record<ApprovalActionType, string> = {
   buffer_post: "Buffer social post",
   gbp_post: "Google Business Profile post",
   gbp_review_reply: "GBP review reply",
+  site_preview_deploy: "Site preview deploy",
+  wordpress_draft: "WordPress draft",
   deploy_report: "Report deploy",
   portal_publish: "Portal reply",
   other: "Other",
@@ -112,10 +114,17 @@ export function approvalStatusLabel(approval: Approval): string {
   }
   if (
     (approval.action_type === "buffer_post" ||
-      approval.action_type === "gbp_review_reply") &&
+      approval.action_type === "gbp_review_reply" ||
+      approval.action_type === "site_preview_deploy") &&
     approval.status === "executed"
   ) {
     return "Published";
+  }
+  if (
+    approval.action_type === "wordpress_draft" &&
+    approval.status === "executed"
+  ) {
+    return "Draft created";
   }
   return STATUS_LABEL[approval.status];
 }
@@ -202,6 +211,10 @@ export function targetLabel(type: ApprovalActionType): string {
       return "GBP location resource";
     case "gbp_review_reply":
       return "GBP review resource";
+    case "site_preview_deploy":
+      return "Cloudflare Pages project slug";
+    case "wordpress_draft":
+      return "WordPress site URL";
     default:
       return "Target";
   }

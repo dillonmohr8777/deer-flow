@@ -1,0 +1,131 @@
+"""Workspace-scoped Fireflies meeting recaps router (/api/meetings/*).
+
+Strictly scoped to the caller's active workspace (``resolve_organization_id()``)
+and blocked for external ``client`` contacts (HTTP 403).
+"""
+
+from __future__ import annotations
+
+import os
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from app.gateway.client_boundary import CLIENT_ROLE
+from app.gateway.deps import get_current_user_from_request
+from deerflow.integrations.fireflies import (
+    FirefliesClient,
+    FirefliesError,
+    parse_workspace_keywords,
+    scrub_fireflies_secret,
+)
+from deerflow.runtime.user_context import resolve_organization_id
+
+
+async def _staff_meetings_only(request: Request) -> None:
+    from app.gateway.client_workspace import is_client_contact
+
+    user = await get_current_user_from_request(request)
+    if getattr(user, "system_role", None) == CLIENT_ROLE or await is_client_contact(request, user):
+        raise HTTPException(403, "Workspace meeting sync is available to workspace members and staff only")
+
+
+router = APIRouter(
+    prefix="/api/meetings",
+    tags=["meetings"],
+    dependencies=[Depends(_staff_meetings_only)],
+)
+
+
+class FirefliesMeetingItem(BaseModel):
+    id: str
+    title: str
+    date_iso: str | None = None
+    duration_minutes: int | None = None
+    transcript_url: str | None = None
+    participants: list[str] = Field(default_factory=list)
+    short_summary: str = ""
+    action_items: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+
+
+class FirefliesMeetingsResponse(BaseModel):
+    workspace_id: str
+    configured: bool
+    reachable: bool
+    workspace_bound: bool
+    keywords: list[str] = Field(default_factory=list)
+    meetings: list[FirefliesMeetingItem] = Field(default_factory=list)
+    error: str | None = None
+
+
+def _get_fireflies_client() -> FirefliesClient:
+    return FirefliesClient(env=os.environ)
+
+
+async def get_fireflies_meetings(
+    request: Request,
+    limit: int = Query(default=10, ge=1, le=25),
+) -> FirefliesMeetingsResponse:
+    """Return Fireflies meeting recaps & action items scoped to the active workspace."""
+    await get_current_user_from_request(request)
+    ws_id = (resolve_organization_id() or "").strip()
+    if not ws_id:
+        raise HTTPException(400, "No active workspace selected")
+
+    client = _get_fireflies_client()
+    cred = client.cred_for_scrubbing
+
+    try:
+        kw_map = parse_workspace_keywords(os.environ)
+    except FirefliesError as exc:
+        return FirefliesMeetingsResponse(
+            workspace_id=ws_id,
+            configured=client.is_configured,
+            reachable=False,
+            workspace_bound=False,
+            error=scrub_fireflies_secret(str(exc), cred),
+        )
+
+    keywords = kw_map.get(ws_id, [])
+    if not client.is_configured:
+        return FirefliesMeetingsResponse(
+            workspace_id=ws_id,
+            configured=False,
+            reachable=False,
+            workspace_bound=bool(keywords),
+            keywords=keywords,
+        )
+
+    if not keywords:
+        return FirefliesMeetingsResponse(
+            workspace_id=ws_id,
+            configured=True,
+            reachable=True,
+            workspace_bound=False,
+            keywords=[],
+        )
+
+    try:
+        _bound, matched_kw, meetings = await client.list_workspace_meetings(ws_id, env=os.environ, limit=limit)
+    except FirefliesError as exc:
+        return FirefliesMeetingsResponse(
+            workspace_id=ws_id,
+            configured=True,
+            reachable=False,
+            workspace_bound=True,
+            keywords=keywords,
+            error=scrub_fireflies_secret(str(exc), cred),
+        )
+
+    return FirefliesMeetingsResponse(
+        workspace_id=ws_id,
+        configured=True,
+        reachable=True,
+        workspace_bound=True,
+        keywords=matched_kw,
+        meetings=[FirefliesMeetingItem(**m.to_dict()) for m in meetings],
+    )
+
+
+router.add_api_route("/fireflies", get_fireflies_meetings, methods=["GET"], response_model=FirefliesMeetingsResponse)

@@ -42,9 +42,14 @@ from deerflow.tools.types import Runtime
 
 
 def publishing_integrations_configured(env: dict[str, str] | os._Environ[str] | None = None) -> bool:
-    """Return True when Buffer or GBP integration credentials are configured in the environment."""
+    """Return True when Buffer, GBP, Fireflies, or image generation credentials are configured."""
     source = os.environ if env is None else env
-    return bool((source.get(BUFFER_API_KEY_ENV) or "").strip() or (source.get(GBP_OAUTH_CLIENT_ID_ENV) or "").strip())
+    return bool(
+        (source.get(BUFFER_API_KEY_ENV) or "").strip()
+        or (source.get(GBP_OAUTH_CLIENT_ID_ENV) or "").strip()
+        or (source.get("FIREFLIES_API_KEY") or "").strip()
+        or (source.get("OPENAI_IMAGE_API_KEY") or "").strip()
+    )
 
 
 def _active_workspace_id(runtime: Runtime) -> str:
@@ -370,10 +375,60 @@ async def gbp_get_performance(runtime: Runtime, location_name: str = "", days: i
     return json.dumps({"ok": True, "provider": "gbp", **metrics})
 
 
+@tool(parse_docstring=True)
+async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
+    """List recent Fireflies meeting recaps and action items scoped to the active workspace (read-only).
+
+    Args:
+        runtime: Tool execution runtime context.
+        limit: Maximum number of matching calls to return (1-20, default 8).
+    """
+    from deerflow.integrations.fireflies import FirefliesClient, FirefliesError, scrub_fireflies_secret
+
+    ws_id, auth_err = _require_authenticated_workspace(runtime)
+    if auth_err or not ws_id:
+        return auth_err or json.dumps({"ok": False, "error": "Workspace required."})
+
+    env = os.environ
+    client = FirefliesClient(env=env)
+    if not client.is_configured:
+        return json.dumps({"ok": False, "provider": "fireflies", "configured": False, "error": "FIREFLIES_API_KEY is not configured."})
+
+    try:
+        bound, keywords, meetings = await client.list_workspace_meetings(ws_id, env=env, limit=max(1, min(20, int(limit))))
+    except FirefliesError as exc:
+        return json.dumps({"ok": False, "provider": "fireflies", "error": scrub_fireflies_secret(str(exc), client.cred_for_scrubbing)})
+
+    if not bound:
+        return json.dumps(
+            {
+                "ok": True,
+                "provider": "fireflies",
+                "configured": True,
+                "workspace_bound": False,
+                "meetings": [],
+                "note": "Fireflies API is active, but this workspace has no FIREFLIES_WORKSPACE_KEYWORDS binding yet.",
+            }
+        )
+
+    return json.dumps(
+        {
+            "ok": True,
+            "provider": "fireflies",
+            "configured": True,
+            "workspace_bound": True,
+            "keywords": keywords,
+            "meetings": [m.to_dict() for m in meetings],
+        }
+    )
+
+
 PUBLISHING_READ_TOOL_NAMES: tuple[str, ...] = (
     "buffer_list_channels",
     "gbp_list_locations",
     "gbp_list_posts",
     "gbp_list_reviews",
     "gbp_get_performance",
+    "fireflies_list_meetings",
+    "generate_image",
 )

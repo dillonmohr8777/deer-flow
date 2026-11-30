@@ -145,6 +145,48 @@ async function fetchPublishingStatus(
   return data as PublishingStatusPayload;
 }
 
+type FirefliesMeetingPayload = {
+  id: string;
+  title: string;
+  date_iso: string | null;
+  duration_minutes: number | null;
+  transcript_url: string | null;
+  participants: string[];
+  short_summary: string;
+  action_items: string[];
+  keywords: string[];
+};
+
+type FirefliesMeetingsResponsePayload = {
+  workspace_id: string;
+  configured: boolean;
+  reachable: boolean;
+  workspace_bound: boolean;
+  keywords: string[];
+  meetings: FirefliesMeetingPayload[];
+  error?: string | null;
+};
+
+async function fetchFirefliesMeetings(
+  signal?: AbortSignal,
+): Promise<FirefliesMeetingsResponsePayload | null> {
+  const res = await apiFetch(
+    `${getBackendBaseURL()}/api/meetings/fireflies?limit=8`,
+    {
+      signal,
+      cache: "no-store",
+    },
+  );
+  if (!res.ok) {
+    return null;
+  }
+  const data = (await res.json()) as Partial<FirefliesMeetingsResponsePayload>;
+  if (!data || typeof data !== "object" || !Array.isArray(data.meetings)) {
+    return null;
+  }
+  return data as FirefliesMeetingsResponsePayload;
+}
+
 // Backend /api/client-portal/threads accepts "all" | "pending" | "needs_approval" | "published".
 // Threads actively being worked by Momo (state="running") have no approval_id or published_id yet,
 // so they are returned under state=pending and labeled state="running" by the server summary.
@@ -353,6 +395,15 @@ export function ControlPanelBody() {
     queryFn: ({ signal }) => fetchPublishingStatus(signal),
     retry: false,
     staleTime: 30_000,
+  });
+
+  const firefliesQuery = useQuery({
+    queryKey: ["control-panel-fireflies", user?.id, selectedWorkspaceId],
+    enabled:
+      Boolean(user) && !isClient && !isStaticWebsiteOnly() && !workspaceLoading,
+    queryFn: ({ signal }) => fetchFirefliesMeetings(signal),
+    retry: false,
+    staleTime: 60_000,
   });
 
   const resolvedConnections = useMemo(() => {
@@ -1170,48 +1221,159 @@ export function ControlPanelBody() {
                       Meetings &amp; Call Notes
                     </h2>
                   </div>
-                  <StatusTag tone="idle">Not connected</StatusTag>
+                  {firefliesQuery.data?.configured &&
+                  firefliesQuery.data.reachable &&
+                  firefliesQuery.data.workspace_bound ? (
+                    <StatusTag tone="ok">
+                      Fireflies ({firefliesQuery.data.meetings.length} synced)
+                    </StatusTag>
+                  ) : firefliesQuery.data?.configured ? (
+                    <StatusTag tone="attention">
+                      Fireflies ready (bind workspace)
+                    </StatusTag>
+                  ) : (
+                    <StatusTag tone="idle">Not connected</StatusTag>
+                  )}
                 </div>
-                <div
-                  className={styles.emptySurface}
-                  data-testid="meetings-empty-state"
-                >
-                  <div className="flex items-start gap-3">
-                    <FileTextIcon
-                      className="text-muted-foreground mt-0.5 size-5 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <div>
-                      <p className="text-sm font-semibold">
-                        Connect Fireflies or upload call notes
-                      </p>
-                      <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                        No meeting transcripts are connected yet. Paste or
-                        upload notes from your kickoff or weekly sync in Chat to
-                        generate a structured recap and owner action plan.
-                      </p>
-                      <div className="mt-3">
-                        <Button
-                          asChild
-                          size="sm"
-                          variant="outline"
-                          className={styles.brandActionBtn}
-                        >
-                          <Link
-                            href={buildChatPromptHref({
-                              isClient,
-                              agents,
-                              agentsLoading,
-                              prompt: MEETING_NOTES_PROMPT,
-                            })}
+                {firefliesQuery.data?.configured &&
+                firefliesQuery.data.reachable &&
+                firefliesQuery.data.workspace_bound &&
+                firefliesQuery.data.meetings.length > 0 ? (
+                  <ul
+                    className="mt-3 space-y-3"
+                    data-testid="fireflies-meetings-list"
+                  >
+                    {firefliesQuery.data.meetings.map((meeting) => (
+                      <li
+                        key={meeting.id}
+                        className="rounded-xl border border-border/70 bg-background/70 p-3 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-semibold">
+                              {meeting.title}
+                            </p>
+                            <p className="text-muted-foreground mt-0.5">
+                              {meeting.date_iso
+                                ? new Date(
+                                    meeting.date_iso,
+                                  ).toLocaleDateString()
+                                : "Recent call"}
+                              {meeting.duration_minutes
+                                ? ` · ${meeting.duration_minutes} min`
+                                : ""}
+                            </p>
+                          </div>
+                          {meeting.transcript_url ? (
+                            <a
+                              href={meeting.transcript_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs font-medium underline"
+                            >
+                              Transcript
+                            </a>
+                          ) : null}
+                        </div>
+                        {meeting.short_summary ? (
+                          <p className="text-muted-foreground mt-2 leading-relaxed">
+                            {meeting.short_summary}
+                          </p>
+                        ) : null}
+                        {meeting.action_items.length > 0 ? (
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                            <span className="text-muted-foreground">
+                              {meeting.action_items.length} action item
+                              {meeting.action_items.length === 1 ? "" : "s"}{" "}
+                              extracted
+                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!scopeReady}
+                              onClick={() => {
+                                if (!scopeKey) {
+                                  return;
+                                }
+                                setActionItems((prev) => {
+                                  const existing = new Set(
+                                    prev.map((item) =>
+                                      item.text.trim().toLowerCase(),
+                                    ),
+                                  );
+                                  const additions: LocalActionItem[] = [];
+                                  for (const rawItem of meeting.action_items) {
+                                    const key = rawItem.trim().toLowerCase();
+                                    if (!key || existing.has(key)) {
+                                      continue;
+                                    }
+                                    existing.add(key);
+                                    additions.push({
+                                      id: `ff-${meeting.id}-${additions.length}-${Date.now()}`,
+                                      text: rawItem.trim(),
+                                      done: false,
+                                      createdAt: new Date().toISOString(),
+                                    });
+                                  }
+                                  if (additions.length === 0) {
+                                    return prev;
+                                  }
+                                  const next = [...additions, ...prev];
+                                  writeActionItems(scopeKey, next);
+                                  return next;
+                                });
+                              }}
+                            >
+                              Import action items
+                            </Button>
+                          </div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-empty-state"
+                  >
+                    <div className="flex items-start gap-3">
+                      <FileTextIcon
+                        className="text-muted-foreground mt-0.5 size-5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="text-sm font-semibold">
+                          Connect Fireflies or upload call notes
+                        </p>
+                        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                          No meeting transcripts are connected yet. Paste or
+                          upload notes from your kickoff or weekly sync in Chat
+                          to generate a structured recap and owner action plan.
+                        </p>
+                        <div className="mt-3">
+                          <Button
+                            asChild
+                            size="sm"
+                            variant="outline"
+                            className={styles.brandActionBtn}
                           >
-                            Upload or paste call notes in Chat
-                          </Link>
-                        </Button>
+                            <Link
+                              href={buildChatPromptHref({
+                                isClient,
+                                agents,
+                                agentsLoading,
+                                prompt: MEETING_NOTES_PROMPT,
+                              })}
+                            >
+                              Upload or paste call notes in Chat
+                            </Link>
+                          </Button>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
+                )}
               </div>
 
               <div className={styles.sheetCard}>

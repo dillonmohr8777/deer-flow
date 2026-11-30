@@ -542,4 +542,68 @@ describe("Client Control Panel", () => {
     });
     expect(within(summary).queryByText("2 / 2 publishing live")).toBeNull();
   });
+
+  it("hydrates Fireflies synced calls and imports extracted action items in one click", async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/api/meetings/fireflies")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspace_id: "ws-amp",
+            configured: true,
+            reachable: true,
+            workspace_bound: true,
+            keywords: ["Demo Co"],
+            meetings: [
+              {
+                id: "ff-demo-1",
+                title: "Demo Co Weekly Sync",
+                date_iso: "2026-11-24T19:00:00Z",
+                duration_minutes: 34,
+                transcript_url: "https://app.fireflies.ai/view/ff-demo-1",
+                participants: ["owner@example.com"],
+                short_summary: "Aligned on weekly GBP post cadence.",
+                action_items: ["Publish weekly GBP post", "Review spring offer"],
+                keywords: ["GBP"],
+              },
+            ],
+            error: null,
+          }),
+        };
+      }
+      if (url.includes("/api/client-portal/clients")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], has_more: false }),
+      };
+    });
+
+    renderControlPanel("user");
+
+    const meetingsTab = screen.getByRole("tab", {
+      name: /Meetings & Action Plans/i,
+    });
+    fireEvent.mouseDown(meetingsTab);
+    fireEvent.click(meetingsTab);
+
+    await waitFor(() => {
+      expect(screen.getByText("Fireflies (1 synced)")).toBeTruthy();
+    });
+    expect(screen.getByText("Demo Co Weekly Sync")).toBeTruthy();
+    expect(screen.getByText("Aligned on weekly GBP post cadence.")).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Import action items" }),
+    );
+    expect(screen.getByText("Publish weekly GBP post")).toBeTruthy();
+    expect(screen.getByText("Review spring offer")).toBeTruthy();
+  });
 });

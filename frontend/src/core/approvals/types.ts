@@ -5,6 +5,8 @@ export type ApprovalActionType =
   | "buffer_post"
   | "gbp_post"
   | "gbp_review_reply"
+  | "site_preview_deploy"
+  | "wordpress_draft"
   | "deploy_report"
   | "portal_publish"
   | "other";
