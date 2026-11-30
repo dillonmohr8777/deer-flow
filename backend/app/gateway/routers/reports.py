@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.gateway.client_boundary import CLIENT_ROLE
-from app.gateway.deps import get_current_user_from_request, record_audit_event
+from app.gateway.deps import get_current_user_from_request, record_audit_event, require_admin_user
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.organizations.model import OrganizationRow
 from deerflow.persistence.reports import ReportsRepository
@@ -335,9 +335,7 @@ async def bind_report_connector(
     request: Request,
 ) -> ConnectorHealthResponse:
     actor_id, _actor_label, workspace_id = await _workspace_context(request)
-    user = await get_current_user_from_request(request)
-    if getattr(user, "system_role", None) != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required to bind reporting connectors")
+    await require_admin_user(request, detail="Admin access required to bind reporting connectors")
     if not body.external_account_ref or not body.credential_ref:
         raise HTTPException(
             status_code=422,

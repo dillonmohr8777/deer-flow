@@ -233,26 +233,17 @@ def _has_verified_sync_for_period(
 def canonical_lead_identity(
     record: Mapping[str, Any],
     *,
-    occurrence_index: int = 1,
     fallback_index: int = 0,
 ) -> str:
-    """Compute a workspace-scoped canonical identity to prevent cross-connector double counting.
+    """Compute a workspace-scoped lead identity for reliable cross-connector deduplication.
 
-    Explicit ``canonical_lead_id`` wins when supplied; otherwise a named lead with
-    the same category on the same UTC date collapses across multiple connectors
-    (e.g. Google Ads + WhatConverts reporting the same form submission) while
-    preserving multiple distinct occurrences within a single connector via
-    ``occurrence_index``.
+    Deduplicates across connectors ONLY when a shared explicit ``canonical_lead_id``
+    is supplied. Without a shared canonical ID, each connector record retains its own
+    identity so distinct people sharing a name on the same day are never wrongly collapsed.
     """
     explicit = str(record.get("canonical_lead_id") or "").strip().lower()
     if explicit:
         return f"canon:{explicit}"
-    category = validate_lead_category(record.get("lead_type"))
-    raw_name = str(record.get("lead_name") or "").strip().lower()
-    norm_name = " ".join(raw_name.split())
-    occurred_dt = _parse_sync_timestamp(record.get("occurred_at"))
-    if norm_name and occurred_dt is not None:
-        return f"event:{category}:{norm_name}:{occurred_dt.strftime('%Y-%m-%d')}#{occurrence_index}"
     rec_id = str(record.get("id") or record.get("external_lead_id") or "").strip()
     if rec_id:
         return f"row:{record.get('source_connector') or 'unknown'}:{rec_id}"
@@ -263,24 +254,14 @@ def deduplicate_verified_leads(
     leads: Iterable[Mapping[str, Any]],
     verified_sources: set[str],
 ) -> dict[str, tuple[LeadCategory, bool]]:
-    """Collapse cross-connector duplicates and return ``{canon_key: (category, is_matched)}``."""
-    per_connector_sig: dict[tuple[str, str, str, str], int] = {}
+    """Collapse cross-connector duplicates sharing an explicit ``canonical_lead_id``."""
     grouped: dict[str, tuple[LeadCategory, bool]] = {}
     for idx, record in enumerate(leads):
         source_key = record.get("source_connector")
         if source_key is not None and str(source_key) not in verified_sources:
             continue
         category = validate_lead_category(record.get("lead_type"))
-        explicit = str(record.get("canonical_lead_id") or "").strip().lower()
-        occ_idx = 1
-        if not explicit:
-            norm_name = " ".join(str(record.get("lead_name") or "").strip().lower().split())
-            occurred_dt = _parse_sync_timestamp(record.get("occurred_at"))
-            if norm_name and occurred_dt is not None:
-                sig = (str(source_key or ""), category, norm_name, occurred_dt.strftime("%Y-%m-%d"))
-                occ_idx = per_connector_sig.get(sig, 0) + 1
-                per_connector_sig[sig] = occ_idx
-        canon_key = canonical_lead_identity(record, occurrence_index=occ_idx, fallback_index=idx)
+        canon_key = canonical_lead_identity(record, fallback_index=idx)
         is_matched = record.get("match_status") == "matched"
         prev = grouped.get(canon_key)
         if prev is None:

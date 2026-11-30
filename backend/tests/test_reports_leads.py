@@ -835,31 +835,35 @@ def test_cross_connector_canonical_lead_deduplication_and_same_connector_preserv
         },
     ]
     leads = [
-        # Same named form lead reported by both Google Ads and WhatConverts -> MUST count as 1, not 2.
+        # Same shared canonical_lead_id reported by both Google Ads and WhatConverts -> MUST collapse to 1.
         {
             "lead_name": "Jordan Example",
             "lead_type": "form",
             "source_connector": "google_ads",
+            "external_lead_id": "gads-1",
+            "canonical_lead_id": "lead-shared-001",
             "occurred_at": "2026-11-20T10:00:00Z",
             "match_status": "pending_verification",
         },
         {
-            "lead_name": "  jordan   example ",
+            "lead_name": "Jordan Example",
             "lead_type": "form",
             "source_connector": "whatconverts",
+            "external_lead_id": "wc-1",
+            "canonical_lead_id": "LEAD-SHARED-001",
             "occurred_at": "2026-11-20T10:02:00Z",
             "match_status": "matched",
         },
-        # Two distinct anonymous calls within the SAME connector on the same day -> MUST keep both (2).
+        # Two distinct people sharing a name on the same day across two connectors WITHOUT a shared canonical_lead_id -> MUST retain BOTH (2).
         {
-            "lead_name": "Inbound Caller",
+            "lead_name": "Alex Smith",
             "lead_type": "call",
-            "source_connector": "whatconverts",
-            "external_lead_id": "wc-c1",
+            "source_connector": "google_ads",
+            "external_lead_id": "gads-c1",
             "occurred_at": "2026-11-21T09:00:00Z",
         },
         {
-            "lead_name": "Inbound Caller",
+            "lead_name": "Alex Smith",
             "lead_type": "call",
             "source_connector": "whatconverts",
             "external_lead_id": "wc-c2",
@@ -1173,7 +1177,8 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert inc_res.status == "unavailable"
     assert "empty leads list" in inc_res.detail
 
-    # 1c. Missing 'leads' key in WhatConverts payload MUST fail closed.
+    # 1c. Missing 'leads' key or non-object item in WhatConverts payload MUST fail closed;
+    # unrecognized lead_type passes to quarantine so coverage is not marked complete.
     wc_malformed = WhatConvertsReadConnector(
         live_fetcher=make_whatconverts_fetcher(
             env={"WC_ENV": "u:p", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
@@ -1184,6 +1189,31 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert mal_res.records is None
     assert mal_res.status == "unavailable"
     assert "missing 'leads'" in mal_res.detail
+
+    wc_unknown_type = WhatConvertsReadConnector(
+        live_fetcher=make_whatconverts_fetcher(
+            env={"WC_ENV": "u:p", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "total_pages": 1,
+                        "leads": [
+                            {
+                                "lead_id": 77,
+                                "lead_type": "Chat",
+                                "contact_name": "Chat Visitor",
+                                "date_created": (now - timedelta(days=1)).isoformat(),
+                            }
+                        ],
+                    },
+                )
+            ),
+        )
+    )
+    unk_res = await wc_unknown_type.fetch_leads(ORG_A, wc_binding, now - timedelta(days=30), now, now=now, quarantine_invalid=True)
+    assert unk_res.records == ()
+    assert unk_res.quarantined_count == 1
 
     # 1d. Unauthorized workspace attempting to sync ORG_A's account/credential fails closed without calling upstream.
     unauth_res = await wc_truncated.fetch_leads(

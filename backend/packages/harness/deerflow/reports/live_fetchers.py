@@ -278,12 +278,10 @@ def make_whatconverts_fetcher(
 
                     for item in raw_leads:
                         if not isinstance(item, dict):
-                            continue
+                            raise RuntimeError("WhatConverts API returned malformed non-object lead entry")
                         if item.get("spam") is True or item.get("duplicate") is True:
                             continue
                         mapped_type = _map_whatconverts_type(item.get("lead_type"))
-                        if mapped_type is None:
-                            continue
                         lead_name = str(item.get("contact_name") or item.get("lead_name") or item.get("contact_company_name") or "").strip()
                         if not lead_name:
                             lead_name = f"Lead #{item.get('lead_id') or 'unknown'}"
@@ -293,7 +291,9 @@ def make_whatconverts_fetcher(
                         records.append(
                             {
                                 "lead_name": lead_name[:255],
-                                "lead_type": mapped_type,
+                                # Preserve unrecognized lead_type values so sync_connector quarantines them
+                                # and marks coverage incomplete instead of silently omitting them.
+                                "lead_type": mapped_type if mapped_type is not None else str(item.get("lead_type") or ""),
                                 "channel": str(item.get("lead_source") or item.get("lead_medium") or "whatconverts").strip()[:64],
                                 "campaign_name": str(item.get("lead_campaign") or "").strip()[:255],
                                 "external_lead_id": str(item.get("lead_id") or "").strip()[:128] or None,
