@@ -517,6 +517,35 @@ class ReportsRepository:
             quarantine_invalid=True,
         )
         if read_result.records is None:
+            if read_result.status == "unavailable" and expected_binding_id is not None:
+                # Persist degraded feed state on live-read failure so connector health and KPI
+                # summaries never continue presenting stale prior coverage as verified, while
+                # retaining stored lead rows for recovery once the upstream feed recovers.
+                async with self.session_factory() as session, session.begin():
+                    failed_row = (
+                        await session.execute(
+                            select(ReportConnectorBindingRow)
+                            .where(
+                                ReportConnectorBindingRow.workspace_id == workspace_id,
+                                ReportConnectorBindingRow.connector_key == connector_key,
+                            )
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if (
+                        failed_row is not None
+                        and failed_row.id == expected_binding_id
+                        and failed_row.external_account_ref == expected_account_ref
+                        and failed_row.credential_ref == expected_cred_ref
+                    ):
+                        meta = dict(failed_row.metadata_json or {})
+                        meta["coverage_complete"] = False
+                        meta.pop("synced_window_start", None)
+                        meta.pop("synced_window_end", None)
+                        failed_row.metadata_json = meta
+                        failed_row.status = "unavailable"
+                        failed_row.detail = read_result.detail or "Live feed sync failed."
+                        failed_row.updated_at = anchor
             return {
                 "connector_key": connector_key,
                 "synced": False,

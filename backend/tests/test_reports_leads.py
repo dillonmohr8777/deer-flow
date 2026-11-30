@@ -1058,3 +1058,139 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
                 json={"period": "last_30d"},
             )
         ).status_code == 403
+
+
+@async_test
+async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_world):  # noqa: F811
+    now = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
+
+    # 1. WhatConverts exceeding MAX_WHATCONVERTS_PAGES refuses truncated sync (unavailable, records=None).
+    wc_truncated = WhatConvertsReadConnector(
+        live_fetcher=make_whatconverts_fetcher(
+            env={"WC_ENV": "u:p"},
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "total_pages": 99,
+                        "leads": [
+                            {
+                                "lead_id": 1,
+                                "lead_type": "Web Form",
+                                "contact_name": "Truncated Lead",
+                                "date_created": (now - timedelta(days=1)).isoformat(),
+                            }
+                        ],
+                    },
+                )
+            ),
+        )
+    )
+    wc_binding = ConnectorBindingContext(
+        workspace_id=ORG_A,
+        connector_key="whatconverts",
+        status="pending",
+        external_account_ref="acct-1",
+        credential_ref="WC_ENV",
+    )
+    wc_res = await wc_truncated.fetch_leads(ORG_A, wc_binding, now - timedelta(days=30), now, now=now)
+    assert wc_res.records is None
+    assert wc_res.status == "unavailable"
+    assert "safety cap" in wc_res.detail
+
+    # 2. Google Sheets default uses unbounded 'Leads!A:J', and a filled bounded range refuses truncated sync.
+    seen_urls: list[str] = []
+
+    def _sheets_handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        return httpx.Response(
+            200,
+            json={
+                "values": [
+                    ["lead_name", "lead_type", "occurred_at"],
+                    ["Row 1", "form", (now - timedelta(days=1)).isoformat()],
+                    ["Row 2", "call", (now - timedelta(days=1)).isoformat()],
+                ]
+            },
+        )
+
+    sh_conn = GoogleSheetsReadConnector(
+        live_fetcher=make_google_sheets_fetcher(
+            env={"SH_ENV": "synth-bearer"},
+            transport=httpx.MockTransport(_sheets_handler),
+        )
+    )
+    unbounded_binding = ConnectorBindingContext(
+        workspace_id=ORG_A,
+        connector_key="google_sheets",
+        status="pending",
+        external_account_ref="syntheticSheetId12345",
+        credential_ref="SH_ENV",
+    )
+    ok_sh = await sh_conn.fetch_leads(ORG_A, unbounded_binding, now - timedelta(days=30), now, now=now)
+    assert ok_sh.records is not None and len(ok_sh.records) == 2
+    assert "Leads!A:J" in seen_urls[-1]
+
+    bounded_binding = ConnectorBindingContext(
+        workspace_id=ORG_A,
+        connector_key="google_sheets",
+        status="pending",
+        external_account_ref="syntheticSheetId12345!Leads!A1:J3",
+        credential_ref="SH_ENV",
+    )
+    trunc_sh = await sh_conn.fetch_leads(ORG_A, bounded_binding, now - timedelta(days=30), now, now=now)
+    assert trunc_sh.records is None
+    assert trunc_sh.status == "unavailable"
+    assert "truncated" in trunc_sh.detail
+
+    # 3. Failed live sync on a connected binding persists unavailable state (no stale verified summary),
+    # retains stored leads, and recovers cleanly on the next successful sync.
+    flaky_state = {"fail": False}
+
+    async def _flaky_fetcher(_ws, _binding, _start, _end):
+        if flaky_state["fail"]:
+            raise RuntimeError("Upstream 503 outage")
+        return [
+            {
+                "lead_name": "Recovery Lead",
+                "lead_type": "form",
+                "channel": "whatconverts",
+                "external_lead_id": "rec-1",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(
+            adapters=(WhatConvertsReadConnector(live_fetcher=_flaky_fetcher), GscBigQueryReadConnector())
+        ),
+    )
+    await repo.upsert_connector_binding(
+        ORG_B,
+        connector_key="whatconverts",
+        status="pending",
+        external_account_ref="acct-rec",
+        credential_ref="WC_ENV",
+    )
+    s1 = await repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now)
+    assert s1["synced"] is True and s1["ingested_count"] == 1
+    assert (await repo.get_summary(ORG_B, period="last_30d", now=now))["kpis"]["total_leads"] == 1
+
+    # Outage hits -> binding persists unavailable and summary fails closed (None), while lead row stays retained.
+    flaky_state["fail"] = True
+    s2 = await repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now + timedelta(minutes=5))
+    assert s2["synced"] is False and s2["status"] == "unavailable"
+    degraded_sum = await repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=5))
+    assert degraded_sum["kpis"]["data_state"] == "unavailable"
+    assert degraded_sum["kpis"]["total_leads"] is None
+    retained, retained_total = await repo.list_leads(ORG_B, period="last_30d", now=now + timedelta(minutes=5))
+    assert retained_total == 1 and len(retained) == 1
+
+    # Upstream recovers -> next sync restores connected status and verified count without duplicating the lead!
+    flaky_state["fail"] = False
+    s3 = await repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now + timedelta(minutes=10))
+    assert s3["synced"] is True and s3["status"] == "connected" and s3["ingested_count"] == 0
+    recovered_sum = await repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
+    assert recovered_sum["kpis"]["data_state"] == "verified"
+    assert recovered_sum["kpis"]["total_leads"] == 1

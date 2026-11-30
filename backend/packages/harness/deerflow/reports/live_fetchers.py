@@ -28,6 +28,9 @@ _SCRUB_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,}|Basic\s+[\w+/=]{6,}|[?&]key=[^
 
 DEFAULT_WHATCONVERTS_BASE = "https://app.whatconverts.com/api/v1"
 DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
+MAX_WHATCONVERTS_PAGES = 40
+DEFAULT_SHEETS_RANGE = "Leads!A:J"
+_BOUNDED_A1_RANGE_RE = re.compile(r"^(?:[^!]+!)?[A-Za-z]*(\d+):[A-Za-z]*(\d+)$")
 
 
 def validate_credential_ref_name(raw: str | None) -> str | None:
@@ -134,7 +137,7 @@ def make_whatconverts_fetcher(
         records: list[dict[str, Any]] = []
         try:
             async with httpx.AsyncClient(**kw) as client:
-                for page in range(1, 11):
+                for page in range(1, MAX_WHATCONVERTS_PAGES + 1):
                     params["page_number"] = page
                     resp = await client.get(f"{base}/leads", headers=headers, params=params)
                     if resp.status_code != 200:
@@ -171,6 +174,11 @@ def make_whatconverts_fetcher(
                             }
                         )
                     total_pages = int(payload.get("total_pages") or 1) if isinstance(payload, dict) else 1
+                    if total_pages > MAX_WHATCONVERTS_PAGES:
+                        raise RuntimeError(
+                            f"WhatConverts feed spans {total_pages} pages (exceeds safety cap {MAX_WHATCONVERTS_PAGES}); "
+                            "refusing truncated sync."
+                        )
                     if page >= total_pages:
                         break
         except httpx.HTTPError as exc:
@@ -188,7 +196,7 @@ def make_google_sheets_fetcher(
     """Build a read-only Plane 0 fetcher for a verified Google Sheets lead log.
 
     ``binding.external_account_ref`` holds ``<spreadsheet_id>`` or
-    ``<spreadsheet_id>!<range>`` (default range ``Leads!A1:J1000``).
+    ``<spreadsheet_id>!<range>`` (default unbounded range ``Leads!A:J``).
     The env var named by ``binding.credential_ref`` (default ``GOOGLE_SHEETS_BEARER``)
     holds an OAuth bearer credential (or ``query:<value>`` for read-only query-param access).
     """
@@ -211,7 +219,7 @@ def make_google_sheets_fetcher(
         if "!" in raw_ref:
             sheet_id, sheet_range = [p.strip() for p in raw_ref.split("!", 1)]
         else:
-            sheet_id, sheet_range = raw_ref, str(binding.metadata.get("sheet_range") or "Leads!A1:J1000").strip()
+            sheet_id, sheet_range = raw_ref, str(binding.metadata.get("sheet_range") or DEFAULT_SHEETS_RANGE).strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", sheet_id):
             raise RuntimeError("Google Sheets external_account_ref spreadsheet ID is invalid")
 
@@ -242,6 +250,17 @@ def make_google_sheets_fetcher(
         values = payload.get("values") if isinstance(payload, dict) else None
         if not isinstance(values, list) or len(values) < 2:
             return []
+
+        bounded_match = _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range)
+        if bounded_match is not None:
+            start_row = int(bounded_match.group(1))
+            end_row = int(bounded_match.group(2))
+            max_rows = max(1, end_row - start_row + 1)
+            if len(values) >= max_rows:
+                raise RuntimeError(
+                    f"Google Sheets range '{sheet_range}' returned {len(values)} rows (filled row bound {max_rows}); "
+                    "use an unbounded range such as 'Leads!A:J' to prevent truncated syncs."
+                )
 
         window_start = start_at.replace(tzinfo=UTC) if start_at.tzinfo is None else start_at.astimezone(UTC)
         window_end = end_at.replace(tzinfo=UTC) if end_at.tzinfo is None else end_at.astimezone(UTC)

@@ -236,7 +236,7 @@ class ReportReadConnector(ABC):
                 detail=health.detail,
                 synced_at=health.last_synced_at,
             )
-        if binding.status == "unavailable" or binding.status not in VALID_CONNECTOR_STATUSES:
+        if binding.status not in VALID_CONNECTOR_STATUSES:
             return ConnectorReadResult(
                 connector_key=self.key,
                 status="unavailable",
@@ -255,9 +255,11 @@ class ReportReadConnector(ABC):
         if self._live_fetcher is None:
             return ConnectorReadResult(
                 connector_key=self.key,
-                status="pending",
+                status="unavailable" if binding.status == "unavailable" else "pending",
                 records=None,
-                detail="Live Plane 0 read fetcher is not yet enabled for this connector in this runtime; feed stays pending.",
+                detail=health.detail
+                if binding.status == "unavailable"
+                else "Live Plane 0 read fetcher is not yet enabled for this connector in this runtime; feed stays pending.",
                 synced_at=health.last_synced_at,
             )
         try:
