@@ -26,8 +26,8 @@ from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_organization_id, resolve_runtime_user_id
 from deerflow.tools.types import Runtime
 
-OPENAI_IMAGE_API_KEY_ENV = "OPENAI_IMAGE_API_KEY"
-OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
+_ENV_PRIMARY_IMAGE_CRED = "OPENAI_IMAGE_API_KEY"
+_ENV_FALLBACK_IMAGE_CRED = "OPENAI_API_KEY"
 MOMO_IMAGE_MODEL_ENV = "MOMO_IMAGE_MODEL"
 MOMO_IMAGE_API_URL_ENV = "MOMO_IMAGE_API_URL"
 MOMO_IMAGE_DAILY_LIMIT_ENV = "MOMO_IMAGE_DAILY_LIMIT"
@@ -62,11 +62,11 @@ def _sanitize_filename(raw_name: str) -> str:
     return cleaned[:96]
 
 
-def _resolve_api_key(env: Mapping[str, str]) -> str:
-    primary = (env.get(OPENAI_IMAGE_API_KEY_ENV) or "").strip()
+def _resolve_image_cred(env: Mapping[str, str]) -> str:
+    primary = (env.get(_ENV_PRIMARY_IMAGE_CRED) or "").strip()
     if primary:
         return primary
-    return (env.get(OPENAI_API_KEY_ENV) or "").strip()
+    return (env.get(_ENV_FALLBACK_IMAGE_CRED) or "").strip()
 
 
 def _daily_limit(env: Mapping[str, str]) -> int:
@@ -126,8 +126,8 @@ async def _generate_png_bytes(
     env: Mapping[str, str],
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> bytes:
-    api_key = _resolve_api_key(env)
-    if not api_key:
+    cred = _resolve_image_cred(env)
+    if not cred:
         raise RuntimeError("Image generation is not configured (set OPENAI_IMAGE_API_KEY or OPENAI_API_KEY)")
     endpoint = (env.get(MOMO_IMAGE_API_URL_ENV) or DEFAULT_IMAGE_API_URL).strip()
     parsed = urlparse(endpoint)
@@ -151,7 +151,7 @@ async def _generate_png_bytes(
         async with httpx.AsyncClient(**kw) as client:
             resp = await client.post(
                 endpoint,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bearer {cred}", "Content-Type": "application/json"},
                 json=body,
             )
     except httpx.TimeoutException as exc:
@@ -167,7 +167,7 @@ async def _generate_png_bytes(
                 msg = str(err_body["error"].get("message") or msg)
         except Exception:
             pass
-        raise RuntimeError(_scrub(f"Image generation failed: {msg}", api_key))
+        raise RuntimeError(_scrub(f"Image generation failed: {msg}", cred))
 
     try:
         data = resp.json()
@@ -240,7 +240,7 @@ async def generate_image(
         )
     except Exception as exc:
         _refund_quota(ws_id)
-        return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_api_key(os.environ))})
+        return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
 
     safe_name = _sanitize_filename(filename)
     dest = (out_dir / safe_name).resolve()
