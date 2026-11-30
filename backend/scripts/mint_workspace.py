@@ -171,7 +171,9 @@ async def run(args) -> dict:
         async with session_factory() as session:
             async with session.begin():
                 for user_id in dict.fromkeys([str(operator.id), str(owner.id)]):
-                    member = await session.scalar(select(OrganizationMemberRow).where(OrganizationMemberRow.organization_id == organization_id, OrganizationMemberRow.user_id == user_id))
+                    member = await session.scalar(
+                        select(OrganizationMemberRow).where(OrganizationMemberRow.organization_id == organization_id, OrganizationMemberRow.user_id == user_id)
+                    )
                     if member is None:
                         session.add(OrganizationMemberRow(organization_id=organization_id, user_id=user_id, role="owner", status="active", created_at=now, updated_at=now))
                         receipt["steps"].append(f"member added: {user_id} owner")
@@ -186,7 +188,11 @@ async def run(args) -> dict:
                 async with session.begin():
                     row = await session.get(OrganizationBrandingRow, organization_id)
                     if row is None:
-                        session.add(OrganizationBrandingRow(organization_id=organization_id, brand_name=args.brand_name, logo_data_uri=None, treatment=DEFAULT_TREATMENT, version=1, updated_by=str(operator.id), created_at=now, updated_at=now))
+                        session.add(
+                            OrganizationBrandingRow(
+                                organization_id=organization_id, brand_name=args.brand_name, logo_data_uri=None, treatment=DEFAULT_TREATMENT, version=1, updated_by=str(operator.id), created_at=now, updated_at=now
+                            )
+                        )
                         receipt["steps"].append("branding: set")
 
         paths = get_paths()
