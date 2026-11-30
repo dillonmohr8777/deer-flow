@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 import weakref
 from datetime import UTC, datetime
@@ -498,6 +499,7 @@ class ReportsRepository:
                 "status": read_result.status,
                 "ingested_count": None,
                 "updated_count": 0,
+                "removed_count": 0,
                 "quarantined_count": 0,
                 "detail": read_result.detail,
             }
@@ -505,7 +507,10 @@ class ReportsRepository:
         synced_at = _utc_dt(read_result.synced_at) if read_result.synced_at is not None else anchor
         ingested = 0
         updated = 0
+        removed = 0
         quarantined = 0
+        seen_row_ids: set[str] = set()
+        batch_key_counts: dict[str, int] = {}
         async with self.session_factory() as session, session.begin():
             for item in read_result.records:
                 lead_name = str(item.get("lead_name") or "").strip()
@@ -527,7 +532,6 @@ class ReportsRepository:
                     continue
 
                 category = validate_lead_category(item.get("lead_type"))
-                ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else None
                 channel_val = (str(item.get("channel") or connector_key).strip() or "unknown")[:64]
                 campaign_val = str(item.get("campaign_name") or "").strip()[:255]
                 notes_val = str(item.get("notes") or "").strip()
@@ -538,44 +542,57 @@ class ReportsRepository:
                 if match_confidence not in VALID_MATCH_CONFIDENCES:
                     match_confidence = "unverified"
 
-                if ext_id:
-                    dup = (
-                        await session.execute(
-                            select(ReportLeadRecordRow)
-                            .where(
-                                ReportLeadRecordRow.workspace_id == workspace_id,
-                                ReportLeadRecordRow.source_connector == connector_key,
-                                ReportLeadRecordRow.external_lead_id == ext_id,
-                            )
-                            .with_for_update()
-                        )
-                    ).scalar_one_or_none()
-                    if dup is not None:
-                        changed = False
-                        for attr, new_val in (
-                            ("lead_name", lead_name[:255]),
-                            ("lead_type", category),
-                            ("channel", channel_val),
-                            ("campaign_name", campaign_val),
-                            ("match_status", match_status),
-                            ("match_confidence", match_confidence),
-                            ("occurred_at", occurred_at),
-                            ("notes", notes_val),
-                        ):
-                            cur_val = getattr(dup, attr)
-                            if attr == "occurred_at" and isinstance(cur_val, datetime):
-                                cur_val = _utc_dt(cur_val)
-                            if cur_val != new_val:
-                                setattr(dup, attr, new_val)
-                                changed = True
-                        if changed:
-                            dup.updated_at = synced_at
-                            updated += 1
-                        continue
+                raw_ext_id = str(item.get("external_lead_id")).strip()[:128] if item.get("external_lead_id") else ""
+                if raw_ext_id:
+                    ext_id = raw_ext_id
+                else:
+                    # Deterministic fallback deduplication key when provider omits external_lead_id.
+                    fp_src = f"{connector_key}|{category}|{channel_val.lower()}|{campaign_val.lower()}|{lead_name.lower()}|{occurred_at.isoformat()}"
+                    base_fp = f"syn:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()[:32]}"
+                    occ_idx = batch_key_counts.get(base_fp, 0) + 1
+                    batch_key_counts[base_fp] = occ_idx
+                    ext_id = base_fp if occ_idx == 1 else f"{base_fp}#{occ_idx}"
 
+                dup = (
+                    await session.execute(
+                        select(ReportLeadRecordRow)
+                        .where(
+                            ReportLeadRecordRow.workspace_id == workspace_id,
+                            ReportLeadRecordRow.source_connector == connector_key,
+                            ReportLeadRecordRow.external_lead_id == ext_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if dup is not None:
+                    seen_row_ids.add(dup.id)
+                    changed = False
+                    for attr, new_val in (
+                        ("lead_name", lead_name[:255]),
+                        ("lead_type", category),
+                        ("channel", channel_val),
+                        ("campaign_name", campaign_val),
+                        ("match_status", match_status),
+                        ("match_confidence", match_confidence),
+                        ("occurred_at", occurred_at),
+                        ("notes", notes_val),
+                    ):
+                        cur_val = getattr(dup, attr)
+                        if attr == "occurred_at" and isinstance(cur_val, datetime):
+                            cur_val = _utc_dt(cur_val)
+                        if cur_val != new_val:
+                            setattr(dup, attr, new_val)
+                            changed = True
+                    if changed:
+                        dup.updated_at = synced_at
+                        updated += 1
+                    continue
+
+                new_id = str(uuid.uuid4())
+                seen_row_ids.add(new_id)
                 session.add(
                     ReportLeadRecordRow(
-                        id=str(uuid.uuid4()),
+                        id=new_id,
                         workspace_id=workspace_id,
                         lead_name=lead_name[:255],
                         lead_type=category,
@@ -592,6 +609,24 @@ class ReportsRepository:
                     )
                 )
                 ingested += 1
+
+            # Reconcile window against completed fetch: remove records in [start_at, end_at]
+            # no longer returned upstream, only when the fetch had zero quarantined rows.
+            if quarantined == 0:
+                await session.flush()
+                stale_conditions = [
+                    ReportLeadRecordRow.workspace_id == workspace_id,
+                    ReportLeadRecordRow.source_connector == connector_key,
+                    ReportLeadRecordRow.occurred_at >= start_at,
+                    ReportLeadRecordRow.occurred_at <= end_at,
+                ]
+                if seen_row_ids:
+                    stale_conditions.append(ReportLeadRecordRow.id.notin_(seen_row_ids))
+                del_res = await session.execute(
+                    delete(ReportLeadRecordRow).where(*stale_conditions).execution_options(synchronize_session=False)
+                )
+                removed = int(del_res.rowcount or 0)
+
             if existing is not None:
                 row_to_update = (
                     await session.execute(
@@ -648,6 +683,7 @@ class ReportsRepository:
             "status": "connected",
             "ingested_count": ingested,
             "updated_count": updated,
+            "removed_count": removed,
             "quarantined_count": quarantined,
             "coverage_complete": quarantined == 0,
             "detail": (

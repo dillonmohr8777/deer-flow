@@ -302,6 +302,9 @@ describe("ReportsBody", () => {
     expect(screen.getByTestId("kpi-forms").textContent).toBe("Pending");
     expect(screen.getByTestId("kpi-calls").textContent).toBe("Pending");
     expect(screen.getByTestId("kpi-appointments").textContent).toBe("Pending");
+    expect(screen.getByTestId("leads-recorded-status").textContent).toBe(
+      "Pending sync for Last 30d",
+    );
     expect(screen.getByText("Lead connectors are pending setup")).toBeDefined();
   });
 

@@ -237,8 +237,16 @@ export function ReportsBody() {
             Named-lead match-back &amp; source attribution
           </h2>
           {leads.data ? (
-            <span className={pageStyles.eyebrow}>
-              {leads.data.total_count} recorded in {PERIOD_LABEL[period]}
+            <span
+              className={pageStyles.eyebrow}
+              data-testid="leads-recorded-status"
+            >
+              {leads.data.data_state === "verified" ||
+              leads.data.data_state === "partial"
+                ? `${leads.data.total_count} recorded in ${PERIOD_LABEL[period]}`
+                : leads.data.data_state === "unavailable"
+                  ? `Unavailable for ${PERIOD_LABEL[period]}`
+                  : `Pending sync for ${PERIOD_LABEL[period]}`}
             </span>
           ) : null}
         </div>

@@ -592,6 +592,37 @@ async def test_sync_connector_ingestion_and_concurrent_review_comments(org_world
     assert synced_summary["kpis"]["forms"] == 1
     assert synced_summary["kpis"]["matched_leads"] == 1
 
+    # Records without provider external_lead_id use a deterministic dedup key (never duplicate on re-sync),
+    # and a subsequent empty completed fetch reconciles/removes stale leads in that window!
+    noid_rows = [
+        {
+            "lead_name": "No External ID Call",
+            "lead_type": "call",
+            "channel": "google_ads",
+            "campaign_name": "Brand",
+            "occurred_at": now - timedelta(days=2),
+        }
+    ]
+    async def noid_fetcher(_w, _b, _s, _e):
+        return list(noid_rows)
+
+    noid_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(
+            adapters=(GoogleAdsReadConnector(live_fetcher=noid_fetcher), GscBigQueryReadConnector())
+        ),
+    )
+    n1 = await noid_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert n1["ingested_count"] == 1 and n1["removed_count"] == 1  # replaces prior gads-lead-001 absent from feed
+    n2 = await noid_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert n2["ingested_count"] == 0 and n2["removed_count"] == 0  # deterministic key prevents duplication
+    noid_rows.clear()
+    n3 = await noid_repo.sync_connector(ORG_A, "google_ads", period="last_30d", now=now)
+    assert n3["removed_count"] == 1  # empty re-sync removes disappeared lead before marking verified zero
+    zero_after_remove = await noid_repo.get_summary(ORG_A, period="last_30d", now=now)
+    assert zero_after_remove["kpis"]["data_state"] == "verified"
+    assert zero_after_remove["kpis"]["total_leads"] == 0
+
     # Rebinding google_ads to a different external account purges old account's leads & clears coverage!
     await live_repo.upsert_connector_binding(
         ORG_A,
