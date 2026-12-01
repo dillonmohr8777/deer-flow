@@ -31,7 +31,18 @@ DEFAULT_SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 REPORTS_WORKSPACE_CONNECTORS_ENV = "REPORTS_WORKSPACE_CONNECTORS"
 MAX_WHATCONVERTS_PAGES = 40
 DEFAULT_SHEETS_RANGE = "Leads!A:J"
-_BOUNDED_A1_RANGE_RE = re.compile(r"^(?:[^!]+!)?[A-Za-z]*(\d+):[A-Za-z]*(\d+)$")
+
+
+def _is_unbounded_sheet_range(sheet_range: str) -> bool:
+    """Allow only unbounded column ranges (e.g. 'Leads!A:J') or bare sheet names (no row bounds)."""
+    cleaned = (sheet_range or "").strip()
+    if not cleaned:
+        return False
+    cell_part = cleaned.rsplit("!", 1)[-1].strip()
+    if ":" not in cell_part:
+        return "!" not in cleaned and not re.search(r"\d", cell_part)
+    left, right = [p.strip() for p in cell_part.split(":", 1)]
+    return bool(re.fullmatch(r"[A-Za-z]+", left) and re.fullmatch(r"[A-Za-z]+", right))
 
 
 def validate_credential_ref_name(raw: str | None) -> str | None:
@@ -381,10 +392,10 @@ def make_google_sheets_fetcher(
             sheet_id, sheet_range = raw_ref, DEFAULT_SHEETS_RANGE
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", sheet_id):
             raise RuntimeError("Google Sheets external_account_ref spreadsheet ID is invalid")
-        if _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range) is not None:
+        if not _is_unbounded_sheet_range(sheet_range):
             raise RuntimeError(
-                f"Google Sheets range '{sheet_range}' has an explicit row bound; "
-                "use an unbounded range such as 'Leads!A:J' to prevent truncated syncs."
+                f"Google Sheets range '{sheet_range}' must be an unbounded column range (e.g. 'Leads!A:J') "
+                "to prevent truncated syncs."
             )
 
         base = _validate_https_base(source.get("GOOGLE_SHEETS_API_BASE") or DEFAULT_SHEETS_API_BASE, "GOOGLE_SHEETS_API_BASE")

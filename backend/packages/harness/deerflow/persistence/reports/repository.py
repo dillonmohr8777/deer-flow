@@ -9,7 +9,7 @@ import weakref
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.reports.model import (
@@ -145,7 +145,11 @@ class ReportsRepository:
         self._schema_lock = asyncio.Lock()
 
     async def ensure_tables(self) -> None:
-        """Idempotently create workspace Reports & Leads tables once per engine."""
+        """Idempotently create workspace Reports & Leads tables once per engine.
+
+        Serializes first-time schema creation across multi-worker PostgreSQL processes
+        using a transaction-scoped advisory lock so concurrent workers never race on DDL.
+        """
         bind = self.session_factory.kw.get("bind")
         if bind is not None and bind in self._initialized_binds:
             return
@@ -154,11 +158,15 @@ class ReportsRepository:
                 return
             if bind is not None:
                 async with bind.begin() as conn:
+                    if conn.dialect.name == "postgresql":
+                        await conn.execute(text("SELECT pg_advisory_xact_lock(742910384)"))
                     await conn.run_sync(ReportsBase.metadata.create_all)
                 self._initialized_binds.add(bind)
                 return
             async with self.session_factory() as session:
                 conn = await session.connection()
+                if conn.dialect.name == "postgresql":
+                    await conn.execute(text("SELECT pg_advisory_xact_lock(742910384)"))
                 await conn.run_sync(ReportsBase.metadata.create_all)
                 await session.commit()
 

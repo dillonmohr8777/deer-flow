@@ -1279,6 +1279,32 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert trunc_sh.status == "unavailable"
     assert "truncated" in trunc_sh.detail
 
+    # One-sided bounded range ('Leads!A:J100') is ALSO rejected upfront!
+    one_sided_auth = json.dumps(
+        {ORG_S: {"google_sheets": {"external_account_ref": "syntheticSheetId12345!Leads!A:J100", "credential_ref": "SH_ENV"}}}
+    )
+    one_sided_conn = GoogleSheetsReadConnector(
+        live_fetcher=make_google_sheets_fetcher(
+            env={"SH_ENV": "synth-bearer", "REPORTS_WORKSPACE_CONNECTORS": one_sided_auth},
+            transport=httpx.MockTransport(_sheets_handler),
+        )
+    )
+    one_sided_res = await one_sided_conn.fetch_leads(
+        ORG_S,
+        ConnectorBindingContext(
+            workspace_id=ORG_S,
+            connector_key="google_sheets",
+            status="pending",
+            external_account_ref="syntheticSheetId12345!Leads!A:J100",
+            credential_ref="SH_ENV",
+        ),
+        now - timedelta(days=30),
+        now,
+        now=now,
+    )
+    assert one_sided_res.records is None and one_sided_res.status == "unavailable"
+    assert "truncated" in one_sided_res.detail
+
     # 3. Persisted canonical_lead_id prevents collapsing two distinct leads with identical name/type/date across connectors!
     async def _canon_wc(_w, _b, _s, _e):
         return [
