@@ -6051,3 +6051,28 @@ async def test_owned_child_cancel_before_entry_fences_late_coroutine(classes, ba
         actual_execution.assert_not_awaited()
     finally:
         module.cleanup_background_task(execution_id)
+
+
+@pytest.mark.parametrize("allowed", [["parent"], []])
+def test_named_worker_respects_inherited_actor_model_policy(classes, allowed):
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    config = classes["SubagentConfig"](name="named", description="Synthetic", model="restricted")
+    app_config = SimpleNamespace(
+        models=[SimpleNamespace(name=name) for name in ("restricted", "parent")],
+        authorization=AuthorizationConfig(
+            enabled=True,
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"models": {"allow": allowed}}}},
+            ),
+        ),
+    )
+    kwargs = dict(config=config, tools=[], app_config=app_config, parent_model="parent", user_role="user", user_id="actor")
+    if allowed:
+        assert classes["SubagentExecutor"](**kwargs, expected_model_name="parent").model_name == "parent"
+        with pytest.raises(ValueError, match="permission changed"):
+            classes["SubagentExecutor"](**kwargs, expected_model_name="restricted")
+    else:
+        with pytest.raises(ValueError, match="No models are authorized"):
+            classes["SubagentExecutor"](**kwargs)
