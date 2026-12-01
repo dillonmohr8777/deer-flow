@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRightIcon,
   BarChart3Icon,
@@ -408,12 +408,19 @@ export function ControlPanelBody() {
     staleTime: 30_000,
   });
 
+  const queryClient = useQueryClient();
+  const canViewFireflies = Boolean(user) && !isClient;
   const firefliesQuery = useQuery({
-    queryKey: ["control-panel-fireflies", user?.id, selectedWorkspaceId],
+    queryKey: [
+      "control-panel-fireflies",
+      user?.id,
+      user?.system_role ?? null,
+      isClient ? "client" : "staff",
+      selectedWorkspaceId,
+    ],
     enabled:
-      Boolean(user) &&
+      canViewFireflies &&
       Boolean(selectedWorkspaceId) &&
-      !isClient &&
       !isStaticWebsiteOnly() &&
       !workspaceLoading,
     queryFn: ({ signal }) =>
@@ -421,6 +428,20 @@ export function ControlPanelBody() {
     retry: false,
     staleTime: 60_000,
   });
+
+  useEffect(() => {
+    if (!canViewFireflies) {
+      queryClient.removeQueries({ queryKey: ["control-panel-fireflies"] });
+    }
+  }, [canViewFireflies, queryClient]);
+
+  const firefliesData =
+    canViewFireflies &&
+    firefliesQuery.data?.workspace_id === selectedWorkspaceId
+      ? firefliesQuery.data
+      : undefined;
+  const firefliesLoading = canViewFireflies && firefliesQuery.isLoading;
+  const firefliesError = canViewFireflies && firefliesQuery.isError;
 
   const resolvedConnections = useMemo(() => {
     const pub = publishingQuery.data;
@@ -1237,26 +1258,25 @@ export function ControlPanelBody() {
                       Meetings &amp; Call Notes
                     </h2>
                   </div>
-                  {firefliesQuery.isLoading ? (
+                  {firefliesLoading ? (
                     <StatusTag tone="idle">Checking Fireflies...</StatusTag>
-                  ) : firefliesQuery.isError ||
-                    (firefliesQuery.data?.configured &&
-                      !firefliesQuery.data.reachable) ? (
+                  ) : firefliesError ||
+                    (firefliesData?.configured && !firefliesData.reachable) ? (
                     <StatusTag tone="attention">
                       Fireflies unavailable
                     </StatusTag>
-                  ) : firefliesQuery.data?.configured &&
-                    firefliesQuery.data.reachable &&
-                    firefliesQuery.data.workspace_bound ? (
+                  ) : firefliesData?.configured &&
+                    firefliesData.reachable &&
+                    firefliesData.workspace_bound ? (
                     <StatusTag
-                      tone={firefliesQuery.data.truncated ? "attention" : "ok"}
+                      tone={firefliesData.truncated ? "attention" : "ok"}
                     >
-                      {firefliesQuery.data.truncated
-                        ? `Fireflies (${firefliesQuery.data.meetings.length} shown, partial)`
-                        : `Fireflies (${firefliesQuery.data.meetings.length} synced)`}
+                      {firefliesData.truncated
+                        ? `Fireflies (${firefliesData.meetings.length} shown, partial)`
+                        : `Fireflies (${firefliesData.meetings.length} synced)`}
                     </StatusTag>
-                  ) : firefliesQuery.data?.configured &&
-                    !firefliesQuery.data.workspace_bound ? (
+                  ) : firefliesData?.configured &&
+                    !firefliesData.workspace_bound ? (
                     <StatusTag tone="attention">
                       Fireflies ready (bind workspace)
                     </StatusTag>
@@ -1264,21 +1284,21 @@ export function ControlPanelBody() {
                     <StatusTag tone="idle">Not connected</StatusTag>
                   )}
                 </div>
-                {firefliesQuery.data?.configured &&
-                firefliesQuery.data.reachable &&
-                firefliesQuery.data.workspace_bound &&
-                firefliesQuery.data.truncated ? (
+                {firefliesData?.configured &&
+                firefliesData.reachable &&
+                firefliesData.workspace_bound &&
+                firefliesData.truncated ? (
                   <p
                     role="status"
                     data-testid="fireflies-truncated-warning"
                     className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
                   >
-                    {firefliesQuery.data.error?.trim()
-                      ? firefliesQuery.data.error
+                    {firefliesData.error?.trim()
+                      ? firefliesData.error
                       : "Fireflies scan reached its pagination safety limit; older bound transcripts may not be shown."}
                   </p>
                 ) : null}
-                {firefliesQuery.isLoading ? (
+                {firefliesLoading ? (
                   <div
                     className={styles.emptySurface}
                     data-testid="meetings-loading-state"
@@ -1287,9 +1307,8 @@ export function ControlPanelBody() {
                       Checking Fireflies meeting sync...
                     </p>
                   </div>
-                ) : firefliesQuery.isError ||
-                  (firefliesQuery.data?.configured &&
-                    !firefliesQuery.data.reachable) ? (
+                ) : firefliesError ||
+                  (firefliesData?.configured && !firefliesData.reachable) ? (
                   <div
                     className={styles.emptySurface}
                     data-testid="meetings-unavailable-state"
@@ -1304,27 +1323,27 @@ export function ControlPanelBody() {
                           Fireflies sync unavailable
                         </p>
                         <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                          {firefliesQuery.isError
+                          {firefliesError
                             ? firefliesQuery.error instanceof Error &&
                               firefliesQuery.error.message.trim()
                               ? firefliesQuery.error.message
                               : "Could not reach Fireflies right now. Try refreshing in a moment."
-                            : firefliesQuery.data?.error?.trim()
-                              ? firefliesQuery.data.error
+                            : firefliesData?.error?.trim()
+                              ? firefliesData.error
                               : "Could not reach Fireflies right now. Try refreshing in a moment."}
                         </p>
                       </div>
                     </div>
                   </div>
-                ) : firefliesQuery.data?.configured &&
-                  firefliesQuery.data.reachable &&
-                  firefliesQuery.data.workspace_bound &&
-                  firefliesQuery.data.meetings.length > 0 ? (
+                ) : firefliesData?.configured &&
+                  firefliesData.reachable &&
+                  firefliesData.workspace_bound &&
+                  firefliesData.meetings.length > 0 ? (
                   <ul
                     className="mt-3 space-y-3"
                     data-testid="fireflies-meetings-list"
                   >
-                    {firefliesQuery.data.meetings.map((meeting) => (
+                    {firefliesData.meetings.map((meeting) => (
                       <li
                         key={meeting.id}
                         className="rounded-xl border border-border/70 bg-background/70 p-3 text-xs"
