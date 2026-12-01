@@ -215,17 +215,28 @@ def test_image_gen_default_model_quota_fail_closed_and_symlink_defense(tmp_path,
     rt_missing_state = SimpleNamespace(context={"user_id": "u1", "thread_id": "thread-missing-state"}, state={})
     assert _resolve_pinned_outputs_dir(rt_missing_state) is None
 
-    # Daybreak Pass 8 DB-002: group/world-writable canonical outputs directory is rejected before generation.
-    writable_out = get_paths().sandbox_outputs_dir("thread-writable-1", user_id="u1")
-    writable_out.mkdir(parents=True, exist_ok=True)
-    os.chmod(writable_out, 0o777)
-    rt_writable = SimpleNamespace(
-        context={"user_id": "u1", "thread_id": "thread-writable-1"},
-        state={"thread_data": {"outputs_path": str(writable_out)}},
+    # Daybreak Pass 8 DB-002 + Paths.ensure_thread_dirs compatibility:
+    # A group/world-writable ANCESTOR below base_dir is rejected, while the leaf
+    # outputs dir (which Paths.ensure_thread_dirs creates as 0o777 for AIO sandbox UIDs) is permitted when owner-owned.
+    writable_anc_out = get_paths().sandbox_outputs_dir("thread-writable-anc", user_id="u1")
+    writable_anc_out.mkdir(parents=True, exist_ok=True)
+    os.chmod(writable_anc_out.parent, 0o777)
+    rt_writable_anc = SimpleNamespace(
+        context={"user_id": "u1", "thread_id": "thread-writable-anc"},
+        state={"thread_data": {"outputs_path": str(writable_anc_out)}},
     )
-    assert _resolve_pinned_outputs_dir(rt_writable) is None
-    with pytest.raises(OSError):
-        _write_unique_png(writable_out, "test.png", b"\x89PNG\r\n\x1a\n")
+    assert _resolve_pinned_outputs_dir(rt_writable_anc) is None
+
+    sandbox_leaf_out = get_paths().sandbox_outputs_dir("thread-sandbox-leaf", user_id="u1")
+    sandbox_leaf_out.mkdir(parents=True, exist_ok=True)
+    os.chmod(sandbox_leaf_out, 0o777)
+    rt_sandbox_leaf = SimpleNamespace(
+        context={"user_id": "u1", "thread_id": "thread-sandbox-leaf"},
+        state={"thread_data": {"outputs_path": str(sandbox_leaf_out)}},
+    )
+    resolved = _resolve_pinned_outputs_dir(rt_sandbox_leaf)
+    assert resolved is not None
+    os.close(resolved[1])
 
 
 def test_paid_admission_rejects_insecure_dir_and_symlink_ledger(tmp_path):

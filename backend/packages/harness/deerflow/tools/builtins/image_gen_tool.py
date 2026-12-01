@@ -299,8 +299,10 @@ async def _refund_quota_durable(scope_key: str, day: str, env: Mapping[str, str]
 def _open_pinned_outputs_dir(base_root: Path, target_dir: Path) -> int:
     """Walk every path component below ``base_root`` with O_DIRECTORY | O_NOFOLLOW (Daybreak DB-003).
 
-    Creates missing intermediate directories with mode 0700 and refuses any symlink
-    or group/world-writable/untrusted directory at ``base_root`` or any component below it.
+    Refuses any symlink at ``base_root`` or any component below it, refuses group/world-writable
+    ancestor directories above the leaf, and verifies UID ownership on every component.
+    The leaf ``outputs`` directory itself may be ``0o777`` because ``Paths.ensure_thread_dirs``
+    intentionally creates thread sandbox output folders with ``0o777`` for container UIDs.
     """
     base_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     rel = target_dir.relative_to(base_root)
@@ -311,7 +313,8 @@ def _open_pinned_outputs_dir(base_root: Path, target_dir: Path) -> int:
         st_base = os.fstat(cur_fd)
         if not stat.S_ISDIR(st_base.st_mode) or (st_base.st_mode & 0o022) != 0 or st_base.st_uid not in (0, euid):
             raise OSError("Insecure outputs base directory")
-        for part in rel.parts:
+        last_idx = len(rel.parts) - 1
+        for idx, part in enumerate(rel.parts):
             if part in {"", ".", ".."}:
                 raise OSError("Invalid outputs path segment")
             try:
@@ -322,8 +325,11 @@ def _open_pinned_outputs_dir(base_root: Path, target_dir: Path) -> int:
             os.close(cur_fd)
             cur_fd = next_fd
             st = os.fstat(cur_fd)
-            if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid != euid:
+            is_leaf = idx == last_idx
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
                 raise OSError("Insecure outputs path component")
+            if not is_leaf and (st.st_mode & 0o022) != 0:
+                raise OSError("Insecure outputs ancestor directory")
         return cur_fd
     except Exception:
         os.close(cur_fd)
@@ -339,7 +345,7 @@ def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes, *, dir_fd
     pinned_fd = os.open(out_dir, dir_flags) if dir_fd is None else dir_fd
     try:
         st = os.fstat(pinned_fd)
-        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid != os.geteuid():
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
             raise OSError("Insecure outputs directory")
         candidates = [safe_name, *(f"{stem}-{idx}.png" for idx in range(2, 50))]
         for cand in candidates:
@@ -372,6 +378,10 @@ def _resolve_pinned_outputs_dir(runtime: Runtime) -> tuple[Path, int] | None:
         return None
     ctx = getattr(runtime, "context", None)
     thread_id = ctx.get("thread_id") if isinstance(ctx, Mapping) else None
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        cfg = getattr(runtime, "config", None)
+        configurable = cfg.get("configurable") if isinstance(cfg, Mapping) else None
+        thread_id = configurable.get("thread_id") if isinstance(configurable, Mapping) else None
     if not isinstance(thread_id, str) or not thread_id.strip():
         return None
     paths = get_paths()
