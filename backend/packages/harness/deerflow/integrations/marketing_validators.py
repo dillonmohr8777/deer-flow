@@ -30,7 +30,13 @@ def is_allowed_preview_branch(branch: str) -> bool:
     return norm == PREVIEW_BRANCH_DEFAULT or norm.startswith(PREVIEW_BRANCH_PREFIX)
 
 
-def validate_https_url(raw: str, label: str, *, allow_loopback: bool = False) -> str:
+def validate_https_url(
+    raw: str,
+    label: str,
+    *,
+    allow_loopback: bool = False,
+    allow_query_or_fragment: bool = False,
+) -> str:
     cleaned = (raw or "").strip()
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"https", "http"} or not parsed.netloc:
@@ -41,6 +47,8 @@ def validate_https_url(raw: str, label: str, *, allow_loopback: bool = False) ->
             raise InvalidPayloadError(f"{label} must use https")
     if parsed.username or parsed.password:
         raise InvalidPayloadError(f"{label} must not contain embedded credentials")
+    if not allow_query_or_fragment and (parsed.params or parsed.query or parsed.fragment):
+        raise InvalidPayloadError(f"{label} must not contain query parameters or fragments")
     return cleaned.rstrip("/")
 
 

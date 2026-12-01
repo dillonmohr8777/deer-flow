@@ -418,6 +418,10 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     # 3. WordPress draft adapter: refuses live publish status, creates draft cleanly.
     with pytest.raises(InvalidPayloadError, match="never auto-publish"):
         validate_wordpress_draft_payload("https://acme.example.com", {"title": "Post", "content": "<p>Body</p>", "status": "publish"})
+    with pytest.raises(InvalidPayloadError, match="query parameters or fragments"):
+        validate_wordpress_draft_payload("https://acme.example.com/?p=1", {"title": "Post", "content": "<p>Body</p>"})
+    with pytest.raises(InvalidPayloadError, match="query parameters or fragments"):
+        validate_wordpress_draft_payload("https://acme.example.com/#top", {"title": "Post", "content": "<p>Body</p>"})
 
     def _wp_ok(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())
