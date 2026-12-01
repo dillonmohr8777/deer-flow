@@ -20,6 +20,14 @@ from app.gateway.gbp_publish_adapter import (
     GbpPostPublishAdapter,
     GbpReviewReplyAdapter,
 )
+from app.gateway.marketing_publish_adapters import (
+    SITE_PREVIEW_ACTION_TYPE,
+    WORDPRESS_DRAFT_ACTION_TYPE,
+    EmailPublishAdapter,
+    GoogleAdsDraftAdapter,
+    SitePreviewDeployAdapter,
+    WordPressDraftAdapter,
+)
 from deerflow.approvals import ActionAdapter, AdapterOutcome
 
 logger = logging.getLogger(__name__)
@@ -69,8 +77,8 @@ class ReadyToSendStub:
 
 ADAPTERS: dict[str, ActionAdapter] = {
     "slack_message": SlackAdapter(),
-    "email": ReadyToSendStub("Approved. Gmail sending is not wired yet; send this manually."),
-    "ad_change": ReadyToSendStub("Approved. Ad changes are never applied automatically; apply this manually."),
+    "email": EmailPublishAdapter(),
+    "ad_change": GoogleAdsDraftAdapter(),
     "other": ReadyToSendStub("Approved. No executor exists for this type; handle it manually."),
 }
 
@@ -87,6 +95,8 @@ register_adapter("composio_tool_call", ComposioAdapter())
 register_adapter(BUFFER_POST_ACTION_TYPE, BufferPublishAdapter())
 register_adapter(GBP_POST_ACTION_TYPE, GbpPostPublishAdapter())
 register_adapter(GBP_REVIEW_REPLY_ACTION_TYPE, GbpReviewReplyAdapter())
+register_adapter(SITE_PREVIEW_ACTION_TYPE, SitePreviewDeployAdapter())
+register_adapter(WORDPRESS_DRAFT_ACTION_TYPE, WordPressDraftAdapter())
 
 
 async def execute_approved(action: dict[str, Any]) -> AdapterOutcome:

@@ -42,9 +42,14 @@ from deerflow.tools.types import Runtime
 
 
 def publishing_integrations_configured(env: dict[str, str] | os._Environ[str] | None = None) -> bool:
-    """Return True when Buffer or GBP integration credentials are configured in the environment."""
+    """Return True when Buffer, GBP, Fireflies, or image generation credentials are configured."""
     source = os.environ if env is None else env
-    return bool((source.get(BUFFER_API_KEY_ENV) or "").strip() or (source.get(GBP_OAUTH_CLIENT_ID_ENV) or "").strip())
+    return bool(
+        (source.get(BUFFER_API_KEY_ENV) or "").strip()
+        or (source.get(GBP_OAUTH_CLIENT_ID_ENV) or "").strip()
+        or (source.get("FIREFLIES_API_KEY") or "").strip()
+        or (source.get("OPENAI_IMAGE_API_KEY") or "").strip()
+    )
 
 
 def _active_workspace_id() -> str:
@@ -366,10 +371,117 @@ async def gbp_get_performance(runtime: Runtime, location_name: str = "", days: i
     return json.dumps({"ok": True, "provider": "gbp", **metrics})
 
 
+async def _is_client_caller(runtime: Runtime, ws_id: str) -> bool:
+    """Return True if the caller is a client contact or non-client status cannot be verified (fail closed)."""
+    from deerflow.runtime.user_context import get_current_user, get_storage_context
+
+    current = get_current_user()
+    if getattr(current, "system_role", None) == "client":
+        return True
+    storage_ctx = get_storage_context()
+    if storage_ctx is not None and storage_ctx.role == "client_contact":
+        return True
+    context = runtime.context if isinstance(getattr(runtime, "context", None), dict) else {}
+    if context.get("system_role") == "client" or context.get("organization_role") == "client_contact":
+        return True
+
+    actor_uid = (
+        (storage_ctx.actor_user_id if storage_ctx is not None and storage_ctx.actor_user_id else "")
+        or (str(current.id) if current is not None and getattr(current, "id", None) else "")
+        or str(context.get("actor_user_id") or context.get("user_id") or "")
+    ).strip()
+    if not actor_uid or not ws_id:
+        return True
+
+    try:
+        from sqlalchemy import select
+
+        from deerflow.persistence.clients.model import ClientAssignmentRow
+        from deerflow.persistence.engine import get_session_factory
+
+        factory = get_session_factory()
+        if factory is None:
+            # Fail closed when assignment DB is unavailable so client contacts cannot bypass authorization.
+            return True
+        async with factory() as session:
+            found = await session.scalar(
+                select(ClientAssignmentRow.client_id)
+                .where(
+                    ClientAssignmentRow.organization_id == ws_id,
+                    ClientAssignmentRow.user_id == actor_uid,
+                    ClientAssignmentRow.role == "client_contact",
+                )
+                .limit(1)
+            )
+            return found is not None
+    except Exception:
+        # Fail closed on any assignment-lookup failure.
+        return True
+
+
+@tool(parse_docstring=True)
+async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
+    """List recent Fireflies meeting recaps and action items scoped to the active workspace (read-only).
+
+    Args:
+        runtime: Tool execution runtime context.
+        limit: Maximum number of matching calls to return (1-20, default 8).
+    """
+    from deerflow.integrations.fireflies import FirefliesClient, FirefliesError, scrub_fireflies_secret
+
+    ws_id, auth_err = _require_authenticated_workspace(runtime)
+    if auth_err or not ws_id:
+        return auth_err or json.dumps({"ok": False, "error": "Workspace required."})
+    if await _is_client_caller(runtime, ws_id):
+        return json.dumps(
+            {
+                "ok": False,
+                "provider": "fireflies",
+                "error": "Workspace meeting sync is available to workspace members and staff only.",
+            }
+        )
+
+    env = os.environ
+    raw_cred = (env.get("FIREFLIES_API_KEY") or "").strip()
+    try:
+        client = FirefliesClient(env=env)
+        if not client.is_configured:
+            return json.dumps({"ok": False, "provider": "fireflies", "configured": False, "error": "FIREFLIES_API_KEY is not configured."})
+        bound, _binding, meetings = await client.list_workspace_meetings(ws_id, env=env, limit=max(1, min(20, int(limit))))
+    except FirefliesError as exc:
+        return json.dumps({"ok": False, "provider": "fireflies", "error": scrub_fireflies_secret(str(exc), raw_cred)})
+
+    if not bound:
+        return json.dumps(
+            {
+                "ok": True,
+                "provider": "fireflies",
+                "configured": True,
+                "workspace_bound": False,
+                "meetings": [],
+                "note": "Fireflies API is active, but this workspace has no FIREFLIES_WORKSPACE_BINDINGS entry yet.",
+            }
+        )
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "provider": "fireflies",
+        "configured": True,
+        "workspace_bound": True,
+        "truncated": client.last_scan_truncated,
+        "meetings": [m.to_dict() for m in meetings],
+    }
+    if client.last_scan_truncated:
+        out["warning"] = "Reached Fireflies pagination safety limit before exhausting older transcripts; results may be incomplete."
+    return json.dumps(out)
+
+
 PUBLISHING_READ_TOOL_NAMES: tuple[str, ...] = (
     "buffer_list_channels",
     "gbp_list_locations",
     "gbp_list_posts",
     "gbp_list_reviews",
     "gbp_get_performance",
+    "fireflies_list_meetings",
+    "generate_image",
 )

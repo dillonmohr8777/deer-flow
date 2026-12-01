@@ -23,10 +23,12 @@ from deerflow.tools.builtins import (
     buffer_list_channels,
     cancel_background_task,
     cancel_batch,
+    fireflies_list_meetings,
     gbp_get_performance,
     gbp_list_locations,
     gbp_list_posts,
     gbp_list_reviews,
+    generate_image,
     list_background_tasks,
     list_uploaded_files,
     present_file_tool,
@@ -48,10 +50,12 @@ BUILTIN_TOOLS = [
     propose_action,
     verify_claims_tool,
     buffer_list_channels,
+    fireflies_list_meetings,
     gbp_list_locations,
     gbp_list_posts,
     gbp_list_reviews,
     gbp_get_performance,
+    generate_image,
 ]
 
 SUBAGENT_TOOLS = [

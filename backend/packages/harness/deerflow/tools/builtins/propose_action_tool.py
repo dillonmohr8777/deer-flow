@@ -42,17 +42,20 @@ async def propose_action(
               offer_redeem_url?, offer_terms?, dry_run?};
               never put phone numbers, emails, or URLs in summary text)
             - gbp_review_reply (target = GBP review 'accounts/<id>/locations/<id>/reviews/<id>' from gbp_list_reviews, payload = {comment, dry_run?})
+            - site_preview_deploy (target = Cloudflare Pages project slug, payload = {html, page_path?, branch?: 'momo-preview', dry_run?})
+            - wordpress_draft (target = https://client-site.example, payload = {title, content, excerpt?, slug?, status?: 'draft'|'pending', dry_run?})
             - other, or an extension type such as deploy_report.
         title: One-line summary the reviewer sees in the inbox.
-        target: Where it goes: Slack channel id, email address, ad account/campaign, Buffer channel id, GBP location resource name, or GBP review resource name.
+        target: Where it goes: Slack channel id, email address, ad account/campaign, Buffer channel id, GBP location/review resource, Cloudflare Pages slug, or WordPress site URL.
         payload: The exact content to send or apply. The reviewer may edit it before approving.
     """
     user_id = resolve_runtime_user_id(runtime)
     if not user_id or user_id == DEFAULT_USER_ID:
         return "propose_action requires an authenticated owner."
-    # Ensure first-party publishing validators (buffer_post, gbp_post, gbp_review_reply) are registered.
+    # Ensure first-party publishing validators are registered.
     import deerflow.integrations.buffer  # noqa: F401
     import deerflow.integrations.gbp  # noqa: F401
+    import deerflow.integrations.marketing_validators  # noqa: F401
     from deerflow.approvals import InvalidPayloadError
     from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.persistence.engine import get_session_factory

@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRightIcon,
   BarChart3Icon,
@@ -143,6 +143,59 @@ async function fetchPublishingStatus(
     return null;
   }
   return data as PublishingStatusPayload;
+}
+
+type FirefliesMeetingPayload = {
+  id: string;
+  title: string;
+  date_iso: string | null;
+  duration_minutes: number | null;
+  transcript_url: string | null;
+  participants: string[];
+  short_summary: string;
+  action_items: string[];
+  keywords: string[];
+};
+
+type FirefliesMeetingsResponsePayload = {
+  workspace_id: string;
+  configured: boolean;
+  reachable: boolean;
+  workspace_bound: boolean;
+  truncated?: boolean;
+  keywords?: string[];
+  meetings: FirefliesMeetingPayload[];
+  error?: string | null;
+};
+
+async function fetchFirefliesMeetings(
+  expectedWorkspaceId: string | null,
+  signal?: AbortSignal,
+): Promise<FirefliesMeetingsResponsePayload> {
+  if (!expectedWorkspaceId) {
+    throw new Error("No active workspace selected.");
+  }
+  const res = await apiFetch(
+    `${getBackendBaseURL()}/api/meetings/fireflies?limit=8`,
+    {
+      signal,
+      cache: "no-store",
+      headers: { "X-Workspace-Id": expectedWorkspaceId },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Could not load Fireflies meetings (HTTP ${res.status}).`);
+  }
+  const data = (await res.json()) as Partial<FirefliesMeetingsResponsePayload>;
+  if (!data || typeof data !== "object" || !Array.isArray(data.meetings)) {
+    throw new Error("Fireflies meetings endpoint returned an invalid response.");
+  }
+  if (!data.workspace_id || data.workspace_id !== expectedWorkspaceId) {
+    throw new Error(
+      "Active workspace changed while loading Fireflies meetings.",
+    );
+  }
+  return data as FirefliesMeetingsResponsePayload;
 }
 
 // Backend /api/client-portal/threads accepts "all" | "pending" | "needs_approval" | "published".
@@ -354,6 +407,41 @@ export function ControlPanelBody() {
     retry: false,
     staleTime: 30_000,
   });
+
+  const queryClient = useQueryClient();
+  const canViewFireflies = Boolean(user) && !isClient;
+  const firefliesQuery = useQuery({
+    queryKey: [
+      "control-panel-fireflies",
+      user?.id,
+      user?.system_role ?? null,
+      isClient ? "client" : "staff",
+      selectedWorkspaceId,
+    ],
+    enabled:
+      canViewFireflies &&
+      Boolean(selectedWorkspaceId) &&
+      !isStaticWebsiteOnly() &&
+      !workspaceLoading,
+    queryFn: ({ signal }) =>
+      fetchFirefliesMeetings(selectedWorkspaceId, signal),
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (!canViewFireflies) {
+      queryClient.removeQueries({ queryKey: ["control-panel-fireflies"] });
+    }
+  }, [canViewFireflies, queryClient]);
+
+  const firefliesData =
+    canViewFireflies &&
+    firefliesQuery.data?.workspace_id === selectedWorkspaceId
+      ? firefliesQuery.data
+      : undefined;
+  const firefliesLoading = canViewFireflies && firefliesQuery.isLoading;
+  const firefliesError = canViewFireflies && firefliesQuery.isError;
 
   const resolvedConnections = useMemo(() => {
     const pub = publishingQuery.data;
@@ -1170,48 +1258,222 @@ export function ControlPanelBody() {
                       Meetings &amp; Call Notes
                     </h2>
                   </div>
-                  <StatusTag tone="idle">Not connected</StatusTag>
+                  {firefliesLoading ? (
+                    <StatusTag tone="idle">Checking Fireflies...</StatusTag>
+                  ) : firefliesError ||
+                    (firefliesData?.configured && !firefliesData.reachable) ? (
+                    <StatusTag tone="attention">
+                      Fireflies unavailable
+                    </StatusTag>
+                  ) : firefliesData?.configured &&
+                    firefliesData.reachable &&
+                    firefliesData.workspace_bound ? (
+                    <StatusTag
+                      tone={firefliesData.truncated ? "attention" : "ok"}
+                    >
+                      {firefliesData.truncated
+                        ? `Fireflies (${firefliesData.meetings.length} shown, partial)`
+                        : `Fireflies (${firefliesData.meetings.length} synced)`}
+                    </StatusTag>
+                  ) : firefliesData?.configured &&
+                    !firefliesData.workspace_bound ? (
+                    <StatusTag tone="attention">
+                      Fireflies ready (bind workspace)
+                    </StatusTag>
+                  ) : (
+                    <StatusTag tone="idle">Not connected</StatusTag>
+                  )}
                 </div>
-                <div
-                  className={styles.emptySurface}
-                  data-testid="meetings-empty-state"
-                >
-                  <div className="flex items-start gap-3">
-                    <FileTextIcon
-                      className="text-muted-foreground mt-0.5 size-5 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <div>
-                      <p className="text-sm font-semibold">
-                        Connect Fireflies or upload call notes
-                      </p>
-                      <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                        No meeting transcripts are connected yet. Paste or
-                        upload notes from your kickoff or weekly sync in Chat to
-                        generate a structured recap and owner action plan.
-                      </p>
-                      <div className="mt-3">
-                        <Button
-                          asChild
-                          size="sm"
-                          variant="outline"
-                          className={styles.brandActionBtn}
-                        >
-                          <Link
-                            href={buildChatPromptHref({
-                              isClient,
-                              agents,
-                              agentsLoading,
-                              prompt: MEETING_NOTES_PROMPT,
-                            })}
-                          >
-                            Upload or paste call notes in Chat
-                          </Link>
-                        </Button>
+                {firefliesData?.configured &&
+                firefliesData.reachable &&
+                firefliesData.workspace_bound &&
+                firefliesData.truncated ? (
+                  <p
+                    role="status"
+                    data-testid="fireflies-truncated-warning"
+                    className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    {firefliesData.error?.trim()
+                      ? firefliesData.error
+                      : "Fireflies scan reached its pagination safety limit; older bound transcripts may not be shown."}
+                  </p>
+                ) : null}
+                {firefliesLoading ? (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-loading-state"
+                  >
+                    <p className="text-muted-foreground text-xs">
+                      Checking Fireflies meeting sync...
+                    </p>
+                  </div>
+                ) : firefliesError ||
+                  (firefliesData?.configured && !firefliesData.reachable) ? (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-unavailable-state"
+                  >
+                    <div className="flex items-start gap-3">
+                      <FileTextIcon
+                        className="text-muted-foreground mt-0.5 size-5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="text-sm font-semibold">
+                          Fireflies sync unavailable
+                        </p>
+                        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                          {firefliesError
+                            ? firefliesQuery.error instanceof Error &&
+                              firefliesQuery.error.message.trim()
+                              ? firefliesQuery.error.message
+                              : "Could not reach Fireflies right now. Try refreshing in a moment."
+                            : firefliesData?.error?.trim()
+                              ? firefliesData.error
+                              : "Could not reach Fireflies right now. Try refreshing in a moment."}
+                        </p>
                       </div>
                     </div>
                   </div>
-                </div>
+                ) : firefliesData?.configured &&
+                  firefliesData.reachable &&
+                  firefliesData.workspace_bound &&
+                  firefliesData.meetings.length > 0 ? (
+                  <ul
+                    className="mt-3 space-y-3"
+                    data-testid="fireflies-meetings-list"
+                  >
+                    {firefliesData.meetings.map((meeting) => (
+                      <li
+                        key={meeting.id}
+                        className="rounded-xl border border-border/70 bg-background/70 p-3 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-semibold">
+                              {meeting.title}
+                            </p>
+                            <p className="text-muted-foreground mt-0.5">
+                              {meeting.date_iso
+                                ? new Date(
+                                    meeting.date_iso,
+                                  ).toLocaleDateString()
+                                : "Recent call"}
+                              {meeting.duration_minutes
+                                ? ` · ${meeting.duration_minutes} min`
+                                : ""}
+                            </p>
+                          </div>
+                          {meeting.transcript_url ? (
+                            <a
+                              href={meeting.transcript_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs font-medium underline"
+                            >
+                              Transcript
+                            </a>
+                          ) : null}
+                        </div>
+                        {meeting.short_summary ? (
+                          <p className="text-muted-foreground mt-2 leading-relaxed">
+                            {meeting.short_summary}
+                          </p>
+                        ) : null}
+                        {meeting.action_items.length > 0 ? (
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+                            <span className="text-muted-foreground">
+                              {meeting.action_items.length} action item
+                              {meeting.action_items.length === 1 ? "" : "s"}{" "}
+                              extracted
+                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!scopeReady}
+                              onClick={() => {
+                                if (!scopeKey) {
+                                  return;
+                                }
+                                setActionItems((prev) => {
+                                  const existing = new Set(
+                                    prev.map((item) =>
+                                      item.text.trim().toLowerCase(),
+                                    ),
+                                  );
+                                  const additions: LocalActionItem[] = [];
+                                  for (const rawItem of meeting.action_items) {
+                                    const key = rawItem.trim().toLowerCase();
+                                    if (!key || existing.has(key)) {
+                                      continue;
+                                    }
+                                    existing.add(key);
+                                    additions.push({
+                                      id: `ff-${meeting.id}-${additions.length}-${Date.now()}`,
+                                      text: rawItem.trim(),
+                                      done: false,
+                                      createdAt: new Date().toISOString(),
+                                    });
+                                  }
+                                  if (additions.length === 0) {
+                                    return prev;
+                                  }
+                                  const next = [...additions, ...prev];
+                                  writeActionItems(scopeKey, next);
+                                  return next;
+                                });
+                              }}
+                            >
+                              Import action items
+                            </Button>
+                          </div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-empty-state"
+                  >
+                    <div className="flex items-start gap-3">
+                      <FileTextIcon
+                        className="text-muted-foreground mt-0.5 size-5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="text-sm font-semibold">
+                          Connect Fireflies or upload call notes
+                        </p>
+                        <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
+                          No meeting transcripts are connected yet. Paste or
+                          upload notes from your kickoff or weekly sync in Chat
+                          to generate a structured recap and owner action plan.
+                        </p>
+                        <div className="mt-3">
+                          <Button
+                            asChild
+                            size="sm"
+                            variant="outline"
+                            className={styles.brandActionBtn}
+                          >
+                            <Link
+                              href={buildChatPromptHref({
+                                isClient,
+                                agents,
+                                agentsLoading,
+                                prompt: MEETING_NOTES_PROMPT,
+                              })}
+                            >
+                              Upload or paste call notes in Chat
+                            </Link>
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className={styles.sheetCard}>
