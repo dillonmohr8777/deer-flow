@@ -1432,3 +1432,52 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     ooo_sum = await ooo_repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(seconds=10))
     assert ooo_sum["kpis"]["data_state"] == "verified"
     assert ooo_sum["kpis"]["total_leads"] == 1
+
+    # 7. list_leads deduplicates shared canonical_lead_id to match KPI total_leads, and sync_connector
+    # quarantines out-of-window occurred_at records instead of persisting them!
+    await canon_repo.record_lead(
+        ORG_S,
+        lead_name="Shared Lead Dup",
+        lead_type="call",
+        channel="whatconverts",
+        source_connector="whatconverts",
+        external_lead_id="dup-wc",
+        canonical_lead_id="shared-list-id",
+        match_status="matched",
+        occurred_at=now - timedelta(days=2),
+    )
+    await canon_repo.record_lead(
+        ORG_S,
+        lead_name="Shared Lead Dup",
+        lead_type="call",
+        channel="google_sheets",
+        source_connector="google_sheets",
+        external_lead_id="dup-sh",
+        canonical_lead_id="shared-list-id",
+        match_status="pending_verification",
+        occurred_at=now - timedelta(days=2),
+    )
+    dedup_leads, dedup_total = await canon_repo.list_leads(ORG_S, period="last_30d", now=now)
+    dedup_sum = await canon_repo.get_summary(ORG_S, period="last_30d", now=now)
+    assert dedup_total == dedup_sum["kpis"]["total_leads"] == 3
+    assert len(dedup_leads) == 3
+
+    async def _out_of_window_fetcher(_w, _b, _s, _e):
+        return [
+            {
+                "lead_name": "Too Old Lead",
+                "lead_type": "form",
+                "channel": "whatconverts",
+                "external_lead_id": "old-oob-1",
+                "occurred_at": now - timedelta(days=90),
+            }
+        ]
+
+    oob_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(adapters=(WhatConvertsReadConnector(live_fetcher=_out_of_window_fetcher),)),
+    )
+    oob_res = await oob_repo.sync_connector(ORG_B, "whatconverts", period="last_7d", now=now)
+    assert oob_res["ingested_count"] == 0
+    assert oob_res["quarantined_count"] == 1
+    assert oob_res["coverage_complete"] is False

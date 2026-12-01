@@ -9,7 +9,7 @@ import weakref
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.reports.model import (
@@ -43,6 +43,7 @@ from deerflow.reports.schema import (
     ReportingPeriod,
     ReviewDocStatus,
     aggregate_lead_kpis,
+    canonical_lead_identity,
     deduplicate_verified_leads,
     resolve_period_window,
     validate_google_doc_url,
@@ -388,9 +389,29 @@ class ReportsRepository:
         if channel is not None and channel.strip():
             filters.append(ReportLeadRecordRow.channel == channel.strip())
         async with self.session_factory() as session:
-            total = int((await session.scalar(select(func.count()).select_from(ReportLeadRecordRow).where(*filters))) or 0)
-            rows = (await session.scalars(select(ReportLeadRecordRow).where(*filters).order_by(ReportLeadRecordRow.occurred_at.desc(), ReportLeadRecordRow.id.desc()).offset(offset).limit(limit))).all()
-        return [_lead_to_dict(row) for row in rows], total
+            rows = (
+                await session.scalars(
+                    select(ReportLeadRecordRow)
+                    .where(*filters)
+                    .order_by(ReportLeadRecordRow.occurred_at.desc(), ReportLeadRecordRow.id.desc())
+                )
+            ).all()
+
+        # Deduplicate rows sharing an explicit canonical_lead_id so list totals match KPI totals.
+        deduped_by_key: dict[str, dict[str, Any]] = {}
+        ordered_keys: list[str] = []
+        for idx, row in enumerate(rows):
+            rec = _lead_to_dict(row)
+            key = canonical_lead_identity(rec, fallback_index=idx)
+            existing = deduped_by_key.get(key)
+            if existing is None:
+                deduped_by_key[key] = rec
+                ordered_keys.append(key)
+            elif existing["match_status"] != "matched" and rec["match_status"] == "matched":
+                deduped_by_key[key] = rec
+        deduped = [deduped_by_key[k] for k in ordered_keys]
+        total = len(deduped)
+        return deduped[offset : offset + limit], total
 
     async def get_summary(
         self,
@@ -627,8 +648,8 @@ class ReportsRepository:
                         occurred_at = _utc_dt(datetime.fromisoformat(raw_occurred.strip().replace("Z", "+00:00")))
                     except ValueError:
                         occurred_at = None
-                if occurred_at is None:
-                    # Never fabricate an event date from sync time; quarantine undated records.
+                if occurred_at is None or occurred_at < start_at or occurred_at > end_at:
+                    # Never fabricate dates or persist records outside the requested sync window.
                     quarantined += 1
                     continue
 
