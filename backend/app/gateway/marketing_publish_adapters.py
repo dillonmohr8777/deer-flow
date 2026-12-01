@@ -616,13 +616,13 @@ class WordPressDraftAdapter:
         valid_id = (isinstance(post_id, int) and not isinstance(post_id, bool) and post_id > 0) or (
             isinstance(post_id, str) and bool(post_id.strip())
         )
-        if not valid_id or (returned_status and returned_status not in {"draft", "pending"}):
+        if not valid_id or returned_status not in {"draft", "pending"}:
             return AdapterOutcome(
                 "approved",
-                {**base_receipt, "state": "outcome_unknown", "http_status": resp.status_code},
-                error="WordPress response did not confirm a draft/pending post ID; verify WordPress before retrying",
+                {**base_receipt, "state": "outcome_unknown", "http_status": resp.status_code, "returned_status": returned_status or None},
+                error="WordPress response did not confirm a draft or pending post status; verify WordPress before retrying",
             )
-        return AdapterOutcome("executed", {**base_receipt, "state": "draft_created", "post_id": post_id, "post_url": post_link, "http_status": resp.status_code})
+        return AdapterOutcome("executed", {**base_receipt, "state": "draft_created", "post_id": post_id, "post_url": post_link, "post_status": returned_status, "http_status": resp.status_code})
 
 
 # --- 4. Google Ads Paused Draft Adapter ---

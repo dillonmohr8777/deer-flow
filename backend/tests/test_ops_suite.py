@@ -426,7 +426,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     def _wp_ok(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())
         assert body["status"] == "draft"
-        return httpx.Response(201, json={"id": 42, "link": "https://acme.example.com/?p=42"})
+        return httpx.Response(201, json={"id": 42, "status": "draft", "link": "https://acme.example.com/?p=42"})
 
     wp_env = {
         "WP_DRY_RUN": "false",
@@ -437,6 +437,14 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     )
     assert wp_res.status == "executed"
     assert wp_res.detail["post_id"] == 42
+
+    # Missing or non-draft WordPress status MUST be treated as outcome_unknown (never draft_created).
+    wp_no_status = await WordPressDraftAdapter(
+        env_getter=lambda: wp_env,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(201, json={"id": 43, "link": "https://acme.example.com/?p=43"})),
+    ).execute({"id": "w2", "organization_id": "ws_alpha", "target": "https://acme.example.com", "payload": {"title": "Spring guide", "content": "<p>Tips</p>"}})
+    assert wp_no_status.status == "approved"
+    assert wp_no_status.detail["state"] == "outcome_unknown"
 
     # 4. Google Ads draft adapter: enforces PAUSED status, 30-char headlines, budget cap, and workspace binding.
     ads_env = {"GOOGLE_ADS_WORKSPACE_CUSTOMERS": json.dumps({"ws_alpha": ["123-456-7890"]}), "GOOGLE_ADS_MAX_DAILY_BUDGET_USD": "100"}
