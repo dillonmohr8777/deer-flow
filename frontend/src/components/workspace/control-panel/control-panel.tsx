@@ -169,6 +169,7 @@ type FirefliesMeetingsResponsePayload = {
 };
 
 async function fetchFirefliesMeetings(
+  expectedWorkspaceId: string,
   signal?: AbortSignal,
 ): Promise<FirefliesMeetingsResponsePayload> {
   const res = await apiFetch(
@@ -176,6 +177,9 @@ async function fetchFirefliesMeetings(
     {
       signal,
       cache: "no-store",
+      headers: expectedWorkspaceId
+        ? { "X-Workspace-Id": expectedWorkspaceId }
+        : undefined,
     },
   );
   if (!res.ok) {
@@ -184,6 +188,14 @@ async function fetchFirefliesMeetings(
   const data = (await res.json()) as Partial<FirefliesMeetingsResponsePayload>;
   if (!data || typeof data !== "object" || !Array.isArray(data.meetings)) {
     throw new Error("Fireflies meetings endpoint returned an invalid response.");
+  }
+  if (
+    expectedWorkspaceId &&
+    (!data.workspace_id || data.workspace_id !== expectedWorkspaceId)
+  ) {
+    throw new Error(
+      "Active workspace changed while loading Fireflies meetings.",
+    );
   }
   return data as FirefliesMeetingsResponsePayload;
 }
@@ -401,8 +413,13 @@ export function ControlPanelBody() {
   const firefliesQuery = useQuery({
     queryKey: ["control-panel-fireflies", user?.id, selectedWorkspaceId],
     enabled:
-      Boolean(user) && !isClient && !isStaticWebsiteOnly() && !workspaceLoading,
-    queryFn: ({ signal }) => fetchFirefliesMeetings(signal),
+      Boolean(user) &&
+      Boolean(selectedWorkspaceId) &&
+      !isClient &&
+      !isStaticWebsiteOnly() &&
+      !workspaceLoading,
+    queryFn: ({ signal }) =>
+      fetchFirefliesMeetings(selectedWorkspaceId, signal),
     retry: false,
     staleTime: 60_000,
   });

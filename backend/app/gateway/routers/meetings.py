@@ -74,6 +74,9 @@ async def get_fireflies_meetings(
     ws_id = (resolve_organization_id() or "").strip()
     if not ws_id:
         raise HTTPException(400, "No active workspace selected")
+    expected_ws = (request.headers.get("X-Workspace-Id") or "").strip()
+    if expected_ws and expected_ws != ws_id:
+        raise HTTPException(409, "Active workspace changed; reload meetings")
 
     raw_cred = (os.environ.get("FIREFLIES_API_KEY") or "").strip()
     try:

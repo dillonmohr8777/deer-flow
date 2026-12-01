@@ -245,9 +245,10 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
         tok_u = set_current_user(SimpleNamespace(id="u-member", system_role="user"))
         tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-member", storage_user_id="s-1", organization_id="ws_alpha"))
         actor_holder["user"] = SimpleNamespace(id="u-member", system_role="user")
-        r = tc.get("/api/meetings/fireflies")
+        r = tc.get("/api/meetings/fireflies", headers={"X-Workspace-Id": "ws_alpha"})
         assert r.status_code == 200
         assert [m["id"] for m in r.json()["meetings"]] == ["ff-1", "ff-allow-old"]
+        assert tc.get("/api/meetings/fireflies", headers={"X-Workspace-Id": "ws_other"}).status_code == 409
 
         tool_out = json.loads(await fireflies_list_meetings.coroutine(runtime=rt_member, limit=5))
         assert tool_out["ok"] is True
