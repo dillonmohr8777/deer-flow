@@ -170,7 +170,7 @@ type FirefliesMeetingsResponsePayload = {
 
 async function fetchFirefliesMeetings(
   signal?: AbortSignal,
-): Promise<FirefliesMeetingsResponsePayload | null> {
+): Promise<FirefliesMeetingsResponsePayload> {
   const res = await apiFetch(
     `${getBackendBaseURL()}/api/meetings/fireflies?limit=8`,
     {
@@ -179,11 +179,11 @@ async function fetchFirefliesMeetings(
     },
   );
   if (!res.ok) {
-    return null;
+    throw new Error(`Could not load Fireflies meetings (HTTP ${res.status}).`);
   }
   const data = (await res.json()) as Partial<FirefliesMeetingsResponsePayload>;
   if (!data || typeof data !== "object" || !Array.isArray(data.meetings)) {
-    return null;
+    throw new Error("Fireflies meetings endpoint returned an invalid response.");
   }
   return data as FirefliesMeetingsResponsePayload;
 }
@@ -1222,8 +1222,11 @@ export function ControlPanelBody() {
                       Meetings &amp; Call Notes
                     </h2>
                   </div>
-                  {firefliesQuery.data?.configured &&
-                  !firefliesQuery.data.reachable ? (
+                  {firefliesQuery.isLoading ? (
+                    <StatusTag tone="idle">Checking Fireflies...</StatusTag>
+                  ) : firefliesQuery.isError ||
+                    (firefliesQuery.data?.configured &&
+                      !firefliesQuery.data.reachable) ? (
                     <StatusTag tone="attention">
                       Fireflies unavailable
                     </StatusTag>
@@ -1260,8 +1263,18 @@ export function ControlPanelBody() {
                       : "Fireflies scan reached its pagination safety limit; older bound transcripts may not be shown."}
                   </p>
                 ) : null}
-                {firefliesQuery.data?.configured &&
-                !firefliesQuery.data.reachable ? (
+                {firefliesQuery.isLoading ? (
+                  <div
+                    className={styles.emptySurface}
+                    data-testid="meetings-loading-state"
+                  >
+                    <p className="text-muted-foreground text-xs">
+                      Checking Fireflies meeting sync...
+                    </p>
+                  </div>
+                ) : firefliesQuery.isError ||
+                  (firefliesQuery.data?.configured &&
+                    !firefliesQuery.data.reachable) ? (
                   <div
                     className={styles.emptySurface}
                     data-testid="meetings-unavailable-state"
@@ -1276,9 +1289,14 @@ export function ControlPanelBody() {
                           Fireflies sync unavailable
                         </p>
                         <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                          {firefliesQuery.data.error?.trim()
-                            ? firefliesQuery.data.error
-                            : "Could not reach Fireflies right now. Try refreshing in a moment."}
+                          {firefliesQuery.isError
+                            ? firefliesQuery.error instanceof Error &&
+                              firefliesQuery.error.message.trim()
+                              ? firefliesQuery.error.message
+                              : "Could not reach Fireflies right now. Try refreshing in a moment."
+                            : firefliesQuery.data?.error?.trim()
+                              ? firefliesQuery.data.error
+                              : "Could not reach Fireflies right now. Try refreshing in a moment."}
                         </p>
                       </div>
                     </div>

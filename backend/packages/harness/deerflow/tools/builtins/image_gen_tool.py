@@ -141,10 +141,13 @@ def _reserve_quota_file(quota_file: Path, scope_key: str, day: str, limit: int) 
             if quota_file.exists():
                 try:
                     loaded = json.loads(quota_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        data = loaded
                 except Exception:
-                    data = {}
+                    # Fail closed when an existing quota ledger is unreadable or corrupted
+                    # so damaged state can never reset daily cost limits.
+                    return False, limit
+                if not isinstance(loaded, dict):
+                    return False, limit
+                data = loaded
             # Evict stale days
             day_bucket = data.get(day)
             if not isinstance(day_bucket, dict):
