@@ -701,16 +701,20 @@ class GoogleAdsDraftAdapter:
             if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0 or budget > max_budget:
                 return AdapterOutcome("failed", {"provider": "google_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be between 1 and {max_budget:.2f}")
 
-        headlines = payload.get("headlines") or []
-        if isinstance(headlines, list):
+        headlines = payload.get("headlines")
+        if headlines is not None:
+            if not isinstance(headlines, list):
+                return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA headlines must be a list of strings (30 chars max each)")
             for h in headlines:
-                if not isinstance(h, str) or len(h.strip()) > 30:
-                    return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA headlines must be strings of 30 characters or fewer")
-        descriptions = payload.get("descriptions") or []
-        if isinstance(descriptions, list):
+                if not isinstance(h, str) or not h.strip() or len(h.strip()) > 30:
+                    return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA headlines must be non-empty strings of 30 characters or fewer")
+        descriptions = payload.get("descriptions")
+        if descriptions is not None:
+            if not isinstance(descriptions, list):
+                return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA descriptions must be a list of strings (90 chars max each)")
             for d in descriptions:
-                if not isinstance(d, str) or len(d.strip()) > 90:
-                    return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA descriptions must be strings of 90 characters or fewer")
+                if not isinstance(d, str) or not d.strip() or len(d.strip()) > 90:
+                    return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads RSA descriptions must be non-empty strings of 90 characters or fewer")
 
         receipt = {
             "provider": "google_ads",
