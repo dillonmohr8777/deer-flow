@@ -118,7 +118,18 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
                 "action_items": "- Finalize spring offer copy (05:10)",
                 "keywords": ["GBP", "Acme Demo"],
             },
-        }
+        },
+        {
+            "id": "ff-prefix-collision",
+            "title": "Different Series Sharing Prefix",
+            "date": 1796000000001,
+            "duration": 18.0,
+            "cal_id": "cal-series-alpha_other_20261124T210000Z",
+            "channels": [],
+            "transcript_url": "https://app.fireflies.ai/view/ff-prefix-collision",
+            "participants": ["other@example.com"],
+            "summary": {"short_summary": "Must NOT match cal-series-alpha."},
+        },
     ]
     direct_allowlisted = {
         "id": "ff-allow-old",

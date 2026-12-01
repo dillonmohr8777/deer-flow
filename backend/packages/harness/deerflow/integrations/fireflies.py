@@ -261,6 +261,9 @@ class FirefliesMeeting:
         }
 
 
+_CAL_INSTANCE_SUFFIX_RE = re.compile(r"^R?\d{8}(?:T\d{6}Z?)?$")
+
+
 def matches_workspace_binding(meeting: FirefliesMeeting, binding: WorkspaceFirefliesBinding) -> bool:
     """Return True ONLY when *meeting* matches an authoritative Fireflies workspace identifier."""
     if binding.is_empty:
@@ -273,7 +276,10 @@ def matches_workspace_binding(meeting: FirefliesMeeting, binding: WorkspaceFiref
     if meeting.cal_id and binding.calendar_series_ids:
         cal_val = meeting.cal_id.strip()
         for series_id in binding.calendar_series_ids:
-            if cal_val == series_id or cal_val.startswith(f"{series_id}_"):
+            if cal_val == series_id:
+                return True
+            prefix = f"{series_id}_"
+            if cal_val.startswith(prefix) and _CAL_INSTANCE_SUFFIX_RE.fullmatch(cal_val[len(prefix) :]):
                 return True
     return False
 
