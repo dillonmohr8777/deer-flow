@@ -169,17 +169,18 @@ type FirefliesMeetingsResponsePayload = {
 };
 
 async function fetchFirefliesMeetings(
-  expectedWorkspaceId: string,
+  expectedWorkspaceId: string | null,
   signal?: AbortSignal,
 ): Promise<FirefliesMeetingsResponsePayload> {
+  if (!expectedWorkspaceId) {
+    throw new Error("No active workspace selected.");
+  }
   const res = await apiFetch(
     `${getBackendBaseURL()}/api/meetings/fireflies?limit=8`,
     {
       signal,
       cache: "no-store",
-      headers: expectedWorkspaceId
-        ? { "X-Workspace-Id": expectedWorkspaceId }
-        : undefined,
+      headers: { "X-Workspace-Id": expectedWorkspaceId },
     },
   );
   if (!res.ok) {
@@ -189,10 +190,7 @@ async function fetchFirefliesMeetings(
   if (!data || typeof data !== "object" || !Array.isArray(data.meetings)) {
     throw new Error("Fireflies meetings endpoint returned an invalid response.");
   }
-  if (
-    expectedWorkspaceId &&
-    (!data.workspace_id || data.workspace_id !== expectedWorkspaceId)
-  ) {
+  if (!data.workspace_id || data.workspace_id !== expectedWorkspaceId) {
     throw new Error(
       "Active workspace changed while loading Fireflies meetings.",
     );
