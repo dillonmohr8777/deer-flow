@@ -175,8 +175,7 @@ def _parse_sync_timestamp(raw: Any) -> datetime | None:
 
 
 ROLLING_PERIODS: frozenset[ReportingPeriod] = frozenset({"last_7d", "last_30d", "this_month"})
-DEFAULT_ROLLING_FRESHNESS_HOURS = 48
-DEFAULT_ROLLING_START_TOLERANCE_HOURS = 1
+DEFAULT_ROLLING_FRESHNESS_MINUTES = 15
 
 
 def _has_verified_sync_for_period(
@@ -185,8 +184,7 @@ def _has_verified_sync_for_period(
     period_end: datetime | None,
     *,
     period_key: ReportingPeriod | None = None,
-    rolling_freshness_hours: int = DEFAULT_ROLLING_FRESHNESS_HOURS,
-    rolling_start_tolerance_hours: int = DEFAULT_ROLLING_START_TOLERANCE_HOURS,
+    rolling_freshness_minutes: int = DEFAULT_ROLLING_FRESHNESS_MINUTES,
 ) -> bool:
     if snap.get("status") not in ("connected", "stale"):
         return False
@@ -211,16 +209,17 @@ def _has_verified_sync_for_period(
             else None
         )
         if period_key in ROLLING_PERIODS:
-            end_tol = timedelta(hours=max(1, int(rolling_freshness_hours)))
-            start_tol = timedelta(hours=max(1, int(rolling_start_tolerance_hours)))
+            # Allow only a brief clock-skew/post-sync tolerance (15 min) for rolling periods;
+            # older syncs are never reported as verified for the current rolling window.
+            tol = timedelta(minutes=max(1, int(rolling_freshness_minutes)))
             if bound_start is not None:
-                if cov_start > bound_start + start_tol or cov_end < bound_start:
+                if cov_start > bound_start + tol or cov_end < bound_start:
                     return False
-            if bound_end is not None and cov_end < bound_end - end_tol:
+            if bound_end is not None and cov_end < bound_end - tol:
                 return False
             if bound_start is not None and bound_end is not None:
                 # Guarantee a shorter rolling sync (e.g. last_7d) can never satisfy a longer rolling window (e.g. last_30d).
-                if (cov_end - cov_start) < (bound_end - bound_start) - start_tol:
+                if (cov_end - cov_start) < (bound_end - bound_start) - tol:
                     return False
         else:
             if bound_start is not None and (cov_start > bound_start or cov_end < bound_start):

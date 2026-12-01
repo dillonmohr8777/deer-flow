@@ -1462,6 +1462,17 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert dedup_total == dedup_sum["kpis"]["total_leads"] == 3
     assert len(dedup_leads) == 3
 
+    # Match-status filter applies AFTER canonical dedup: 'shared-list-id' is matched overall, so pending filter omits it!
+    pending_filtered, pending_total = await canon_repo.list_leads(
+        ORG_S, period="last_30d", match_status="pending_verification", now=now
+    )
+    assert pending_total == 0 and pending_filtered == []
+
+    # Rolling window >15 min past synced coverage does NOT report a stale verified zero!
+    stale_rolling = await canon_repo.get_summary(ORG_S, period="last_30d", now=now + timedelta(hours=2))
+    assert stale_rolling["kpis"]["data_state"] == "pending"
+    assert stale_rolling["kpis"]["total_leads"] is None
+
     async def _out_of_window_fetcher(_w, _b, _s, _e):
         return [
             {
