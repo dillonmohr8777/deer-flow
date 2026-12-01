@@ -401,9 +401,9 @@ class FirefliesClient:
         clamped = max(1, min(DEFAULT_PAGE_SIZE, int(limit)))
         offset = max(0, int(skip))
         data = await self._graphql(_TRANSCRIPTS_QUERY, {"limit": clamped, "skip": offset})
-        raw_list = data.get("transcripts")
-        if not isinstance(raw_list, list):
-            return 0, []
+        if "transcripts" not in data or not isinstance(data["transcripts"], list):
+            raise FirefliesError("Fireflies API response missing 'transcripts' list")
+        raw_list = data["transcripts"]
         meetings: list[FirefliesMeeting] = []
         for item in raw_list:
             parsed = self._parse_meeting_item(item)

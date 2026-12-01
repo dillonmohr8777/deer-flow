@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -68,6 +69,18 @@ _ADS_CUSTOMER_RE = re.compile(r"^\d{3}-?\d{3}-?\d{4}$")
 _BEARER_SCRUB_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,}|Basic\s+[\w+/=]{6,}|re_[\w]{8,})", re.IGNORECASE)
 
 DEFAULT_MAX_ADS_DAILY_BUDGET_USD = 250.0
+_ALLOWED_ADS_DRAFT_OPERATIONS = frozenset({"draft_campaign", "draft_ad_group", "draft_rsa", "draft_keywords", "pause_campaign"})
+
+
+def _normalize_site_url_for_compare(raw_url: str) -> str:
+    """Normalize only scheme and hostname case while preserving case-sensitive URL paths."""
+    parsed = urlparse((raw_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    path = (parsed.path or "").rstrip("/")
+    return f"{parsed.scheme.lower()}://{host}{port}{path}"
 
 
 def _scrub(text: str, secrets: tuple[str, ...] = ()) -> str:
@@ -544,7 +557,7 @@ class WordPressDraftAdapter:
             "timestamp_utc": datetime.now(UTC).isoformat(),
         }
 
-        if not ws_id or not allowed_url or allowed_url.lower() != site_url.lower():
+        if not ws_id or not allowed_url or _normalize_site_url_for_compare(allowed_url) != _normalize_site_url_for_compare(site_url):
             if dry_run and not ws_sites:
                 return AdapterOutcome("approved", {**base_receipt, "state": "dry_run", "note": "Validated WordPress draft in dry-run mode. Bind WP_WORKSPACE_SITES to push drafts."})
             return AdapterOutcome(
@@ -651,7 +664,14 @@ class GoogleAdsDraftAdapter:
                 error=f"Google Ads customer {norm_cid!r} is not bound to workspace {ws_id or '<unset>'!r}",
             )
 
-        # Enforce Google Ads policy & spend safety invariants (always PAUSED!)
+        # Enforce Google Ads policy & spend safety invariants (always PAUSED draft operations!)
+        operation = str(payload.get("operation") or "draft_campaign").strip().lower()
+        if operation not in _ALLOWED_ADS_DRAFT_OPERATIONS:
+            return AdapterOutcome(
+                "failed",
+                {"provider": "google_ads", "state": "policy_violation", "action_id": action_id},
+                error=f"Unsupported Google Ads operation {operation!r}; only paused-draft operations ({sorted(_ALLOWED_ADS_DRAFT_OPERATIONS)}) are allowed",
+            )
         status_req = str(payload.get("status") or "PAUSED").strip().upper()
         if status_req != "PAUSED":
             return AdapterOutcome("failed", {"provider": "google_ads", "state": "policy_violation", "action_id": action_id}, error="Google Ads drafts must remain PAUSED; MomoBot never enables live ad spend automatically")
