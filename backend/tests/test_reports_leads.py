@@ -1369,10 +1369,11 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     retained, retained_total = await repo.list_leads(ORG_B, period="last_30d", now=now + timedelta(minutes=5))
     assert retained_total == 1 and len(retained) == 1
 
-    # Upstream recovers -> next sync restores connected status and verified count without duplicating the lead!
+    # Upstream recovers -> next sync restores connected status, fresh success detail (not old error!), and verified count!
     flaky_state["fail"] = False
     s3 = await repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now + timedelta(minutes=10))
     assert s3["synced"] is True and s3["status"] == "connected" and s3["ingested_count"] == 0
+    assert s3["detail"] == "Read-only feed synced."
     recovered_sum = await repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
     assert recovered_sum["kpis"]["data_state"] == "verified"
     assert recovered_sum["kpis"]["total_leads"] == 1

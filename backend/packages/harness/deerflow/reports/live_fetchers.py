@@ -285,6 +285,7 @@ def make_whatconverts_fetcher(
                         lead_name = str(item.get("contact_name") or item.get("lead_name") or item.get("contact_company_name") or "").strip()
                         if not lead_name:
                             lead_name = f"Lead #{item.get('lead_id') or 'unknown'}"
+                        ext_lead_id = str(item.get("lead_id") or "").strip()[:128] or None
                         records.append(
                             {
                                 "lead_name": lead_name[:255],
@@ -293,7 +294,8 @@ def make_whatconverts_fetcher(
                                 "lead_type": mapped_type if mapped_type is not None else str(item.get("lead_type") or ""),
                                 "channel": str(item.get("lead_source") or item.get("lead_medium") or "whatconverts").strip()[:64],
                                 "campaign_name": str(item.get("lead_campaign") or "").strip()[:255],
-                                "external_lead_id": str(item.get("lead_id") or "").strip()[:128] or None,
+                                "external_lead_id": ext_lead_id,
+                                "canonical_lead_id": f"whatconverts:{ext_lead_id}" if ext_lead_id else None,
                                 # WhatConverts quotable status is not named-lead match-back evidence; keep pending until reconciled.
                                 "match_status": "pending_verification",
                                 "match_confidence": "unverified",
@@ -430,6 +432,8 @@ def make_google_sheets_fetcher(
                 except ValueError:
                     # Leave unparseable dates in the batch so sync_connector quarantines them honestly.
                     pass
+            wc_ref = (row_map.get("whatconverts_lead_id") or "").strip()
+            canon_ref = (row_map.get("canonical_lead_id") or "").strip() or (f"whatconverts:{wc_ref}" if wc_ref else None)
             records.append(
                 {
                     "lead_name": row_map.get("lead_name") or row_map.get("name") or "",
@@ -437,7 +441,7 @@ def make_google_sheets_fetcher(
                     "channel": row_map.get("channel") or row_map.get("source") or "google_sheets",
                     "campaign_name": row_map.get("campaign_name") or row_map.get("campaign") or "",
                     "external_lead_id": row_map.get("external_lead_id") or row_map.get("lead_id") or None,
-                    "canonical_lead_id": row_map.get("canonical_lead_id") or None,
+                    "canonical_lead_id": canon_ref,
                     "match_status": row_map.get("match_status") or "pending_verification",
                     "match_confidence": row_map.get("match_confidence") or "unverified",
                     "occurred_at": raw_occ,

@@ -288,7 +288,7 @@ class ReportReadConnector(ABC):
             connector_key=self.key,
             status="connected",
             records=tuple(validated),
-            detail=binding.detail or "Read-only feed synced.",
+            detail="Read-only feed synced.",
             synced_at=synced_now,
             quarantined_count=quarantined,
         )
