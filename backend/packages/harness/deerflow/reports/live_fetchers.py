@@ -285,9 +285,6 @@ def make_whatconverts_fetcher(
                         lead_name = str(item.get("contact_name") or item.get("lead_name") or item.get("contact_company_name") or "").strip()
                         if not lead_name:
                             lead_name = f"Lead #{item.get('lead_id') or 'unknown'}"
-                        quotable = str(item.get("quotable") or "").strip().lower()
-                        match_status = "matched" if quotable == "yes" else "pending_verification"
-                        match_conf = "high" if quotable == "yes" else "medium"
                         records.append(
                             {
                                 "lead_name": lead_name[:255],
@@ -297,8 +294,9 @@ def make_whatconverts_fetcher(
                                 "channel": str(item.get("lead_source") or item.get("lead_medium") or "whatconverts").strip()[:64],
                                 "campaign_name": str(item.get("lead_campaign") or "").strip()[:255],
                                 "external_lead_id": str(item.get("lead_id") or "").strip()[:128] or None,
-                                "match_status": match_status,
-                                "match_confidence": match_conf,
+                                # WhatConverts quotable status is not named-lead match-back evidence; keep pending until reconciled.
+                                "match_status": "pending_verification",
+                                "match_confidence": "unverified",
                                 "occurred_at": item.get("date_created"),
                                 "notes": str(item.get("lead_analysis") or item.get("notes") or "").strip()[:500],
                             }

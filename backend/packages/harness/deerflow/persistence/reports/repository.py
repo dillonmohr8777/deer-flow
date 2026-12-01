@@ -382,35 +382,42 @@ class ReportsRepository:
         ]
         if allowed_connectors is not None:
             filters.append(ReportLeadRecordRow.source_connector.in_(list(allowed_connectors)))
-        if lead_type is not None:
-            filters.append(ReportLeadRecordRow.lead_type == lead_type)
-        if channel is not None and channel.strip():
-            filters.append(ReportLeadRecordRow.channel == channel.strip())
         async with self.session_factory() as session:
+            # Load in the same ascending order used by get_summary so canonical-ID deduplication
+            # selects the identical representative lead_type across summary and list views.
             rows = (
                 await session.scalars(
                     select(ReportLeadRecordRow)
                     .where(*filters)
-                    .order_by(ReportLeadRecordRow.occurred_at.desc(), ReportLeadRecordRow.id.desc())
+                    .order_by(ReportLeadRecordRow.occurred_at.asc(), ReportLeadRecordRow.id.asc())
                 )
             ).all()
 
         # Deduplicate rows sharing an explicit canonical_lead_id and resolve merged match_status
-        # BEFORE applying match_status filtering so list totals and filters stay consistent with KPIs.
+        # BEFORE applying lead_type/match_status/channel filters so filtered lists match KPIs.
         deduped_by_key: dict[str, dict[str, Any]] = {}
-        ordered_keys: list[str] = []
         for idx, row in enumerate(rows):
             rec = _lead_to_dict(row)
             key = canonical_lead_identity(rec, fallback_index=idx)
             existing = deduped_by_key.get(key)
             if existing is None:
                 deduped_by_key[key] = rec
-                ordered_keys.append(key)
             elif existing["match_status"] != "matched" and rec["match_status"] == "matched":
-                deduped_by_key[key] = rec
-        deduped = [deduped_by_key[k] for k in ordered_keys]
+                # Preserve representative lead_type while promoting merged match_status to matched.
+                deduped_by_key[key] = {**existing, "match_status": "matched", "match_confidence": rec["match_confidence"]}
+
+        deduped = sorted(
+            deduped_by_key.values(),
+            key=lambda item: (item["occurred_at"] or "", item["id"]),
+            reverse=True,
+        )
+        if lead_type is not None:
+            deduped = [rec for rec in deduped if rec["lead_type"] == lead_type]
         if match_status is not None:
             deduped = [rec for rec in deduped if rec["match_status"] == match_status]
+        if channel is not None and channel.strip():
+            ch_val = channel.strip()
+            deduped = [rec for rec in deduped if rec["channel"] == ch_val]
         total = len(deduped)
         return deduped[offset : offset + limit], total
 

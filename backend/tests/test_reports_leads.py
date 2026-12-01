@@ -1074,14 +1074,15 @@ async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org
         assert body_sh["quarantined_count"] == 1
         assert body_sh["coverage_complete"] is False
 
-        # Summary reflects verified WhatConverts counts cleanly (partial because Sheets has quarantined row).
+        # Summary reflects verified WhatConverts counts cleanly (partial because Sheets has quarantined row;
+        # raw WhatConverts leads stay pending_verification until explicit named-lead match-back).
         summary_res = await client.get("/api/reports/summary?period=last_30d", headers=headers_a)
         assert summary_res.status_code == 200, summary_res.text
         kpis = summary_res.json()["kpis"]
         assert kpis["total_leads"] == 2
         assert kpis["forms"] == 1
         assert kpis["calls"] == 1
-        assert kpis["matched_leads"] == 1
+        assert kpis["matched_leads"] == 0
 
         # External client role is denied (403) on /bind and /sync.
         async with org_world() as session, session.begin():
