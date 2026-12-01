@@ -459,13 +459,12 @@ class FirefliesClient:
                     self.last_scan_truncated = True
 
         # 2. Fetch any explicitly allowlisted transcript_ids directly if not already loaded.
+        # Absent transcripts return None from get_transcript(); API/auth/outage errors propagate
+        # as FirefliesError so callers never mistake a failed sync for an empty meeting list.
         for tid in binding.transcript_ids:
             if tid in matched_by_id:
                 continue
-            try:
-                direct = await self.get_transcript(tid)
-            except FirefliesError:
-                continue
+            direct = await self.get_transcript(tid)
             if direct is not None and matches_workspace_binding(direct, binding):
                 matched_by_id[direct.id] = direct
 

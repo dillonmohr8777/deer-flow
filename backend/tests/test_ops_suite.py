@@ -33,6 +33,7 @@ from app.gateway.routers import meetings as meetings_router
 from deerflow.approvals import InvalidPayloadError
 from deerflow.integrations.fireflies import (
     FirefliesClient,
+    FirefliesError,
     WorkspaceFirefliesBinding,
     extract_action_items,
     parse_workspace_bindings,
@@ -169,6 +170,18 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
     # Hitting the pagination safety cap on a full page surfaces explicit incomplete-scan indicator.
     _b_trunc, _bind_trunc, _m_trunc = await client.list_workspace_meetings("ws_alpha", max_pages=1)
     assert client.last_scan_truncated is True
+
+    # Direct transcript_ids-only workspace propagates Fireflies outage/auth failures instead of returning empty!
+    tid_only_env = {
+        "FIREFLIES_API_KEY": SYNTH_FF_CRED,
+        "FIREFLIES_WORKSPACE_BINDINGS": json.dumps({"ws_tid_only": {"transcript_ids": ["ff-allow-old"]}}),
+    }
+    failing_client = FirefliesClient(
+        env=tid_only_env,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(401, json={"error": "unauthorized"})),
+    )
+    with pytest.raises(FirefliesError, match="HTTP 401"):
+        await failing_client.list_workspace_meetings("ws_tid_only")
 
     # Unbound workspace sees ZERO transcripts (fail closed).
     bound_b, _b, matched_b = await client.list_workspace_meetings("ws_beta")
