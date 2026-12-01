@@ -164,7 +164,19 @@ async def run(args) -> dict:
         if existing is None:
             async with session_factory() as session:
                 async with session.begin():
-                    session.add(UserRow(id=storage_user_id, email=f"workspace-{storage_user_id}@deerflow.invalid", password_hash=None, system_role="user", created_at=now, oauth_provider=None, oauth_id=None, needs_setup=False, token_version=0))
+                    session.add(
+                        UserRow(
+                            id=storage_user_id,
+                            email=f"workspace-{storage_user_id}@deerflow.invalid",
+                            password_hash=None,
+                            system_role="user",
+                            created_at=now,
+                            oauth_provider=None,
+                            oauth_id=None,
+                            needs_setup=False,
+                            token_version=0,
+                        )
+                    )
                     session.add(OrganizationRow(id=organization_id, slug=private_organization_slug(storage_user_id), name=args.name, status="active", storage_user_id=storage_user_id, created_at=now, updated_at=now))
 
         # Memberships: operator owner (as the API does), owner owner.
