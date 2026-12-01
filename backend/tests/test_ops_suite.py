@@ -162,8 +162,13 @@ async def test_fireflies_pagination_direct_fetch_and_fail_closed_client_guard(mo
     client = FirefliesClient(env=env, transport=httpx.MockTransport(_ff_handler))
     bound, _binding, matched = await client.list_workspace_meetings("ws_alpha")
     assert bound is True
+    assert client.last_scan_truncated is False
     # Finds ff-1 on page 2 AND ff-allow-old via direct transcript(id:) lookup; zero noise leaked!
     assert [m.id for m in matched] == ["ff-1", "ff-allow-old"]
+
+    # Hitting the pagination safety cap on a full page surfaces explicit incomplete-scan indicator.
+    _b_trunc, _bind_trunc, _m_trunc = await client.list_workspace_meetings("ws_alpha", max_pages=1)
+    assert client.last_scan_truncated is True
 
     # Unbound workspace sees ZERO transcripts (fail closed).
     bound_b, _b, matched_b = await client.list_workspace_meetings("ws_beta")
@@ -318,12 +323,34 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert res_slack_blocked.status == "failed"
     assert res_slack_blocked.detail["state"] == "web_approval_required"
 
-    # Domain restriction blocks non-allowlisted domain.
+    # Domain restriction blocks non-allowlisted domain AND empty allowed_recipient_domains: [] blocks all domains!
     res_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
         {"id": "e4", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
     )
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
+
+    empty_dom_env = {
+        "EMAIL_RESEND_API_KEY": SYNTH_EMAIL_CRED,
+        "EMAIL_WORKSPACE_SENDERS": json.dumps({"ws_alpha": {"from": "team@example.com", "allowed_recipient_domains": []}}),
+        "EMAIL_DRY_RUN": "false",
+    }
+    res_empty_dom = await EmailPublishAdapter(env_getter=lambda: empty_dom_env).execute(
+        {"id": "e4b", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}}
+    )
+    assert res_empty_dom.status == "failed"
+    assert res_empty_dom.detail["state"] == "recipient_domain_blocked"
+
+    bad_dom_env = {
+        "EMAIL_RESEND_API_KEY": SYNTH_EMAIL_CRED,
+        "EMAIL_WORKSPACE_SENDERS": json.dumps({"ws_alpha": {"from": "team@example.com", "allowed_recipient_domains": "example.com"}}),
+        "EMAIL_DRY_RUN": "false",
+    }
+    res_bad_dom = await EmailPublishAdapter(env_getter=lambda: bad_dom_env).execute(
+        {"id": "e4c", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}}
+    )
+    assert res_bad_dom.status == "failed"
+    assert res_bad_dom.detail["state"] == "config_error"
 
     # 2. Cloudflare Pages preview: blocks arbitrary/custom production branches and subpaths, allows standalone root preview on 'momo-preview*'.
     with pytest.raises(InvalidPayloadError, match="momo-preview"):

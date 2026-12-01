@@ -463,15 +463,17 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
             }
         )
 
-    return json.dumps(
-        {
-            "ok": True,
-            "provider": "fireflies",
-            "configured": True,
-            "workspace_bound": True,
-            "meetings": [m.to_dict() for m in meetings],
-        }
-    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "provider": "fireflies",
+        "configured": True,
+        "workspace_bound": True,
+        "truncated": client.last_scan_truncated,
+        "meetings": [m.to_dict() for m in meetings],
+    }
+    if client.last_scan_truncated:
+        out["warning"] = "Reached Fireflies pagination safety limit before exhausting older transcripts; results may be incomplete."
+    return json.dumps(out)
 
 
 PUBLISHING_READ_TOOL_NAMES: tuple[str, ...] = (

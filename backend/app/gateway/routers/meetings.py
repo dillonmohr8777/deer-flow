@@ -56,6 +56,7 @@ class FirefliesMeetingsResponse(BaseModel):
     configured: bool
     reachable: bool
     workspace_bound: bool
+    truncated: bool = False
     meetings: list[FirefliesMeetingItem] = Field(default_factory=list)
     error: str | None = None
 
@@ -131,7 +132,13 @@ async def get_fireflies_meetings(
         configured=True,
         reachable=True,
         workspace_bound=True,
+        truncated=client.last_scan_truncated,
         meetings=[FirefliesMeetingItem(**m.to_dict()) for m in meetings],
+        error=(
+            "Reached Fireflies pagination safety limit before exhausting older transcripts; results may be incomplete."
+            if client.last_scan_truncated
+            else None
+        ),
     )
 
 

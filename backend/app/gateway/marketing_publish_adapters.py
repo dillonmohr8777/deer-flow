@@ -163,11 +163,15 @@ class EmailPublishAdapter:
             bound_from = raw_binding.strip()
         elif isinstance(raw_binding, dict):
             bound_from = str(raw_binding.get("from") or raw_binding.get("from_address") or "").strip()
-            raw_doms = raw_binding.get("allowed_recipient_domains")
-            if isinstance(raw_doms, list):
-                cleaned_doms = {str(d).strip().lower() for d in raw_doms if isinstance(d, str) and d.strip()}
-                if cleaned_doms:
-                    bound_domains = cleaned_doms
+            if "allowed_recipient_domains" in raw_binding and raw_binding["allowed_recipient_domains"] is not None:
+                raw_doms = raw_binding["allowed_recipient_domains"]
+                if not isinstance(raw_doms, list):
+                    return AdapterOutcome(
+                        "failed",
+                        {"provider": "resend", "state": "config_error", "action_id": action_id},
+                        error=f"EMAIL_WORKSPACE_SENDERS[{ws_id!r}].allowed_recipient_domains must be a list of domain strings",
+                    )
+                bound_domains = {str(d).strip().lower() for d in raw_doms if isinstance(d, str) and d.strip()}
 
         dry_run = _env_dry_run(env, EMAIL_DRY_RUN_ENV, default=True) or bool(payload.get("dry_run"))
         effective_from = bound_from or (global_from if dry_run and not ws_senders else "")

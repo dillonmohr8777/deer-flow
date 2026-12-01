@@ -301,6 +301,7 @@ class FirefliesClient:
             parsed_timeout = DEFAULT_TIMEOUT_SECONDS
         self._timeout = max(5.0, min(45.0, parsed_timeout))
         self._transport = transport
+        self.last_scan_truncated: bool = False
 
     @property
     def is_configured(self) -> bool:
@@ -435,6 +436,7 @@ class FirefliesClient:
         explicitly allowlisted ``transcript_ids`` directly so bound calls never vanish
         behind unrelated meetings in other workspaces.
         """
+        self.last_scan_truncated = False
         bindings = parse_workspace_bindings(self._env if env is None else env)
         binding = bindings.get(workspace_id.strip())
         if binding is None or binding.is_empty:
@@ -453,6 +455,8 @@ class FirefliesClient:
                         matched_by_id[m.id] = m
                 if len(matched_by_id) >= target_limit or raw_count < DEFAULT_PAGE_SIZE:
                     break
+                if page_idx == pages - 1:
+                    self.last_scan_truncated = True
 
         # 2. Fetch any explicitly allowlisted transcript_ids directly if not already loaded.
         for tid in binding.transcript_ids:
