@@ -490,13 +490,19 @@ class SitePreviewDeployAdapter:
 
         try:
             body = resp.json()
-            result_obj = body.get("result") if isinstance(body, dict) else {}
+            cf_ok = isinstance(body, dict) and body.get("success") is True
+            result_obj = body.get("result") if cf_ok and isinstance(body.get("result"), dict) else {}
             deploy_url = str((result_obj or {}).get("url") or "").strip()
             deploy_id = str((result_obj or {}).get("id") or "").strip()
         except Exception:
-            deploy_url, deploy_id = "", ""
-        preview_url = deploy_url
-        return AdapterOutcome("executed", {**base_receipt, "state": "published", "deployment_id": deploy_id, "preview_url": preview_url, "http_status": resp.status_code})
+            cf_ok, deploy_url, deploy_id = False, "", ""
+        if not cf_ok or not deploy_id or not deploy_url:
+            return AdapterOutcome(
+                "approved",
+                {**base_receipt, "state": "outcome_unknown", "http_status": resp.status_code},
+                error="Cloudflare Pages response did not confirm deployment success, ID, and preview URL; verify Cloudflare Pages before retrying",
+            )
+        return AdapterOutcome("executed", {**base_receipt, "state": "published", "deployment_id": deploy_id, "preview_url": deploy_url, "http_status": resp.status_code})
 
 
 # --- 3. WordPress Draft Adapter ---
@@ -602,10 +608,20 @@ class WordPressDraftAdapter:
 
         try:
             data = resp.json()
-            post_id = data.get("id")
-            post_link = str(data.get("link") or "").strip()
+            post_id = data.get("id") if isinstance(data, dict) else None
+            post_link = str(data.get("link") or "").strip() if isinstance(data, dict) else ""
+            returned_status = str(data.get("status") or "").strip().lower() if isinstance(data, dict) else ""
         except Exception:
-            post_id, post_link = None, ""
+            post_id, post_link, returned_status = None, "", ""
+        valid_id = (isinstance(post_id, int) and not isinstance(post_id, bool) and post_id > 0) or (
+            isinstance(post_id, str) and bool(post_id.strip())
+        )
+        if not valid_id or (returned_status and returned_status not in {"draft", "pending"}):
+            return AdapterOutcome(
+                "approved",
+                {**base_receipt, "state": "outcome_unknown", "http_status": resp.status_code},
+                error="WordPress response did not confirm a draft/pending post ID; verify WordPress before retrying",
+            )
         return AdapterOutcome("executed", {**base_receipt, "state": "draft_created", "post_id": post_id, "post_url": post_link, "http_status": resp.status_code})
 
 
