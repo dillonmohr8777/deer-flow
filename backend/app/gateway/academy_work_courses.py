@@ -375,7 +375,7 @@ WORK_TRACKS = [
                     "Compare the narration with the script and correct any meaning changes.",
                     "Check that timed captions match the words and stay readable.",
                 ],
-                "try_it": "Record Use bay fourteen in your own voice. Time Bay 14 to the phrase and ask a listener to identify the bay without looking at the screen.",
+                "try_it": "Record Use bay fourteen in your own voice. Verify that Use bay 14 appears as you say it, then ask a listener to identify the bay without looking at the screen.",
                 "video_slot": "19-lessons-in-my-voice",
                 "video_url": None,
             },
