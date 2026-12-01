@@ -1404,6 +1404,24 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert recovered_sum["kpis"]["data_state"] == "verified"
     assert recovered_sum["kpis"]["total_leads"] == 1
 
+    # Repeating a bind for the SAME account and credential is idempotent: retains verified
+    # coverage, last_synced_at, status, and reported totals without dropping back to Pending!
+    rebind_same = await repo.upsert_connector_binding(
+        ORG_B,
+        connector_key="whatconverts",
+        status="pending",
+        external_account_ref="acct-rec",
+        credential_ref="WC_ENV",
+        last_synced_at=None,
+        detail="Binding saved; run sync to verify live feed.",
+        metadata={},
+    )
+    assert rebind_same.status != "pending"
+    assert rebind_same.last_synced_at is not None
+    same_rebind_sum = await repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
+    assert same_rebind_sum["kpis"]["data_state"] == "verified"
+    assert same_rebind_sum["kpis"]["total_leads"] == 1
+
     # 5. Google Sheets missing 'values' or invalid header row fails closed instead of returning verified zero!
     bad_header_conn = GoogleSheetsReadConnector(
         live_fetcher=make_google_sheets_fetcher(

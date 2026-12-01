@@ -353,7 +353,7 @@ async def bind_report_connector(
             credential_ref=auth_cred_ref,
             last_synced_at=None,
             detail="Binding saved; run sync to verify live feed.",
-            metadata={},
+            metadata=None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

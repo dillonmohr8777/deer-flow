@@ -265,16 +265,26 @@ class ReportsRepository:
                         base_meta.pop(cov_key, None)
                     base_meta["sync_generation"] = prev_gen + 1
                     existing.metadata_json = base_meta
-                elif metadata is not None:
-                    merged_meta = dict(metadata)
-                    merged_meta["sync_generation"] = prev_gen + 1
-                    existing.metadata_json = merged_meta
-                existing.status = status
-                existing.external_account_ref = external_account_ref
-                existing.credential_ref = credential_ref
-                existing.last_synced_at = synced
-                existing.detail = detail
-                existing.updated_at = now
+                    existing.status = status
+                    existing.external_account_ref = external_account_ref
+                    existing.credential_ref = credential_ref
+                    existing.last_synced_at = synced
+                    existing.detail = detail
+                    existing.updated_at = now
+                else:
+                    # Idempotent re-bind for the same account and credential: preserve verified
+                    # sync metadata, timestamp, and status unless the caller supplies explicit updates.
+                    if metadata:
+                        merged_meta = dict(existing.metadata_json or {})
+                        merged_meta.update(metadata)
+                        merged_meta["sync_generation"] = prev_gen + 1
+                        existing.metadata_json = merged_meta
+                    if synced is not None:
+                        existing.last_synced_at = synced
+                    if status != "pending" or existing.last_synced_at is None:
+                        existing.status = status
+                        existing.detail = detail
+                    existing.updated_at = now
             binding = ConnectorBindingContext(
                 workspace_id=existing.workspace_id,
                 connector_key=existing.connector_key,  # type: ignore[arg-type]
