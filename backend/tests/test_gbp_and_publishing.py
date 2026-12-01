@@ -743,3 +743,93 @@ async def test_propose_action_gbp_post_uses_active_shared_workspace_organization
         reset_storage_context(tok_s)
         reset_current_user(tok_u)
         await engine.dispose()
+
+
+def test_resolve_gbp_effective_status_avoids_buffer_contradiction():
+    from app.gateway.routers.publishing import (
+        BufferChannelSummary,
+        BufferStatusResponse,
+        GbpStatusResponse,
+        _resolve_gbp_effective_status,
+    )
+
+    buffer_gbp = BufferStatusResponse(
+        configured=True,
+        reachable=True,
+        dry_run=False,
+        workspace_bound=True,
+        bound_channel_ids=["ch-gbp-1"],
+        channels=[
+            BufferChannelSummary(
+                id="ch-gbp-1",
+                service="googlebusiness",
+                name="AI Real Philly",
+                display_name="AI Real Philly",
+            )
+        ],
+    )
+    gbp_unconfigured = GbpStatusResponse(
+        configured=False,
+        reachable=False,
+        dry_run=True,
+        workspace_bound=False,
+    )
+    mode, summary = _resolve_gbp_effective_status(buffer_gbp, gbp_unconfigured)
+    assert mode == "buffer_drafts_ready"
+    assert "AI Real Philly" in summary
+    assert "via Buffer" in summary
+
+    gbp_direct = GbpStatusResponse(
+        configured=True,
+        reachable=True,
+        dry_run=False,
+        workspace_bound=True,
+        bound_location_names=[LOC_ALPHA],
+    )
+    mode_both, summary_both = _resolve_gbp_effective_status(buffer_gbp, gbp_direct)
+    assert mode_both == "direct_and_buffer"
+    assert "directly and through Buffer" in summary_both
+
+    buffer_empty = BufferStatusResponse(
+        configured=False,
+        reachable=False,
+        dry_run=True,
+        workspace_bound=False,
+    )
+    mode_direct, _ = _resolve_gbp_effective_status(buffer_empty, gbp_direct)
+    assert mode_direct == "direct_only"
+
+    mode_none, _ = _resolve_gbp_effective_status(buffer_empty, gbp_unconfigured)
+    assert mode_none == "not_connected"
+
+    # Regression for DB-001: unbound GBP channel in Buffer must NOT be reported as ready
+    buffer_unbound_gbp = BufferStatusResponse(
+        configured=True,
+        reachable=True,
+        dry_run=False,
+        workspace_bound=True,
+        bound_channel_ids=["ch-facebook"],
+        channels=[
+            BufferChannelSummary(
+                id="ch-gbp",
+                service="googlebusiness",
+                name="Other Brand",
+                display_name="Other Brand",
+            )
+        ],
+    )
+    mode_unbound, _ = _resolve_gbp_effective_status(buffer_unbound_gbp, gbp_unconfigured)
+    assert mode_unbound == "not_connected"
+
+    # Regression for Pass-2 DB-001: dry-run direct GBP must NOT be reported as live direct_only
+    gbp_direct_dry_run = GbpStatusResponse(
+        configured=True,
+        reachable=True,
+        dry_run=True,
+        workspace_bound=True,
+        bound_location_names=[LOC_ALPHA],
+    )
+    mode_dry, summary_dry = _resolve_gbp_effective_status(buffer_empty, gbp_direct_dry_run)
+    assert mode_dry == "direct_dry_run"
+    assert "dry-run simulation" in summary_dry
+    assert "live reviews" not in summary_dry.lower()

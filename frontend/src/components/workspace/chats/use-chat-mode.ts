@@ -3,7 +3,10 @@ import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 
 import { usePromptInputController } from "@/components/ai-elements/prompt-input";
-import { parsePrefillPrompt } from "@/components/workspace/control-panel/control-panel-data";
+import {
+  consumeOneTimeDraftPrompt,
+  parsePrefillPrompt,
+} from "@/components/workspace/control-panel/control-panel-data";
 import { useI18n } from "@/core/i18n/hooks";
 
 function focusTextareaAtEnd(expectedLength: number) {
@@ -28,9 +31,25 @@ export function useSpecificChatMode() {
   const { thread_id: threadIdFromPath } = useParams<{ thread_id: string }>();
   const searchParams = useSearchParams();
   const promptInputController = usePromptInputController();
+  const consumedDraftRef = useRef<{
+    key: string;
+    value: string | undefined;
+  } | null>(null);
   const inputInitialValue = useMemo(() => {
     if (threadIdFromPath !== "new") {
       return undefined;
+    }
+    const draftKey = searchParams.get("draft");
+    if (draftKey) {
+      if (consumedDraftRef.current?.key !== draftKey) {
+        consumedDraftRef.current = {
+          key: draftKey,
+          value: consumeOneTimeDraftPrompt(draftKey),
+        };
+      }
+      if (consumedDraftRef.current.value) {
+        return consumedDraftRef.current.value;
+      }
     }
     const promptParam = parsePrefillPrompt(searchParams.get("prompt"));
     if (promptParam) {

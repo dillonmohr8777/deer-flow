@@ -125,6 +125,14 @@ WORKDIR /app
 # Copy backend with pre-built virtualenv from builder
 COPY --from=builder /app/backend ./backend
 
+# Optional live embedded browser support (`browser_navigate` + `/api/threads/{id}/browser/stream`).
+# Build with: docker build --build-arg UV_EXTRAS=browser --build-arg INSTALL_BROWSER=true ...
+ARG INSTALL_BROWSER=false
+RUN if [ "${INSTALL_BROWSER}" = "true" ]; then \
+      cd /app/backend && .venv/bin/python -m playwright install --with-deps chromium \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Expose Gateway API port.
 EXPOSE 8001
 
