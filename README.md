@@ -2690,4 +2690,4 @@ Local client-readiness and throwaway backup restore checks are documented in [th
 
 ### Momentum staff walkthroughs
 
-Momentum's staff-only AI Academy lists a twelve-minute workspace tour, a short staff quick start, role lessons and a video production track. A lesson player is published only when its accepted MP4, poster, captions and transcript are present in the private Academy media folder. Written lessons and the separate creative film library remain distinct from published training videos.
+Momentum's staff-only AI Academy describes a twelve-minute workspace tour and a short staff quick start alongside its role lessons. A lesson player is published only when its accepted MP4, poster, captions and transcript are present in the private Academy media folder. Written lessons and the separate creative film library remain distinct from published training videos.
