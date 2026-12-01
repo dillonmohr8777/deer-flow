@@ -248,9 +248,15 @@ def make_whatconverts_fetcher(
         basic_val = base64.b64encode(f"{wc_token}:{wc_pass}".encode()).decode("ascii")
         headers = {"Authorization": f"Basic {basic_val}", "Accept": "application/json"}
         per_page = 250
+        window_start = start_at.replace(tzinfo=UTC) if start_at.tzinfo is None else start_at.astimezone(UTC)
+        window_end = end_at.replace(tzinfo=UTC) if end_at.tzinfo is None else end_at.astimezone(UTC)
+        # Round end_date UP to the next whole second when microseconds are present so leads in the
+        # final fractional second (e.g. 23:59:59.999999) are never omitted; out-of-window rows are
+        # filtered locally against exact [window_start, window_end].
+        query_end = window_end.replace(microsecond=0) + timedelta(seconds=1) if window_end.microsecond > 0 else window_end
         params: dict[str, Any] = {
-            "start_date": start_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "end_date": end_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_date": window_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date": query_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "leads_per_page": per_page,
             "page_number": 1,
             "account_id": acct_ref,
@@ -286,19 +292,14 @@ def make_whatconverts_fetcher(
                             raise RuntimeError(f"WhatConverts API returned unexpected page_number {resp_page!r} for page {page}")
 
                     raw_total_pages = payload.get("total_pages")
-                    if raw_total_pages is None:
-                        if len(raw_leads) >= per_page:
-                            raise RuntimeError("WhatConverts API omitted total_pages on a full page; refusing potentially truncated sync")
-                        reported_total_pages = page
-                    else:
-                        if isinstance(raw_total_pages, bool):
-                            raise RuntimeError("WhatConverts API returned invalid total_pages")
-                        try:
-                            reported_total_pages = int(raw_total_pages)
-                        except (TypeError, ValueError) as exc:
-                            raise RuntimeError("WhatConverts API returned non-integer total_pages") from exc
-                        if reported_total_pages < 0:
-                            raise RuntimeError("WhatConverts API returned negative total_pages")
+                    if raw_total_pages is None or isinstance(raw_total_pages, bool):
+                        raise RuntimeError("WhatConverts API response missing required integer 'total_pages' pagination metadata")
+                    try:
+                        reported_total_pages = int(raw_total_pages)
+                    except (TypeError, ValueError) as exc:
+                        raise RuntimeError("WhatConverts API returned non-integer total_pages") from exc
+                    if reported_total_pages < 0:
+                        raise RuntimeError("WhatConverts API returned negative total_pages")
 
                     expected_total_pages = reported_total_pages if expected_total_pages is None else max(expected_total_pages, reported_total_pages)
                     if expected_total_pages > MAX_WHATCONVERTS_PAGES:
@@ -323,6 +324,15 @@ def make_whatconverts_fetcher(
                         lead_name = str(item.get("contact_name") or item.get("lead_name") or item.get("contact_company_name") or "").strip()
                         if not lead_name:
                             lead_name = f"Lead #{item.get('lead_id') or 'unknown'}"
+                        raw_created = item.get("date_created")
+                        if isinstance(raw_created, str) and raw_created.strip():
+                            try:
+                                created_dt = datetime.fromisoformat(raw_created.strip().replace("Z", "+00:00"))
+                                created_dt = created_dt.replace(tzinfo=UTC) if created_dt.tzinfo is None else created_dt.astimezone(UTC)
+                                if created_dt < window_start or created_dt > window_end:
+                                    continue
+                            except ValueError:
+                                pass
                         ext_lead_id = str(item.get("lead_id") or "").strip()[:128] or None
                         records.append(
                             {
