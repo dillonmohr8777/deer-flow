@@ -19,6 +19,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import uuid
 import weakref
 from collections.abc import Mapping
@@ -44,7 +45,7 @@ MOMO_IMAGE_API_URL_ENV = "MOMO_IMAGE_API_URL"
 MOMO_IMAGE_DAILY_LIMIT_ENV = "MOMO_IMAGE_DAILY_LIMIT"
 MOMO_IMAGE_QUOTA_PATH_ENV = "MOMO_IMAGE_QUOTA_PATH"
 
-DEFAULT_IMAGE_MODEL = "gpt-image-1"
+DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst"
 DEFAULT_IMAGE_API_URL = "https://api.openai.com/v1/images/generations"
 DEFAULT_DAILY_LIMIT = 20
 
@@ -148,11 +149,17 @@ def _reserve_quota_file(quota_file: Path, scope_key: str, day: str, limit: int) 
                 if not isinstance(loaded, dict):
                     return False, limit
                 data = loaded
-            # Evict stale days
-            day_bucket = data.get(day)
-            if not isinstance(day_bucket, dict):
+            # Evict stale days; fail closed on malformed current-day bucket or count (Daybreak DB-004).
+            if day in data:
+                day_bucket = data[day]
+                if not isinstance(day_bucket, dict):
+                    return False, limit
+            else:
                 day_bucket = {}
-            used = int(day_bucket.get(scope_key, 0) or 0)
+            raw_used = day_bucket.get(scope_key, 0)
+            if type(raw_used) is not int or raw_used < 0:
+                return False, limit
+            used = raw_used
             if used >= limit:
                 return False, used
             day_bucket[scope_key] = used + 1
@@ -289,43 +296,120 @@ async def _refund_quota_durable(scope_key: str, day: str, env: Mapping[str, str]
         )
 
 
-def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes) -> tuple[str, Path]:
-    """Create a PNG exclusively without ever overwriting an existing output file."""
+def _open_pinned_outputs_dir(base_root: Path, target_dir: Path) -> int:
+    """Walk every path component below ``base_root`` with O_DIRECTORY | O_NOFOLLOW (Daybreak DB-003).
+
+    Creates missing intermediate directories with mode 0700 and refuses any symlink
+    or group/world-writable/untrusted directory at ``base_root`` or any component below it.
+    """
+    base_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rel = target_dir.relative_to(base_root)
+    euid = os.geteuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(base_root, dir_flags)
+    try:
+        st_base = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st_base.st_mode) or (st_base.st_mode & 0o022) != 0 or st_base.st_uid not in (0, euid):
+            raise OSError("Insecure outputs base directory")
+        for part in rel.parts:
+            if part in {"", ".", ".."}:
+                raise OSError("Invalid outputs path segment")
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid != euid:
+                raise OSError("Insecure outputs path component")
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _write_unique_png(out_dir: Path, safe_name: str, png_bytes: bytes, *, dir_fd: int | None = None) -> tuple[str, Path]:
+    """Create a PNG exclusively via a no-follow directory fd without overwriting or following symlinks (Daybreak DB-002/DB-003)."""
     stem = Path(safe_name).stem[:80] or "generated-image"
-    candidates = [safe_name, *(f"{stem}-{idx}.png" for idx in range(2, 50))]
-    for cand in candidates:
-        dest = (out_dir / cand).resolve()
-        dest.relative_to(out_dir)
-        try:
-            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            continue
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    owns_fd = dir_fd is None
+    pinned_fd = os.open(out_dir, dir_flags) if dir_fd is None else dir_fd
+    try:
+        st = os.fstat(pinned_fd)
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0 or st.st_uid != os.geteuid():
+            raise OSError("Insecure outputs directory")
+        candidates = [safe_name, *(f"{stem}-{idx}.png" for idx in range(2, 50))]
+        for cand in candidates:
+            if "/" in cand or "\\" in cand or cand in {"", ".", ".."}:
+                raise ValueError("Invalid output filename")
+            dest = out_dir / cand
+            try:
+                fd = os.open(cand, file_flags, 0o600, dir_fd=pinned_fd)
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(png_bytes)
+            return cand, dest
+
+        fallback_name = f"{stem}-{uuid.uuid4().hex[:8]}.png"
+        dest = out_dir / fallback_name
+        fd = os.open(fallback_name, file_flags, 0o600, dir_fd=pinned_fd)
         with os.fdopen(fd, "wb") as handle:
             handle.write(png_bytes)
-        return cand, dest
-
-    fallback_name = f"{stem}-{uuid.uuid4().hex[:8]}.png"
-    dest = (out_dir / fallback_name).resolve()
-    dest.relative_to(out_dir)
-    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(png_bytes)
-    return fallback_name, dest
+        return fallback_name, dest
+    finally:
+        if owns_fd:
+            os.close(pinned_fd)
 
 
-def _resolve_outputs_dir(runtime: Runtime) -> Path | None:
+def _resolve_pinned_outputs_dir(runtime: Runtime) -> tuple[Path, int] | None:
+    """Derive, verify, and open a pinned no-follow fd for the authenticated thread's outputs dir (Daybreak DB-002/DB-003)."""
+    user_id = resolve_runtime_user_id(runtime)
+    if not user_id or user_id == DEFAULT_USER_ID:
+        return None
+    ctx = getattr(runtime, "context", None)
+    thread_id = ctx.get("thread_id") if isinstance(ctx, Mapping) else None
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        return None
+    paths = get_paths()
+    base_root = paths.base_dir.resolve()
+    raw_expected = paths.sandbox_outputs_dir(thread_id.strip(), user_id=user_id)
+    try:
+        rel_expected = raw_expected.relative_to(paths.base_dir)
+    except ValueError:
+        return None
+    expected = base_root / rel_expected
+
     state = getattr(runtime, "state", None)
     if not isinstance(state, dict):
         return None
-    thread_data = state.get("thread_data") or {}
+    thread_data = state.get("thread_data")
     if not isinstance(thread_data, dict):
         return None
     outputs_path = thread_data.get("outputs_path")
     if not isinstance(outputs_path, str) or not outputs_path.strip():
         return None
-    out_dir = Path(outputs_path).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    return out_dir
+    raw_dir = Path(outputs_path)
+    if raw_dir.is_symlink() or raw_dir.resolve() != expected.resolve():
+        return None
+    try:
+        pinned_fd = _open_pinned_outputs_dir(base_root, expected)
+    except (OSError, ValueError):
+        return None
+    return expected, pinned_fd
+
+
+def _resolve_outputs_dir(runtime: Runtime) -> Path | None:
+    """Verify the authenticated thread's outputs directory without following symlinks."""
+    resolved = _resolve_pinned_outputs_dir(runtime)
+    if resolved is None:
+        return None
+    expected, pinned_fd = resolved
+    os.close(pinned_fd)
+    return expected
 
 
 class _PreGenerationError(RuntimeError):
@@ -438,37 +522,40 @@ async def generate_image(
     if norm_quality not in _ALLOWED_QUALITIES:
         return json.dumps({"ok": False, "error": f"quality must be one of {sorted(_ALLOWED_QUALITIES)}"})
 
-    out_dir = _resolve_outputs_dir(runtime)
-    if out_dir is None:
+    pinned = _resolve_pinned_outputs_dir(runtime)
+    if pinned is None:
         return json.dumps({"ok": False, "error": "Thread outputs directory is not available in this run."})
-
-    ws_id = resolve_organization_id() or user_id
-    limit = _daily_limit(os.environ)
-    allowed, used, quota_day = await _reserve_quota_durable(ws_id, limit, os.environ)
-    if not allowed:
-        return json.dumps({"ok": False, "error": f"Workspace daily image generation limit reached ({limit}/day)."})
-
+    out_dir, pinned_fd = pinned
     try:
-        png_bytes = await _generate_png_bytes(
-            prompt=cleaned_prompt,
-            size=norm_size,
-            quality=norm_quality,
-            env=os.environ,
-        )
-    except _PreGenerationError as exc:
-        # Known pre-generation failure (missing config, invalid URL, or 4xx rejection): safe to refund.
-        await _refund_quota_durable(ws_id, quota_day, os.environ)
-        return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
-    except Exception as exc:
-        # Timeout / network / 5xx / malformed response: provider outcome is unknown so retain quota reservation.
-        return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
+        ws_id = resolve_organization_id() or user_id
+        limit = _daily_limit(os.environ)
+        allowed, used, quota_day = await _reserve_quota_durable(ws_id, limit, os.environ)
+        if not allowed:
+            return json.dumps({"ok": False, "error": f"Workspace daily image generation limit reached ({limit}/day)."})
 
-    safe_name = _sanitize_filename(filename)
-    try:
-        final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes)
-    except (ValueError, OSError):
-        # Image was already generated/billed by the provider; do not refund quota on local write failure.
-        return json.dumps({"ok": False, "error": "Invalid output filename."})
+        try:
+            png_bytes = await _generate_png_bytes(
+                prompt=cleaned_prompt,
+                size=norm_size,
+                quality=norm_quality,
+                env=os.environ,
+            )
+        except _PreGenerationError as exc:
+            # Known pre-generation failure (missing config, invalid URL, or 4xx rejection): safe to refund.
+            await _refund_quota_durable(ws_id, quota_day, os.environ)
+            return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
+        except Exception as exc:
+            # Timeout / network / 5xx / malformed response: provider outcome is unknown so retain quota reservation.
+            return json.dumps({"ok": False, "error": _scrub(str(exc), _resolve_image_cred(os.environ))})
+
+        safe_name = _sanitize_filename(filename)
+        try:
+            final_name, _dest = _write_unique_png(out_dir, safe_name, png_bytes, dir_fd=pinned_fd)
+        except (ValueError, OSError):
+            # Image was already generated/billed by the provider; do not refund quota on local write failure.
+            return json.dumps({"ok": False, "error": "Invalid output filename."})
+    finally:
+        os.close(pinned_fd)
 
     virtual_path = f"{VIRTUAL_PATH_PREFIX}/outputs/{final_name}"
     return json.dumps(
