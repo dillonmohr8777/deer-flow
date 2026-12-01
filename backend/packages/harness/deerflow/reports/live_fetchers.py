@@ -14,7 +14,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlparse
 
@@ -150,12 +150,39 @@ def _resolve_env_ref(cred_ref: str, env: Mapping[str, str]) -> str:
 
 def _map_whatconverts_type(raw_type: Any) -> str | None:
     norm = str(raw_type or "").strip().lower()
-    if norm in {"web form", "web_form", "form", "email"}:
+    if norm in {"web form", "web_form", "form"}:
         return "form"
     if norm in {"phone call", "phone_call", "call"}:
         return "call"
     if norm in {"appointment", "booking", "consultation", "scheduled_appointment"}:
         return "appointment"
+    return None
+
+
+_SHEETS_EPOCH = datetime(1899, 12, 30, tzinfo=UTC)
+
+
+def _parse_sheet_timestamp(raw: Any) -> datetime | None:
+    """Parse Google Sheets serial numbers, ISO-8601 strings, or MM/DD/YYYY dates into UTC."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        if raw <= 0 or raw > 2958465:
+            return None
+        return _SHEETS_EPOCH + timedelta(days=float(raw))
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
     return None
 
 
@@ -354,11 +381,19 @@ def make_google_sheets_fetcher(
             sheet_id, sheet_range = raw_ref, DEFAULT_SHEETS_RANGE
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", sheet_id):
             raise RuntimeError("Google Sheets external_account_ref spreadsheet ID is invalid")
+        if _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range) is not None:
+            raise RuntimeError(
+                f"Google Sheets range '{sheet_range}' has an explicit row bound; "
+                "use an unbounded range such as 'Leads!A:J' to prevent truncated syncs."
+            )
 
         base = _validate_https_base(source.get("GOOGLE_SHEETS_API_BASE") or DEFAULT_SHEETS_API_BASE, "GOOGLE_SHEETS_API_BASE")
         url = f"{base}/{quote(sheet_id, safe='')}/values/{quote(sheet_range, safe='!:A-Za-z0-9_-')}"
         headers: dict[str, str] = {"Accept": "application/json"}
-        params: dict[str, str] = {}
+        params: dict[str, str] = {
+            "valueRenderOption": "UNFORMATTED_VALUE",
+            "dateTimeRenderOption": "SERIAL_NUMBER",
+        }
         cred_val = raw_cred
         if raw_cred.startswith("query:"):
             cred_val = raw_cred.removeprefix("query:").strip()
@@ -401,17 +436,6 @@ def make_google_sheets_fetcher(
                 "Google Sheets header row is missing required lead columns (lead_name/name, lead_type/type, occurred_at/date)"
             )
 
-        bounded_match = _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range)
-        if bounded_match is not None:
-            start_row = int(bounded_match.group(1))
-            end_row = int(bounded_match.group(2))
-            max_rows = max(1, end_row - start_row + 1)
-            if len(values) >= max_rows:
-                raise RuntimeError(
-                    f"Google Sheets range '{sheet_range}' returned {len(values)} rows (filled row bound {max_rows}); "
-                    "use an unbounded range such as 'Leads!A:J' to prevent truncated syncs."
-                )
-
         if len(values) < 2:
             return []
 
@@ -419,19 +443,19 @@ def make_google_sheets_fetcher(
         window_end = end_at.replace(tzinfo=UTC) if end_at.tzinfo is None else end_at.astimezone(UTC)
         records: list[dict[str, Any]] = []
         for raw_row in values[1:]:
-            if not isinstance(raw_row, list) or not any(str(c).strip() for c in raw_row):
+            if not isinstance(raw_row, list) or not any(str(c).strip() for c in raw_row if c is not None):
                 continue
-            row_map = {header_row[idx]: str(raw_row[idx]).strip() for idx in range(min(len(header_row), len(raw_row)))}
-            raw_occ = row_map.get("occurred_at") or row_map.get("date") or None
-            if raw_occ:
-                try:
-                    parsed_occ = datetime.fromisoformat(raw_occ.replace("Z", "+00:00"))
-                    parsed_occ = parsed_occ.replace(tzinfo=UTC) if parsed_occ.tzinfo is None else parsed_occ.astimezone(UTC)
-                    if parsed_occ < window_start or parsed_occ > window_end:
-                        continue
-                except ValueError:
-                    # Leave unparseable dates in the batch so sync_connector quarantines them honestly.
-                    pass
+            raw_map = {header_row[idx]: raw_row[idx] for idx in range(min(len(header_row), len(raw_row)))}
+            row_map = {k: (str(v).strip() if v is not None else "") for k, v in raw_map.items()}
+            raw_occ_cell = raw_map.get("occurred_at") if raw_map.get("occurred_at") not in (None, "") else raw_map.get("date")
+            parsed_occ = _parse_sheet_timestamp(raw_occ_cell)
+            if parsed_occ is not None:
+                if parsed_occ < window_start or parsed_occ > window_end:
+                    continue
+                occ_iso: str | None = parsed_occ.isoformat()
+            else:
+                # Leave unparseable or missing dates in the batch so sync_connector quarantines them honestly.
+                occ_iso = str(raw_occ_cell).strip() if raw_occ_cell is not None and str(raw_occ_cell).strip() else None
             wc_ref = (row_map.get("whatconverts_lead_id") or "").strip()
             canon_ref = (row_map.get("canonical_lead_id") or "").strip() or (f"whatconverts:{wc_ref}" if wc_ref else None)
             records.append(
@@ -444,7 +468,7 @@ def make_google_sheets_fetcher(
                     "canonical_lead_id": canon_ref,
                     "match_status": row_map.get("match_status") or "pending_verification",
                     "match_confidence": row_map.get("match_confidence") or "unverified",
-                    "occurred_at": raw_occ,
+                    "occurred_at": occ_iso,
                     "notes": row_map.get("notes") or "",
                 }
             )
