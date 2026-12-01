@@ -1375,3 +1375,60 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     recovered_sum = await repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(minutes=10))
     assert recovered_sum["kpis"]["data_state"] == "verified"
     assert recovered_sum["kpis"]["total_leads"] == 1
+
+    # 5. Google Sheets missing 'values' or invalid header row fails closed instead of returning verified zero!
+    bad_header_conn = GoogleSheetsReadConnector(
+        live_fetcher=make_google_sheets_fetcher(
+            env={"SH_ENV": "synth-bearer", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"values": [["col_a", "col_b"]]})),
+        )
+    )
+    bad_hdr_res = await bad_header_conn.fetch_leads(ORG_A, unbounded_binding, now - timedelta(days=30), now, now=now)
+    assert bad_hdr_res.records is None and bad_hdr_res.status == "unavailable"
+    assert "missing required lead columns" in bad_hdr_res.detail
+
+    empty_tab_conn = GoogleSheetsReadConnector(
+        live_fetcher=make_google_sheets_fetcher(
+            env={"SH_ENV": "synth-bearer", "REPORTS_WORKSPACE_CONNECTORS": auth_map},
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"range": "Leads!A:J"})),
+        )
+    )
+    empty_tab_res = await empty_tab_conn.fetch_leads(ORG_A, unbounded_binding, now - timedelta(days=30), now, now=now)
+    assert empty_tab_res.records is None and empty_tab_res.status == "unavailable"
+
+    # 6. Out-of-order concurrent syncs: an older sync finishing AFTER a newer sync MUST be abandoned by sync_generation!
+    call_num = {"n": 0}
+    first_started = asyncio.Event()
+    second_done = asyncio.Event()
+
+    async def _out_of_order_fetcher(_ws, _binding, _start, _end):
+        call_num["n"] += 1
+        my_call = call_num["n"]
+        if my_call == 1:
+            first_started.set()
+            await second_done.wait()
+            return []  # stale older sync would have wiped newer lead if not fenced!
+        return [
+            {
+                "lead_name": "Newer Sync Lead",
+                "lead_type": "form",
+                "channel": "whatconverts",
+                "external_lead_id": "newer-1",
+                "occurred_at": now - timedelta(days=1),
+            }
+        ]
+
+    ooo_repo = ReportsRepository(
+        org_world,
+        connector_registry=ConnectorRegistry(adapters=(WhatConvertsReadConnector(live_fetcher=_out_of_order_fetcher),)),
+    )
+    t1 = asyncio.create_task(ooo_repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now))
+    await first_started.wait()
+    r2 = await ooo_repo.sync_connector(ORG_B, "whatconverts", period="last_30d", now=now + timedelta(seconds=5))
+    second_done.set()
+    r1 = await t1
+    assert r2["synced"] is True and r2["ingested_count"] == 1
+    assert r1["synced"] is False
+    ooo_sum = await ooo_repo.get_summary(ORG_B, period="last_30d", now=now + timedelta(seconds=10))
+    assert ooo_sum["kpis"]["data_state"] == "verified"
+    assert ooo_sum["kpis"]["total_leads"] == 1

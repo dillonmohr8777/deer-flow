@@ -351,7 +351,7 @@ def make_google_sheets_fetcher(
         if "!" in raw_ref:
             sheet_id, sheet_range = [p.strip() for p in raw_ref.split("!", 1)]
         else:
-            sheet_id, sheet_range = raw_ref, str(binding.metadata.get("sheet_range") or DEFAULT_SHEETS_RANGE).strip()
+            sheet_id, sheet_range = raw_ref, DEFAULT_SHEETS_RANGE
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", sheet_id):
             raise RuntimeError("Google Sheets external_account_ref spreadsheet ID is invalid")
 
@@ -385,14 +385,21 @@ def make_google_sheets_fetcher(
         if not isinstance(payload, dict):
             raise RuntimeError("Google Sheets API returned malformed JSON object")
         if "values" not in payload:
-            if "range" in payload:
-                return []
-            raise RuntimeError("Google Sheets API response missing range/values")
+            raise RuntimeError("Google Sheets tab returned no header row; cannot verify lead-log schema")
         values = payload["values"]
-        if not isinstance(values, list):
-            raise RuntimeError("Google Sheets API returned non-list 'values'")
-        if len(values) < 2:
-            return []
+        if not isinstance(values, list) or len(values) < 1 or not isinstance(values[0], list):
+            raise RuntimeError("Google Sheets API returned missing or invalid header row")
+
+        header_row = [str(col).strip().lower().replace(" ", "_") for col in values[0]]
+        header_set = {col for col in header_row if col}
+        if not (
+            (header_set & {"lead_name", "name"})
+            and (header_set & {"lead_type", "type"})
+            and (header_set & {"occurred_at", "date"})
+        ):
+            raise RuntimeError(
+                "Google Sheets header row is missing required lead columns (lead_name/name, lead_type/type, occurred_at/date)"
+            )
 
         bounded_match = _BOUNDED_A1_RANGE_RE.fullmatch(sheet_range)
         if bounded_match is not None:
@@ -405,9 +412,11 @@ def make_google_sheets_fetcher(
                     "use an unbounded range such as 'Leads!A:J' to prevent truncated syncs."
                 )
 
+        if len(values) < 2:
+            return []
+
         window_start = start_at.replace(tzinfo=UTC) if start_at.tzinfo is None else start_at.astimezone(UTC)
         window_end = end_at.replace(tzinfo=UTC) if end_at.tzinfo is None else end_at.astimezone(UTC)
-        header_row = [str(col).strip().lower().replace(" ", "_") for col in values[0]]
         records: list[dict[str, Any]] = []
         for raw_row in values[1:]:
             if not isinstance(raw_row, list) or not any(str(c).strip() for c in raw_row):

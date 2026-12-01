@@ -149,7 +149,6 @@ class ReportConnectorsResponse(BaseModel):
 class BindConnectorRequest(_StrictBody):
     external_account_ref: str | None = Field(default=None, max_length=200)
     credential_ref: str | None = Field(default=None, max_length=64)
-    sheet_range: str | None = Field(default=None, max_length=120)
 
     @field_validator("external_account_ref")
     @classmethod
@@ -163,14 +162,6 @@ class BindConnectorRequest(_StrictBody):
     @classmethod
     def _validate_cred_ref(cls, value: str | None) -> str | None:
         return validate_credential_ref_name(value)
-
-    @field_validator("sheet_range")
-    @classmethod
-    def _clean_sheet_range(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned or None
 
 
 class SyncConnectorRequest(_StrictBody):
@@ -353,7 +344,6 @@ async def bind_report_connector(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     repo = _get_reports_repo(request)
-    meta = {"sheet_range": body.sheet_range} if body.sheet_range else {}
     try:
         snapshot = await repo.upsert_connector_binding(
             workspace_id,
@@ -363,7 +353,7 @@ async def bind_report_connector(
             credential_ref=auth_cred_ref,
             last_synced_at=None,
             detail="Binding saved; run sync to verify live feed.",
-            metadata=meta,
+            metadata={},
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

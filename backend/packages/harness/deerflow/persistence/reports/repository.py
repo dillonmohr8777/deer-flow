@@ -242,6 +242,7 @@ class ReportsRepository:
                     existing.external_account_ref != external_account_ref
                     or existing.credential_ref != credential_ref
                 )
+                prev_gen = int((existing.metadata_json or {}).get("sync_generation") or 0)
                 if binding_changed:
                     # Isolate new binding: purge old account's leads and clear old coverage before accepting new syncs.
                     await session.execute(
@@ -253,9 +254,12 @@ class ReportsRepository:
                     base_meta = dict(metadata or {})
                     for cov_key in ("synced_window_start", "synced_window_end", "coverage_complete", "quarantined_count"):
                         base_meta.pop(cov_key, None)
+                    base_meta["sync_generation"] = prev_gen + 1
                     existing.metadata_json = base_meta
                 elif metadata is not None:
-                    existing.metadata_json = dict(metadata)
+                    merged_meta = dict(metadata)
+                    merged_meta["sync_generation"] = prev_gen + 1
+                    existing.metadata_json = merged_meta
                 existing.status = status
                 existing.external_account_ref = external_account_ref
                 existing.credential_ref = credential_ref
@@ -483,15 +487,23 @@ class ReportsRepository:
         anchor = _utc_dt(now) if now is not None else datetime.now(UTC)
         start_at, end_at = resolve_period_window(period, now=anchor)
 
-        async with self.session_factory() as session:
+        my_sync_generation: int | None = None
+        async with self.session_factory() as session, session.begin():
             existing = (
                 await session.execute(
-                    select(ReportConnectorBindingRow).where(
+                    select(ReportConnectorBindingRow)
+                    .where(
                         ReportConnectorBindingRow.workspace_id == workspace_id,
                         ReportConnectorBindingRow.connector_key == connector_key,
                     )
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
+            if existing is not None:
+                start_meta = dict(existing.metadata_json or {})
+                my_sync_generation = int(start_meta.get("sync_generation") or 0) + 1
+                start_meta["sync_generation"] = my_sync_generation
+                existing.metadata_json = start_meta
 
         expected_binding_id = existing.id if existing is not None else None
         expected_account_ref = existing.external_account_ref if existing is not None else None
@@ -521,9 +533,8 @@ class ReportsRepository:
         )
         if read_result.records is None:
             if read_result.status == "unavailable" and expected_binding_id is not None:
-                # Persist degraded feed state on live-read failure so connector health and KPI
-                # summaries never continue presenting stale prior coverage as verified, while
-                # retaining stored lead rows for recovery once the upstream feed recovers.
+                # Persist degraded feed state on live-read failure ONLY if this sync generation
+                # is still current, so a late failed fetch can never overwrite a newer successful sync.
                 async with self.session_factory() as session, session.begin():
                     failed_row = (
                         await session.execute(
@@ -540,6 +551,7 @@ class ReportsRepository:
                         and failed_row.id == expected_binding_id
                         and failed_row.external_account_ref == expected_account_ref
                         and failed_row.credential_ref == expected_cred_ref
+                        and int((failed_row.metadata_json or {}).get("sync_generation") or 0) == my_sync_generation
                     ):
                         meta = dict(failed_row.metadata_json or {})
                         meta["coverage_complete"] = False
@@ -570,8 +582,8 @@ class ReportsRepository:
         batch_key_counts: dict[str, int] = {}
         async with self.session_factory() as session, session.begin():
             # Fence sync writes under the binding row lock BEFORE mutating any leads:
-            # if the binding was removed or rebound to a different account/credential mid-fetch,
-            # abandon the stale fetch result cleanly without inserting old-account leads.
+            # if the binding was removed, rebound, or superseded by a newer sync generation,
+            # abandon the stale fetch result cleanly without mutating newer leads or coverage.
             row_to_update = (
                 await session.execute(
                     select(ReportConnectorBindingRow)
@@ -587,6 +599,7 @@ class ReportsRepository:
                 or row_to_update.id != expected_binding_id
                 or row_to_update.external_account_ref != expected_account_ref
                 or row_to_update.credential_ref != expected_cred_ref
+                or int((row_to_update.metadata_json or {}).get("sync_generation") or 0) != my_sync_generation
             ):
                 return {
                     "connector_key": connector_key,
@@ -597,7 +610,7 @@ class ReportsRepository:
                     "removed_count": 0,
                     "quarantined_count": 0,
                     "coverage_complete": False,
-                    "detail": "Connector binding changed during sync; abandoned stale fetch result.",
+                    "detail": "Connector binding or sync generation changed during sync; abandoned stale fetch result.",
                 }
 
             for item in read_result.records:
