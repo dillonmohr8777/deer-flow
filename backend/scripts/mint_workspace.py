@@ -98,7 +98,7 @@ async def _existing_workspace(session, name: str, owner_id: str):
     from deerflow.persistence.organizations.model import OrganizationMemberRow, OrganizationRow
 
     stmt = (
-        select(OrganizationRow)
+        select(OrganizationRow, OrganizationMemberRow.status)
         .join(OrganizationMemberRow, OrganizationMemberRow.organization_id == OrganizationRow.id)
         .where(
             OrganizationRow.name == name,
@@ -108,7 +108,10 @@ async def _existing_workspace(session, name: str, owner_id: str):
         )
         .limit(1)
     )
-    return await session.scalar(stmt)
+    row = (await session.execute(stmt)).first()
+    if row is None:
+        return None, None
+    return row[0], row[1]
 
 
 async def run(args) -> dict:
@@ -138,7 +141,12 @@ async def run(args) -> dict:
                 raise SystemExit(f"No active account for owner email; ask them to sign in once first (or use invitations). email={args.owner_email}")
             if operator is None or operator.system_role != "admin":
                 raise SystemExit("Operator must be an active global admin account")
-            existing = await _existing_workspace(session, args.name, str(owner.id))
+            existing, existing_member_status = await _existing_workspace(session, args.name, str(owner.id))
+            if existing is not None and existing_member_status != "active" and not args.restore_revoked:
+                raise SystemExit(
+                    "Existing workspace matches name but owner membership is inactive; "
+                    "pass --restore-revoked to explicitly restore access."
+                )
 
         receipt["owner_user_id"] = str(owner.id)
         receipt["operator_user_id"] = str(operator.id)
@@ -189,8 +197,16 @@ async def run(args) -> dict:
                     if member is None:
                         session.add(OrganizationMemberRow(organization_id=organization_id, user_id=user_id, role="owner", status="active", created_at=now, updated_at=now))
                         receipt["steps"].append(f"member added: {user_id} owner")
-                    elif member.status != "active" or member.role != "owner":
+                    elif member.status != "active":
+                        if not args.restore_revoked:
+                            raise SystemExit(
+                                f"Refusing to reactivate inactive membership for user {user_id}; "
+                                "pass --restore-revoked to explicitly restore access."
+                            )
                         member.status, member.role, member.updated_at = "active", "owner", now
+                        receipt["steps"].append(f"member restored: {user_id} owner")
+                    elif member.role != "owner":
+                        member.role, member.updated_at = "owner", now
                         receipt["steps"].append(f"member updated: {user_id} owner")
 
         if args.brand_name:
@@ -232,7 +248,7 @@ async def run(args) -> dict:
                     receipt["steps"].append(f"agent: {agent_src.name}")
 
             instructions_file = seed_dir / "project-instructions.md"
-            if args.project_name and instructions_file.is_file():
+            if args.project_name:
                 from deerflow.persistence.projects.model import ProjectRow
                 from deerflow.persistence.projects.sql import ProjectDocumentRepository, ProjectRepository
                 from deerflow.projects.documents import add_staged_document, stage_document_bytes
@@ -240,7 +256,8 @@ async def run(args) -> dict:
                 async with session_factory() as session:
                     project = await session.scalar(select(ProjectRow).where(ProjectRow.organization_id == organization_id, ProjectRow.name == args.project_name, ProjectRow.status == "active").limit(1))
                 if project is None:
-                    created = await ProjectRepository(session_factory).create(name=args.project_name, instructions=instructions_file.read_text(encoding="utf-8"), user_id=storage_user_id)
+                    instructions_text = instructions_file.read_text(encoding="utf-8") if instructions_file.is_file() else ""
+                    created = await ProjectRepository(session_factory).create(name=args.project_name, instructions=instructions_text, user_id=storage_user_id)
                     project_id = created["id"]
                     if created.get("organization_id") != organization_id:
                         raise SystemExit("project landed in the wrong organization; stopping")
@@ -288,6 +305,7 @@ def main() -> None:
     parser.add_argument("--seed-dir")
     parser.add_argument("--project-name")
     parser.add_argument("--overwrite-seed", action="store_true")
+    parser.add_argument("--restore-revoked", action="store_true", help="explicitly allow reactivating an inactive membership")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
