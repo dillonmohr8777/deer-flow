@@ -189,6 +189,7 @@ describe("the client sidebar", () => {
     expect(screen.getByText("Start Here / Academy")).not.toBeNull();
     for (const name of [
       "Approvals",
+      "Reports & Leads",
       "Command Center",
       "OpenAI crew",
       "Workflows",
@@ -250,6 +251,7 @@ describe("the internal sidebar", () => {
       for (const href of [
         "/workspace/control-panel",
         "/workspace/agents/momobot-max/chats/new",
+        "/workspace/reports",
         "/workspace/scheduled-tasks",
         "/workspace/chats",
         "/workspace/start-here",
