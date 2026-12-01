@@ -442,14 +442,14 @@ async def fireflies_list_meetings(runtime: Runtime, limit: int = 8) -> str:
         )
 
     env = os.environ
-    client = FirefliesClient(env=env)
-    if not client.is_configured:
-        return json.dumps({"ok": False, "provider": "fireflies", "configured": False, "error": "FIREFLIES_API_KEY is not configured."})
-
+    raw_cred = (env.get("FIREFLIES_API_KEY") or "").strip()
     try:
+        client = FirefliesClient(env=env)
+        if not client.is_configured:
+            return json.dumps({"ok": False, "provider": "fireflies", "configured": False, "error": "FIREFLIES_API_KEY is not configured."})
         bound, _binding, meetings = await client.list_workspace_meetings(ws_id, env=env, limit=max(1, min(20, int(limit))))
     except FirefliesError as exc:
-        return json.dumps({"ok": False, "provider": "fireflies", "error": scrub_fireflies_secret(str(exc), client.cred_for_scrubbing)})
+        return json.dumps({"ok": False, "provider": "fireflies", "error": scrub_fireflies_secret(str(exc), raw_cred)})
 
     if not bound:
         return json.dumps(

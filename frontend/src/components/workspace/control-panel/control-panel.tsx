@@ -162,6 +162,7 @@ type FirefliesMeetingsResponsePayload = {
   configured: boolean;
   reachable: boolean;
   workspace_bound: boolean;
+  truncated?: boolean;
   keywords?: string[];
   meetings: FirefliesMeetingPayload[];
   error?: string | null;
@@ -1229,8 +1230,12 @@ export function ControlPanelBody() {
                   ) : firefliesQuery.data?.configured &&
                     firefliesQuery.data.reachable &&
                     firefliesQuery.data.workspace_bound ? (
-                    <StatusTag tone="ok">
-                      Fireflies ({firefliesQuery.data.meetings.length} synced)
+                    <StatusTag
+                      tone={firefliesQuery.data.truncated ? "attention" : "ok"}
+                    >
+                      {firefliesQuery.data.truncated
+                        ? `Fireflies (${firefliesQuery.data.meetings.length} shown, partial)`
+                        : `Fireflies (${firefliesQuery.data.meetings.length} synced)`}
                     </StatusTag>
                   ) : firefliesQuery.data?.configured &&
                     !firefliesQuery.data.workspace_bound ? (
@@ -1241,6 +1246,20 @@ export function ControlPanelBody() {
                     <StatusTag tone="idle">Not connected</StatusTag>
                   )}
                 </div>
+                {firefliesQuery.data?.configured &&
+                firefliesQuery.data.reachable &&
+                firefliesQuery.data.workspace_bound &&
+                firefliesQuery.data.truncated ? (
+                  <p
+                    role="status"
+                    data-testid="fireflies-truncated-warning"
+                    className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    {firefliesQuery.data.error?.trim()
+                      ? firefliesQuery.data.error
+                      : "Fireflies scan reached its pagination safety limit; older bound transcripts may not be shown."}
+                  </p>
+                ) : null}
                 {firefliesQuery.data?.configured &&
                 !firefliesQuery.data.reachable ? (
                   <div
