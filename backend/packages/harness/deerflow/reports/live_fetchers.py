@@ -33,14 +33,22 @@ MAX_WHATCONVERTS_PAGES = 40
 DEFAULT_SHEETS_RANGE = "Leads!A:J"
 
 
+_A1_CELL_REF_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?\d+$")
+_ROW_ONLY_REF_RE = re.compile(r"^\d+$")
+
+
 def _is_unbounded_sheet_range(sheet_range: str) -> bool:
-    """Allow only unbounded column ranges (e.g. 'Leads!A:J') or bare sheet names (no row bounds)."""
+    """Allow only unbounded column ranges (e.g. 'Leads!A:J') or bare sheet names (e.g. 'Sheet1')."""
     cleaned = (sheet_range or "").strip()
     if not cleaned:
         return False
+    if "!" not in cleaned and ":" not in cleaned:
+        if cleaned.startswith("'") and cleaned.endswith("'") and len(cleaned) >= 3:
+            return True
+        return not _A1_CELL_REF_RE.fullmatch(cleaned) and not _ROW_ONLY_REF_RE.fullmatch(cleaned)
     cell_part = cleaned.rsplit("!", 1)[-1].strip()
     if ":" not in cell_part:
-        return "!" not in cleaned and not re.search(r"\d", cell_part)
+        return False
     left, right = [p.strip() for p in cell_part.split(":", 1)]
     return bool(re.fullmatch(r"[A-Za-z]+", left) and re.fullmatch(r"[A-Za-z]+", right))
 

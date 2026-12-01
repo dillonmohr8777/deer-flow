@@ -1538,3 +1538,15 @@ async def test_truncation_guards_and_failed_live_sync_degrades_and_recovers(org_
     assert oob_res["ingested_count"] == 0
     assert oob_res["quarantined_count"] == 1
     assert oob_res["coverage_complete"] is False
+
+    # Bare sheet tab names with digits (e.g. 'Sheet1') are allowed, while A1 cell/row-bounded ranges are rejected.
+    from deerflow.reports.live_fetchers import _is_unbounded_sheet_range
+
+    assert _is_unbounded_sheet_range("Sheet1") is True
+    assert _is_unbounded_sheet_range("Leads2026") is True
+    assert _is_unbounded_sheet_range("'Q1'") is True
+    assert _is_unbounded_sheet_range("Leads!A:J") is True
+    assert _is_unbounded_sheet_range("A1:J3") is False
+    assert _is_unbounded_sheet_range("Leads!A1:J3") is False
+    assert _is_unbounded_sheet_range("A1") is False
+    assert _is_unbounded_sheet_range("Sheet1!A1") is False
