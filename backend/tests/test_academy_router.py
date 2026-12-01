@@ -107,8 +107,16 @@ def test_curriculum_is_well_formed():
     assert len(momobot["lessons"]) == 6
     assert momobot["lessons"][0]["id"] == "momobot-01-meet-momo"
     assert all(lesson["video_slot"] is None for lesson in momobot["lessons"])
-    assert len(ACADEMY_VIDEO_STEMS) == 17
+    assert len(ACADEMY_VIDEO_STEMS) == 22
     assert {"00-platform-tour", "staff-quick-start-20261104", "14-week-by-week", "15-month-by-month"} <= ACADEMY_VIDEO_STEMS
+    video_production = next(track for track in TRACKS if track["id"] == "work-video-production")
+    assert [lesson["video_slot"] for lesson in video_production["lessons"]] == [
+        "16-video-stack",
+        "17-momo-ads",
+        "18-footage-to-cut",
+        "19-lessons-in-my-voice",
+        "20-video-qa-release",
+    ]
     roles = next(track for track in TRACKS if track["id"] == "work-roles")
     assert len(roles["lessons"]) == 10
     assert TRACKS[0]["id"] == "work-foundations"
