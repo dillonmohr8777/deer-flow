@@ -19,6 +19,7 @@ import {
   UsersIcon,
 } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -45,18 +46,25 @@ import { cn } from "@/lib/utils";
 
 import {
   buildChatPromptHref,
+  buildGuidedIntakePrompt,
+  buildOneTimeDraftHref,
   CONNECT_REPORTING_PROMPT,
   CREATE_SOMETHING_CARDS,
   DAY_ONE_CHECKLIST,
   KICKOFF_ROADMAP_PHASES,
   MEETING_NOTES_PROMPT,
+  OWNER_INTAKE_ASSETS,
+  OWNER_INTAKE_SPRINTS,
   readActionItems,
   readChecklistState,
   REPORTING_CONNECTIONS,
+  saveOneTimeDraftPrompt,
   WORKSPACE_TEAM_ROLES,
   writeActionItems,
   writeChecklistState,
   type LocalActionItem,
+  type OwnerAssetId,
+  type OwnerSprintId,
 } from "./control-panel-data";
 
 import styles from "./control-panel.module.css";
@@ -126,6 +134,14 @@ type PublishingStatusPayload = {
     account_count?: number | null;
     error?: string | null;
   };
+  gbp_effective_mode?:
+    | "direct_and_buffer"
+    | "direct_only"
+    | "direct_dry_run"
+    | "buffer_drafts_ready"
+    | "not_connected";
+  gbp_owner_summary?: string;
+  browser_control_available?: boolean;
 };
 
 async function fetchPublishingStatus(
@@ -323,6 +339,7 @@ export function ControlPanelPage() {
 }
 
 export function ControlPanelBody() {
+  const router = useRouter();
   const { user } = useAuth();
   const isClient = useIsClient();
   const { agents, isLoading: agentsLoading } = useAgents();
@@ -377,6 +394,46 @@ export function ControlPanelBody() {
     scopeKey ? readActionItems(scopeKey) : [],
   );
   const [newActionText, setNewActionText] = useState("");
+  const [intakeOpen, setIntakeOpen] = useState(false);
+  const [intakeAssets, setIntakeAssets] = useState<OwnerAssetId[]>([
+    "brand_name",
+    "business_focus",
+  ]);
+  const [intakeSprint, setIntakeSprint] =
+    useState<OwnerSprintId>("brand_and_logo");
+  const [intakeError, setIntakeError] = useState<string | null>(null);
+
+  const toggleIntakeAsset = (assetId: OwnerAssetId) => {
+    setIntakeError(null);
+    setIntakeAssets((prev) =>
+      prev.includes(assetId)
+        ? prev.filter((item) => item !== assetId)
+        : [...prev, assetId],
+    );
+  };
+
+  const launchGuidedIntake = () => {
+    setIntakeError(null);
+    const prompt = buildGuidedIntakePrompt({
+      workspaceName: activeWorkspaceName,
+      selectedAssets: intakeAssets,
+      sprintId: intakeSprint,
+    });
+    const draftKey = saveOneTimeDraftPrompt(prompt);
+    if (!draftKey) {
+      setIntakeError(
+        "Could not save your guided intake prompt because browser session storage is unavailable or full. Free storage space or use Open Chat directly.",
+      );
+      return;
+    }
+    const href = buildOneTimeDraftHref({
+      isClient,
+      agents,
+      agentsLoading,
+      draftKey,
+    });
+    router.push(href);
+  };
 
   useEffect(() => {
     if (!scopeKey) {
@@ -495,14 +552,57 @@ export function ControlPanelBody() {
       }
       if (conn.id === "gbp") {
         const g = pub.gbp;
+        const boundIds = new Set(pub.buffer.bound_channel_ids ?? []);
+        const bufferGbpChannels =
+          pub.buffer.configured &&
+          pub.buffer.reachable &&
+          pub.buffer.workspace_bound &&
+          boundIds.size > 0
+            ? pub.buffer.channels.filter((ch) => {
+                if (!boundIds.has(ch.id)) {
+                  return false;
+                }
+                const svc = (ch.service || "")
+                  .trim()
+                  .toLowerCase()
+                  .replaceAll("-", "")
+                  .replaceAll("_", "");
+                return (
+                  svc === "googlebusiness" ||
+                  svc === "googlebusinessprofile" ||
+                  svc === "gbp"
+                );
+              })
+            : [];
+        const hasBufferGbp =
+          pub.gbp_effective_mode === "not_connected"
+            ? false
+            : pub.gbp_effective_mode === "buffer_drafts_ready" ||
+              bufferGbpChannels.length > 0;
         if (!g.configured) {
+          if (hasBufferGbp) {
+            const names = bufferGbpChannels
+              .map((ch) => ch.display_name || ch.name)
+              .join(", ");
+            return {
+              ...conn,
+              status: "connected" as const,
+              statusLabel: pub.buffer.dry_run
+                ? "Connected via Buffer (Dry run)"
+                : "Connected via Buffer (Drafts ready)",
+              tone: "active" as const,
+              detail:
+                pub.gbp_owner_summary?.trim() ||
+                `Google Business Profile${names ? ` (${names})` : ""} is connected through Buffer for approval-gated drafts. Direct Google OAuth is optional and only needed later for live review replies and insights.`,
+            };
+          }
           return {
             ...conn,
             status: "not_connected" as const,
             statusLabel: "Not configured",
             tone: "idle" as const,
             detail:
-              "Authorize GBP OAuth credentials (business.manage) to enable live Google Business Profile posts and reviews.",
+              "Authorize GBP OAuth credentials (business.manage) or connect a Google Business Profile channel in Buffer to enable approval-gated updates.",
           };
         }
         if (!g.reachable) {
@@ -515,6 +615,19 @@ export function ControlPanelBody() {
           };
         }
         if (!g.workspace_bound) {
+          if (hasBufferGbp) {
+            return {
+              ...conn,
+              status: "connected" as const,
+              statusLabel: pub.buffer.dry_run
+                ? "Connected via Buffer (Dry run)"
+                : "Connected via Buffer (Drafts ready)",
+              tone: "active" as const,
+              detail:
+                pub.gbp_owner_summary?.trim() ||
+                "Google Business Profile posting is connected through Buffer. Bind a direct Google location later if you also want live review replies and insights.",
+            };
+          }
           return {
             ...conn,
             status: "not_connected" as const,
@@ -721,6 +834,17 @@ export function ControlPanelBody() {
 
         <div className={styles.heroActions}>
           <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className={styles.heroBtnSecondary}
+            aria-expanded={intakeOpen}
+            onClick={() => setIntakeOpen((prev) => !prev)}
+          >
+            <SparklesIcon className="size-4" />
+            {intakeOpen ? "Close Guided Intake" : "Guided Account Manager"}
+          </Button>
+          <Button
             asChild
             variant="outline"
             size="sm"
@@ -739,6 +863,133 @@ export function ControlPanelBody() {
           </Button>
         </div>
       </header>
+
+      {intakeOpen ? (
+        <section
+          className={styles.sheetCard}
+          aria-labelledby="guided-am-intake-heading"
+          data-testid="guided-am-intake-panel"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className={pageStyles.eyebrow}>
+                One-Window Business Owner Setup
+              </p>
+              <h2
+                id="guided-am-intake-heading"
+                className="mt-0.5 text-lg font-bold"
+              >
+                Tell Your AI Account Manager Where You Are Starting
+              </h2>
+              <p className="text-muted-foreground mt-1 max-w-2xl text-xs leading-relaxed">
+                Check what your business already has and pick one sprint for
+                today. MomoBot stays locked to that exact step right inside this
+                workspace without jumping ahead to analytics or paid ads.
+              </p>
+            </div>
+            <StatusTag
+              tone={
+                publishingQuery.data?.browser_control_available
+                  ? "ok"
+                  : "attention"
+              }
+            >
+              {publishingQuery.data?.browser_control_available
+                ? "Live Browser Ready"
+                : "Chat + Approvals Mode"}
+            </StatusTag>
+          </div>
+
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide">
+                1. What you already have
+              </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {OWNER_INTAKE_ASSETS.map((asset) => {
+                  const selected = intakeAssets.includes(asset.id);
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => toggleIntakeAsset(asset.id)}
+                      className={cn(
+                        "rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                        selected
+                          ? "border-[#1F7A66] bg-[#1F7A66]/10 text-[#1F7A66] dark:border-[#33A98F] dark:text-[#33A98F]"
+                          : "border-border text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {asset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wide">
+                2. Pick one sprint for today
+              </p>
+              <div className="mt-2 grid gap-2">
+                {OWNER_INTAKE_SPRINTS.map((sprint) => {
+                  const active = intakeSprint === sprint.id;
+                  return (
+                    <button
+                      key={sprint.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setIntakeSprint(sprint.id)}
+                      className={cn(
+                        "rounded-lg border p-2.5 text-left text-xs transition-colors",
+                        active
+                          ? "border-[#1F7A66] bg-[#1F7A66]/10 dark:border-[#33A98F]"
+                          : "border-border hover:bg-muted/40",
+                      )}
+                    >
+                      <p className="font-semibold">{sprint.label}</p>
+                      <p className="text-muted-foreground mt-0.5">
+                        {sprint.summary}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+            <div className="space-y-1">
+              <p className="text-muted-foreground text-xs">
+                Selected: {intakeAssets.length} asset
+                {intakeAssets.length === 1 ? "" : "s"} · Focus locked to{" "}
+                {
+                  OWNER_INTAKE_SPRINTS.find((s) => s.id === intakeSprint)?.label
+                }
+              </p>
+              {intakeError ? (
+                <p
+                  role="alert"
+                  data-testid="guided-intake-storage-error"
+                  className="text-xs font-medium text-red-600 dark:text-red-400"
+                >
+                  {intakeError}
+                </p>
+              ) : null}
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              className={styles.heroBtnPrimary}
+              onClick={launchGuidedIntake}
+            >
+              <span>Start Focused Sprint in Chat</span>
+              <ArrowRightIcon className="size-3.5" />
+            </Button>
+          </div>
+        </section>
+      ) : null}
 
       <section
         className={styles.summaryStrip}

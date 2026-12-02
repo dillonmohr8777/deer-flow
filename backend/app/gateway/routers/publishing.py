@@ -12,13 +12,15 @@ receive their active workspace's bindings and live read-only status.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from app.gateway.browser_capability import browser_capability
 from app.gateway.deps import get_current_user_from_request
 from deerflow.approvals.workflow import InvalidPayloadError
 from deerflow.integrations.buffer import (
@@ -103,10 +105,88 @@ class GbpStatusResponse(BaseModel):
     error: str | None = None
 
 
+GbpEffectiveMode = Literal[
+    "direct_and_buffer",
+    "direct_only",
+    "direct_dry_run",
+    "buffer_drafts_ready",
+    "not_connected",
+]
+
+
 class PublishingStatusResponse(BaseModel):
     workspace_id: str
     buffer: BufferStatusResponse
     gbp: GbpStatusResponse
+    gbp_effective_mode: GbpEffectiveMode = "not_connected"
+    gbp_owner_summary: str = ""
+    browser_control_available: bool = False
+
+
+def _is_buffer_gbp_channel(channel: BufferChannelSummary) -> bool:
+    service = (channel.service or "").strip().lower().replace("-", "").replace("_", "")
+    return service in {"googlebusiness", "googlebusinessprofile", "gbp"}
+
+
+def _resolve_gbp_effective_status(
+    buffer_state: BufferStatusResponse,
+    gbp_state: GbpStatusResponse,
+) -> tuple[GbpEffectiveMode, str]:
+    """Summarize Google Business Profile readiness in plain English without contradicting Buffer."""
+    direct_bound = gbp_state.configured and gbp_state.reachable and gbp_state.workspace_bound
+    direct_live = direct_bound and not gbp_state.dry_run
+    direct_dry_run = direct_bound and gbp_state.dry_run
+    bound_ids = set(buffer_state.bound_channel_ids)
+    buffer_gbp_channels = (
+        [
+            ch
+            for ch in buffer_state.channels
+            if ch.id in bound_ids and _is_buffer_gbp_channel(ch)
+        ]
+        if (buffer_state.configured and buffer_state.reachable and buffer_state.workspace_bound and bound_ids)
+        else []
+    )
+    buffer_ready = len(buffer_gbp_channels) > 0
+
+    if direct_live and buffer_ready:
+        return (
+            "direct_and_buffer",
+            "Google Business Profile is connected directly and through Buffer for approval-gated posts, review replies, and insights.",
+        )
+    if direct_live:
+        return (
+            "direct_only",
+            "Google Business Profile is connected directly for approval-gated posts, reviews, and insights.",
+        )
+    if buffer_ready:
+        names = ", ".join(ch.display_name or ch.name for ch in buffer_gbp_channels)
+        mode_note = "dry-run drafts" if buffer_state.dry_run else "approval-gated drafts"
+        extra = (
+            " Direct Google OAuth is currently in dry-run simulation mode."
+            if direct_dry_run
+            else " Direct Google OAuth is optional and only needed later for live review replies and insights."
+        )
+        return (
+            "buffer_drafts_ready",
+            f"Google Business Profile ({names}) is connected via Buffer for {mode_note}.{extra}",
+        )
+    if direct_dry_run:
+        return (
+            "direct_dry_run",
+            "Google Business Profile direct connection is bound in dry-run simulation mode. Turn off dry-run when ready for live posts and review replies.",
+        )
+    return (
+        "not_connected",
+        "Google Business Profile is not connected yet. Connect a GBP channel in Buffer or authorize direct Google Business Profile OAuth.",
+    )
+
+
+def _live_browser_available() -> bool:
+    from deerflow.config import get_app_config
+
+    with contextlib.suppress(Exception):
+        return bool(browser_capability(get_app_config()).available)
+    return False
 
 
 class GbpOverviewResponse(BaseModel):
@@ -300,10 +380,14 @@ async def get_publishing_status(request: Request) -> PublishingStatusResponse:
     is_admin = getattr(user, "system_role", None) == "admin"
     buffer_state = await _buffer_status(ws_id, is_admin=is_admin)
     gbp_state = await _gbp_status(ws_id, is_admin=is_admin)
+    gbp_effective_mode, gbp_owner_summary = _resolve_gbp_effective_status(buffer_state, gbp_state)
     return PublishingStatusResponse(
         workspace_id=ws_id,
         buffer=buffer_state,
         gbp=gbp_state,
+        gbp_effective_mode=gbp_effective_mode,
+        gbp_owner_summary=gbp_owner_summary,
+        browser_control_available=_live_browser_available(),
     )
 
 
