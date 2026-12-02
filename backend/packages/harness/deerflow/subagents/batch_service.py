@@ -192,9 +192,21 @@ class SubagentBatchService:
         batch = await self._repository.cancel_batch(batch_id, user_id=user_id)
         if batch is None:
             return None
-        for item_id, execution_id in list(self._execution_ids.items()):
-            if self._item_batches.get(item_id) == batch_id:
-                request_cancel_background_task(execution_id)
+        from deerflow.runtime.user_context import WorkspaceStorageContext, reset_storage_context, set_storage_context
+
+        ctx_tok = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=user_id,
+                storage_user_id=user_id,
+                organization_id=batch.get("organization_id"),
+            )
+        )
+        try:
+            for item_id, execution_id in list(self._execution_ids.items()):
+                if self._item_batches.get(item_id) == batch_id:
+                    request_cancel_background_task(execution_id)
+        finally:
+            reset_storage_context(ctx_tok)
         # Normal ids are not prefixed; the renew loop observes the durable
         # cancellation within lease_seconds/3. Keeping cancellation durable is
         # what lets another worker own the HTTP control request safely.
@@ -203,8 +215,22 @@ class SubagentBatchService:
     async def _execute_item(self, item: dict[str, Any]) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        from deerflow.runtime.user_context import WorkspaceStorageContext, reset_storage_context, set_storage_context
+
+        batch = item["batch"]
+        batch_uid = batch.get("user_id")
+        ctx_tok = (
+            set_storage_context(
+                WorkspaceStorageContext(
+                    actor_user_id=batch_uid,
+                    storage_user_id=batch_uid,
+                    organization_id=batch.get("organization_id"),
+                )
+            )
+            if batch_uid
+            else None
+        )
         try:
-            batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
             spec = batch["execution_spec"]
             config = SubagentConfig(**spec["subagent_config"])
@@ -392,6 +418,8 @@ class SubagentBatchService:
             self._item_batches.pop(item_id, None)
             if execution_id is not None:
                 cleanup_background_task(execution_id)
+            if ctx_tok is not None:
+                reset_storage_context(ctx_tok)
 
     async def _check_acceptance_with_lease(self, item, result, app_config):
         """Keep a completed execution leased until its advisory check drains."""

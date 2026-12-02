@@ -519,12 +519,15 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
     outputs_seq = iter([png_stub_1, png_stub_2])
     monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(next(outputs_seq)))
 
-    out_dir = tmp_path / "outputs"
-    out_dir.mkdir()
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "df-home"))
+    from deerflow.config.paths import get_paths
+
+    out_dir = get_paths().sandbox_outputs_dir("thread-img-1", user_id="s-img")
+    out_dir.mkdir(parents=True, exist_ok=True)
     tok_u = set_current_user(SimpleNamespace(id="u-img", system_role="user"))
     tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-img", storage_user_id="s-img", organization_id="ws_img_1"))
     try:
-        rt = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(out_dir)}})
+        rt = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-img-1"}, state={"thread_data": {"outputs_path": str(out_dir)}})
         first = json.loads(await generate_image.coroutine(runtime=rt, prompt="Modern editorial graphic for GBP post", filename="creative.png"))
         assert first["ok"] is True
         assert first["virtual_path"] == "/mnt/user-data/outputs/creative.png"
@@ -576,12 +579,12 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
         monkeypatch.setenv("MOMO_IMAGE_QUOTA_PATH", str(tmp_path / "shared-quota.json"))
         monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "1")
         monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(png_stub_1))
-        thread_a_out = tmp_path / "thread-a" / "outputs"
-        thread_b_out = tmp_path / "thread-b" / "outputs"
-        thread_a_out.mkdir(parents=True)
-        thread_b_out.mkdir(parents=True)
-        rt_a = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_a_out)}})
-        rt_b = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_b_out)}})
+        thread_a_out = get_paths().sandbox_outputs_dir("thread-a", user_id="s-img")
+        thread_b_out = get_paths().sandbox_outputs_dir("thread-b", user_id="s-img")
+        thread_a_out.mkdir(parents=True, exist_ok=True)
+        thread_b_out.mkdir(parents=True, exist_ok=True)
+        rt_a = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-a"}, state={"thread_data": {"outputs_path": str(thread_a_out)}})
+        rt_b = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-b"}, state={"thread_data": {"outputs_path": str(thread_b_out)}})
         res_a = json.loads(await generate_image.coroutine(runtime=rt_a, prompt="Thread A image generation", filename="a.png"))
         assert res_a["ok"] is True
         res_b = json.loads(await generate_image.coroutine(runtime=rt_b, prompt="Thread B image generation", filename="b.png"))

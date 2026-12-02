@@ -1,6 +1,7 @@
 """Paid-route admission gate: every rule is fail-closed. No network, no provider SDK."""
 
 import json
+import os
 import threading
 
 import pytest
@@ -15,10 +16,16 @@ PRICING = {"currency": "USD", "input_per_million": 5.0, "output_per_million": 25
 NOW = 1_790_000_000  # fixed clock inside one UTC month
 
 
+def _write_private(path, text: str) -> None:
+    path.write_text(text)
+    os.chmod(path, 0o600)
+
+
 @pytest.fixture
 def gate(tmp_path, monkeypatch):
     monkeypatch.delenv("MOMO_ADMISSION_KILL", raising=False)
-    (tmp_path / "holds.json").write_text('{"holds":[]}')
+    os.chmod(tmp_path, 0o700)
+    _write_private(tmp_path / "holds.json", '{"holds":[]}')
     return AdmissionGate(tmp_path, clock=lambda: NOW)
 
 
@@ -39,10 +46,10 @@ def test_unknown_route_denied_and_audited(gate):
 
 
 def test_unresolved_hold_blocks_paid_not_local(gate):
-    gate.holds.write_text('{"holds":[{"id":"native-0.264","amount_usd":"0.264","resolved":false}]}')
+    _write_private(gate.holds, '{"holds":[{"id":"native-0.264","amount_usd":"0.264","resolved":false}]}')
     assert denied(gate, "openrouter") == "unresolved_hold"
     assert gate.reserve("local", 0, "l") is None
-    gate.holds.write_text('{"holds":[{"id":"native-0.264","resolved":true}]}')
+    _write_private(gate.holds, '{"holds":[{"id":"native-0.264","resolved":true}]}')
     assert gate.reserve("openrouter", 1_000, "k")
 
 
@@ -50,12 +57,12 @@ def test_unresolved_hold_blocks_paid_not_local(gate):
 def test_holds_file_missing_or_corrupt_denies(gate, content):
     gate.holds.unlink()
     if content is not None:
-        gate.holds.write_text(content)
+        _write_private(gate.holds, content)
     assert denied(gate, "openrouter") == "holds_unreadable"
 
 
 def test_x_route_frozen_even_with_registry_override(gate):
-    (gate.dir / "registry.json").write_text('{"subcaps":{"x":5000000}}')
+    _write_private(gate.dir / "registry.json", '{"subcaps":{"x":5000000}}')
     assert denied(gate, "x") == "route_frozen"
 
 
@@ -78,18 +85,18 @@ def test_subcap_and_ceiling_are_not_additive(gate):
     gate.reserve("openrouter", 10_000_000, "a")
     assert denied(gate, "openrouter", 1, "b") == "route_subcap"
     # Owner-raised subcaps (registry) still share the one monthly ceiling.
-    (gate.dir / "registry.json").write_text(json.dumps({"subcaps": {"openrouter": 10_000_000, "jevbox_llm": pa.CEILING_MICRO - 10_000_000}}))
+    _write_private(gate.dir / "registry.json", json.dumps({"subcaps": {"openrouter": 10_000_000, "jevbox_llm": pa.CEILING_MICRO - 10_000_000}}))
     gate.reserve("jevbox_llm", pa.CEILING_MICRO - 10_000_000, "c")
     assert denied(gate, "brain_forge", 1, "d") == "monthly_ceiling"  # subcap has room, shared ceiling does not
     assert gate.status()["used_micro"] == pa.CEILING_MICRO
 
 
 def test_registry_can_lower_but_not_add_routes(gate):
-    (gate.dir / "registry.json").write_text('{"subcaps":{"reddit":100,"bogus":5}}')
+    _write_private(gate.dir / "registry.json", '{"subcaps":{"reddit":100,"bogus":5}}')
     gate.reserve("reddit", 100, "a")
     assert denied(gate, "reddit", 1, "b") == "route_subcap"
     assert denied(gate, "bogus") == "unknown_route"
-    (gate.dir / "registry.json").write_text("garbage")
+    _write_private(gate.dir / "registry.json", "garbage")
     assert denied(gate, "reddit", 1, "c") == "registry_unreadable"
 
 
@@ -136,7 +143,8 @@ def test_overrun_is_recorded_not_hidden(gate):
 
 
 def test_month_rollover_drops_settled_keeps_holds(tmp_path):
-    (tmp_path / "holds.json").write_text('{"holds":[]}')
+    os.chmod(tmp_path, 0o700)
+    _write_private(tmp_path / "holds.json", '{"holds":[]}')
     now = [NOW]
     g = AdmissionGate(tmp_path, clock=lambda: now[0])
     g.settle(g.reserve("openrouter", 100, "a"), 100)
@@ -161,7 +169,8 @@ def test_audit_failure_denies(gate, monkeypatch):
 
 
 def test_concurrent_reservations_never_exceed_cap(tmp_path):
-    (tmp_path / "holds.json").write_text('{"holds":[]}')
+    os.chmod(tmp_path, 0o700)
+    _write_private(tmp_path / "holds.json", '{"holds":[]}')
     gates = [AdmissionGate(tmp_path, clock=lambda: NOW) for _ in range(4)]  # separate instances: flock, not the RLock, must serialize
     ok, bad = [], []
 
@@ -255,6 +264,6 @@ def test_factory_wires_gate_default_on_and_off_switch(monkeypatch, tmp_path):
 @pytest.mark.parametrize("route", ["cloud_spark_80h", "glm_team_proxy", "dot_ultrafast"])
 def test_gap_review_routes_registered_but_denied_until_allowed(gate, route):
     assert denied(gate, route) == "route_subcap"  # known (not unknown_route) yet subcap 0
-    (gate.dir / "registry.json").write_text(json.dumps({"subcaps": {route: 5_000}}))
+    _write_private(gate.dir / "registry.json", json.dumps({"subcaps": {route: 5_000}}))
     assert gate.reserve(route, 5_000, "ok")
     assert denied(gate, route, 1, "over") == "route_subcap"
