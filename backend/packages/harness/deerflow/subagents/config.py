@@ -1,7 +1,8 @@
 """Subagent configuration definitions."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -52,16 +53,25 @@ def _default_model_name(app_config: "AppConfig") -> str:
     return app_config.models[0].name
 
 
-def resolve_subagent_model_name(config: SubagentConfig, parent_model: str | None, *, app_config: "AppConfig | None" = None) -> str:
-    """Resolve the effective model name a subagent should use."""
-    if config.model != "inherit":
-        return config.model
+def resolve_subagent_model_name(
+    config: SubagentConfig,
+    parent_model: str | None,
+    *,
+    app_config: "AppConfig | None" = None,
+    authz_context: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve the configured or inherited model, enforcing the caller's model policy at dispatch."""
+    name = parent_model if config.model == "inherit" else config.model
+    if name is None or authz_context is not None:
+        if app_config is None:
+            from deerflow.config import get_app_config
 
-    if parent_model is not None:
-        return parent_model
+            app_config = get_app_config()
+        if name is None:
+            name = _default_model_name(app_config)
+        if authz_context is not None and getattr(getattr(app_config, "authorization", None), "enabled", False) is True:
+            # Lazy import: agent assembly imports the subagent registry.
+            from deerflow.agents.lead_agent.agent import _authorize_model_name
 
-    if app_config is None:
-        from deerflow.config import get_app_config
-
-        app_config = get_app_config()
-    return _default_model_name(app_config)
+            name = _authorize_model_name(name, context=authz_context, app_config=app_config)
+    return name
