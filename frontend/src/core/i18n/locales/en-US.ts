@@ -1375,7 +1375,81 @@ export const enUS: Translations = {
       experience: "Experience",
       audit: "Audit",
       invite: "Invite teammate",
+      connectAi: "Connect your AI",
       about: "About",
+    },
+    connectAi: {
+      title: "Connect your AI",
+      description:
+        "Plug Claude, ChatGPT or another MCP-capable assistant into Momo so you can ask about your clients without opening the app. It reads your assigned clients and stored reports. It never sends, posts or edits anything.",
+      warningTitle: "Before you start",
+      warnings: {
+        password:
+          "Treat the token like a password. Anyone who has it can read your client list and reports.",
+        readOnly:
+          "The token is read-only. It can look things up, but it cannot send, post, change or approve anything.",
+        revoke:
+          "If the token was shared, pasted in a chat or you are unsure who has it, revoke it below and make a new one.",
+        dataLeaves:
+          "What the assistant reads is sent to the AI company behind it. Only connect an assistant your agency allows for client data.",
+      },
+      createTitle: "Create a token",
+      nameLabel: "Token name",
+      namePlaceholder: "My Claude on my laptop",
+      expiryLabel: "Expires after",
+      expiryOption: (days) => `${days} days`,
+      submit: "Create token",
+      submitting: "Creating…",
+      secretTitle: (name) => `Token "${name}" is ready`,
+      secretLabel: "Your token",
+      copySecret: "Copy token",
+      copied: "Copied",
+      copyFailed: "Couldn't copy. Select the token and copy it by hand.",
+      secretShownOnce:
+        "Shown once. This token can't be shown again, so copy it now and keep it somewhere safe.",
+      secretDone: "I've copied it, hide it",
+      listTitle: "Your tokens",
+      listEmpty: "You have no active tokens.",
+      listLoading: "Loading your tokens…",
+      listFailed: "Couldn't load your tokens.",
+      retry: "Try again",
+      createdOn: (when) => `Created ${when}`,
+      lastUsed: (when) => `Last used ${when}`,
+      neverUsed: "Never used",
+      expiresOn: (when) => `Expires ${when}`,
+      noExpiry: "Does not expire",
+      revoke: "Revoke",
+      revokeConfirm: (name) =>
+        `Revoke "${name}"? Any assistant using it stops working right away. This can't be undone.`,
+      revokeConfirmYes: "Yes, revoke",
+      revokeCancel: "Keep it",
+      revoking: "Revoking…",
+      setupTitle: "Set up your assistant",
+      setupIntro: (url) =>
+        `Momo's address for assistants is ${url}. Replace the placeholder token in each example with your own.`,
+      snippetDesktopTitle: "Claude Desktop and similar apps",
+      snippetDesktopNote:
+        "For apps that read an mcpServers config file and let you set a header. Add this entry, then restart the app.",
+      snippetGenericTitle: "Any other MCP client",
+      snippetGenericNote:
+        "Enter these three values wherever your client asks for a remote server.",
+      snippetCurlTitle: "Test it with curl",
+      snippetCurlNote:
+        "Run this in a terminal. A list of Momo's tools means the token works. A 401 means the token is wrong, revoked or expired.",
+      oauthNote:
+        "Some assistants (including some Claude and ChatGPT connector screens) only accept OAuth sign-in or no sign-in, and have no place to enter a token. Momo uses a token, not OAuth, so those screens can't connect yet. Use an app that lets you set a header.",
+      untestedNote:
+        "These examples have not been tested against every assistant. Check your assistant's own instructions for where the server settings live.",
+      copySnippet: "Copy",
+      errors: {
+        forbidden:
+          "You don't have permission to manage tokens. Sign in again or ask an admin.",
+        invalid: "Check the name and expiry, then try again.",
+        unavailable: "Tokens are unavailable right now. Try again in a minute.",
+        network:
+          "Couldn't reach the server. Check your connection and try again.",
+        unknown: "Something went wrong. Try again.",
+      },
     },
     audit: {
       title: "Audit log",
