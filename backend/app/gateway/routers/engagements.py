@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_current_user_from_request, record_audit_event
+from app.gateway.no_phi import organization_is_no_phi
 from deerflow.integrations.fireflies import FirefliesClient, FirefliesError, matches_workspace_binding, parse_workspace_bindings, scrub_fireflies_secret
 from deerflow.persistence.engagements import planning
 from deerflow.persistence.engagements import service as svc
@@ -117,6 +118,17 @@ def _get_fireflies_client() -> FirefliesClient:
 
 async def _run_model(system: str, user: str) -> str:
     return await svc.default_model(system, user)
+
+
+async def _model_for(use_model: bool):
+    """The model callable when the caller asked for it and the workspace is not flagged no-PHI.
+
+    The service also refuses for a flagged client row; this covers the workspace-level flags
+    (its own row, its bound client, or the configured slugs), failing closed on a slow lookup.
+    """
+    if not use_model or await organization_is_no_phi(resolve_organization_id()):
+        return None
+    return _run_model
 
 
 def _if_match(request: Request) -> int | None:
@@ -213,7 +225,7 @@ async def post_questions(client_id: str, body: QuestionsBody, request: Request, 
     """Generate the client-specific kickoff question list (saved unless ``save`` is false)."""
     client, actor_id = await _client(request, client_id)
     snapshot, revision = await _current(client)
-    source, questions = await svc.propose_questions(snapshot, client, model=_run_model if body.use_model else None)
+    source, questions = await svc.propose_questions(snapshot, client, model=await _model_for(body.use_model))
     if body.save:
         snapshot = await _write(request, response, client, actor_id, "questions", svc.save_questions(client, actor_id=actor_id, expected_revision=_if_match(request), questions=questions), source=source, count=len(questions))
         questions = snapshot["kickoff"]["questions"]
@@ -273,7 +285,7 @@ async def derive_promises(client_id: str, body: DeriveBody, request: Request, re
     """Derive promises from contract clauses plus kickoff commitments (body and notes)."""
     client, actor_id = await _client(request, client_id)
     snapshot, _revision = await _current(client)
-    source, from_notes = await svc.extract_commitments(snapshot, client, model=_run_model if body.use_model else None)
+    source, from_notes = await svc.extract_commitments(snapshot, client, model=await _model_for(body.use_model))
     commitments = [c.model_dump() for c in body.commitments] + from_notes
     snapshot = await _write(
         request, response, client, actor_id, "promises", svc.save_promises(client, actor_id=actor_id, expected_revision=_if_match(request), commitments=commitments, weeks=body.weeks), source=source, commitments=len(commitments)

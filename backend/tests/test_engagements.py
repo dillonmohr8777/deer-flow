@@ -288,6 +288,27 @@ async def test_no_phi_client_never_calls_the_model(org_world, monkeypatch):  # n
     assert derived.json()["source"] == "deterministic_fallback"
 
 
+@pytest.mark.asyncio
+async def test_no_phi_workspace_never_calls_the_model(org_world, monkeypatch):  # noqa: F811
+    """A workspace-level no-PHI flag blocks model steps even when the client row is not flagged."""
+    await _seed(org_world)
+
+    async def must_not_run(system: str, user: str) -> str:
+        raise AssertionError("model called in a no-PHI workspace")
+
+    async def flagged(*args, **kwargs) -> bool:
+        return True
+
+    monkeypatch.setattr(router_mod, "_run_model", must_not_run)
+    monkeypatch.setattr(router_mod, "organization_is_no_phi", flagged)
+    async with _http() as client:
+        await _scoped(client)
+        questions = await client.post(f"{BASE}/kickoff/questions", json={"use_model": True}, headers=AM)
+        derived = await client.post(f"{BASE}/promises/derive", json={"use_model": True}, headers=AM)
+    assert questions.status_code == 200 and derived.status_code == 200
+    assert questions.json()["source"] != "model" and derived.json()["source"] != "model"
+
+
 # ---------------------------------------------------------------------------
 # Promise derivation and the week plan (pure)
 # ---------------------------------------------------------------------------
