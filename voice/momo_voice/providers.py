@@ -24,6 +24,23 @@ from livekit.plugins.google.realtime.realtime_api import RealtimeSession as _Gem
 from livekit.plugins.openai.realtime import RealtimeModel as _OpenAIRealtimeModel
 
 from .config import ConfigError, VoiceWorkerConfig
+from .session import SessionMeta
+
+
+class ProviderNotAllowed(ConfigError):
+    """This conversation may not use the configured provider."""
+
+
+def ensure_provider_allowed(config: VoiceWorkerConfig, meta: SessionMeta) -> None:
+    """Keep client audio on the zero-retention path.
+
+    Client conversations run on Gemini on Vertex AI with session resumption off.
+    ``VOICE_PROVIDER=openai`` is refused for the client audience unless the
+    gateway's ``voice.allow_openai_for_clients`` is true (carried in the signed
+    token metadata). Staff conversations are not restricted.
+    """
+    if config.provider == "openai" and meta.audience == "client" and not meta.allow_openai_for_clients:
+        raise ProviderNotAllowed("OpenAI Realtime is not allowed for client conversations (voice.allow_openai_for_clients is false)")
 
 
 class NoResumptionGeminiSession(_GeminiRealtimeSession):

@@ -11,6 +11,7 @@ import {
 import type { ConnectOptions, VoiceConnection } from "@/core/voice/connect";
 import {
   buildDraftNote,
+  CONSENT_NOTICE,
   createToolHandlers,
   fetchVoiceEnabled,
   type KickoffAnswer,
@@ -48,6 +49,8 @@ const defaultDeps: VoiceDeps = {
 type Outcome =
   | { kind: "saved"; target: SaveTarget }
   | { kind: "declined" }
+  | { kind: "not_started" }
+  | { kind: "discarded" }
   | { kind: "empty" }
   | { kind: "save_failed"; note: string; context: SaveContext };
 
@@ -87,8 +90,14 @@ export function TalkToMomoPanel({
 
   const connection = useRef<VoiceConnection | null>(null);
   const finishing = useRef(false);
+  const mounted = useRef(true);
+  // Set the moment the person (or Momo, on their "no") declines. Read after
+  // every await, so a decline that arrives mid-exit still wins over a save.
+  const discarding = useRef(false);
   const live = useRef<{
     session: VoiceSession;
+    consented: boolean;
+    declined: boolean;
     clientName: string;
     startedAt: string;
     answers: KickoffAnswer[];
@@ -127,8 +136,21 @@ export function TalkToMomoPanel({
     [deps],
   );
 
+  // One exit for every way a call ends. A call is saved only when the person
+  // consented (pressed Start on the notice) and did not decline or choose
+  // "End without saving". Everything else drops the transcript and the
+  // answers without any request. pagehide, a closed room and in-app
+  // navigation all come through here with no options.
   const finish = useCallback(
-    async (summary = "", consentDeclined = false, delayMs = 0) => {
+    async (
+      options: {
+        summary?: string;
+        discard?: boolean;
+        delayMs?: number;
+      } = {},
+    ) => {
+      const { summary = "", discard = false, delayMs = 0 } = options;
+      if (discard) discarding.current = true;
       const current = live.current;
       if (finishing.current || !current) return;
       finishing.current = true;
@@ -136,8 +158,18 @@ export function TalkToMomoPanel({
       await connection.current?.disconnect().catch(() => undefined);
       connection.current = null;
       live.current = null;
-      if (consentDeclined) {
-        setPhase({ name: "ended", outcome: { kind: "declined" } });
+      if (discarding.current || !current.consented) {
+        const declinedByVoice = current.declined;
+        current.answers.length = 0;
+        current.transcript.clear();
+        if (mounted.current) {
+          setLines([]);
+          setAnswerCount(0);
+          setPhase({
+            name: "ended",
+            outcome: { kind: declinedByVoice ? "declined" : "discarded" },
+          });
+        }
         return;
       }
       const transcript = current.transcript.list();
@@ -165,15 +197,18 @@ export function TalkToMomoPanel({
     [saveDraft, workspace],
   );
 
-  // Leaving the page mid-call still files the draft (requests use keepalive).
+  // Leaving the page (or the view) mid-call ends it the same way: a consented
+  // call still files its draft (requests use keepalive), anything else is dropped.
   const finishRef = useRef(finish);
   useEffect(() => {
     finishRef.current = finish;
   }, [finish]);
   useEffect(() => {
+    mounted.current = true;
     const onLeave = () => void finishRef.current();
     window.addEventListener("pagehide", onLeave);
     return () => {
+      mounted.current = false;
       window.removeEventListener("pagehide", onLeave);
       onLeave();
     };
@@ -186,6 +221,7 @@ export function TalkToMomoPanel({
     setAnswerCount(0);
     setMuted(false);
     finishing.current = false;
+    discarding.current = false;
     let session: VoiceSession;
     try {
       session = await deps.start(selectedClient.id);
@@ -199,10 +235,14 @@ export function TalkToMomoPanel({
       });
       return;
     }
+    if (!mounted.current) return; // left the view before the token came back: no microphone
     const answers: KickoffAnswer[] = [];
     const transcript = new TranscriptStore();
     live.current = {
       session,
+      // Pressing Start on the notice is the consent. Momo also asks out loud.
+      consented: true,
+      declined: false,
       clientName: selectedClient.name,
       startedAt: new Date().toISOString(),
       answers,
@@ -215,11 +255,21 @@ export function TalkToMomoPanel({
       workspace,
       answers,
       onAnswer: () => setAnswerCount(answers.length),
-      onEndRequested: (summary, declined) =>
-        void finish(summary, declined, deps.endDelayMs),
+      onEndRequested: (summary, declined) => {
+        if (declined && live.current) {
+          live.current.consented = false;
+          live.current.declined = true;
+        }
+        void finish({
+          summary,
+          discard: declined,
+          delayMs: deps.endDelayMs,
+        });
+      },
     });
+    let opened: VoiceConnection;
     try {
-      connection.current = await deps.connect(session, {
+      opened = await deps.connect(session, {
         handlers,
         onTranscript: (line) => {
           transcript.upsert(line);
@@ -238,7 +288,24 @@ export function TalkToMomoPanel({
       });
       return;
     }
+    if (finishing.current) {
+      // The call ended (or the view closed) while the microphone was opening.
+      await opened.disconnect().catch(() => undefined);
+      return;
+    }
+    connection.current = opened;
     setPhase({ name: "live", session });
+  };
+
+  const declineBeforeStart = () => {
+    // Nothing has been requested yet: no token, no microphone, no transcript.
+    setLines([]);
+    setAnswerCount(0);
+    setPhase({ name: "ended", outcome: { kind: "not_started" } });
+  };
+
+  const dropUnsaved = () => {
+    setPhase({ name: "ended", outcome: { kind: "discarded" } });
   };
 
   const toggleMute = async () => {
@@ -273,37 +340,46 @@ export function TalkToMomoPanel({
             Talk to Momo
           </h2>
           <p className="text-muted-foreground text-sm">
-            Answer kickoff questions out loud. Momo is an AI assistant. The
-            conversation is transcribed for your account manager, and the audio
-            is not recorded.
+            Answer kickoff questions out loud with Momo, an AI assistant.
           </p>
         </div>
         {phase.name === "live" && <StatusTag tone="active">Live</StatusTag>}
       </div>
 
       {(phase.name === "ready" || phase.name === "ended") && (
-        <div className="mt-3 flex flex-wrap items-end gap-3">
-          {clients.length > 1 && (
-            <label className="flex min-w-48 flex-col gap-1 text-sm">
-              Client
-              <select
-                className="bg-background min-h-11 rounded border p-2"
-                value={selectedClient?.id ?? ""}
-                onChange={(event) => setClientId(event.target.value)}
-              >
-                {clients.map((client) => (
-                  <option key={client.id} value={client.id}>
-                    {client.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          <Button onClick={() => void begin()}>
-            {phase.name === "ended"
-              ? "Start another conversation"
-              : "Talk to Momo"}
-          </Button>
+        <div className="mt-3 flex flex-col gap-3">
+          <div
+            className="bg-muted rounded p-3 text-sm"
+            data-testid="talk-to-momo-notice"
+          >
+            <p>{CONSENT_NOTICE}</p>
+            <p className="text-muted-foreground mt-1">
+              Your microphone stays off until you press Start. If you would
+              rather not, press Not now and nothing is recorded or saved.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            {clients.length > 1 && (
+              <label className="flex min-w-48 flex-col gap-1 text-sm">
+                Client
+                <select
+                  className="bg-background min-h-11 rounded border p-2"
+                  value={selectedClient?.id ?? ""}
+                  onChange={(event) => setClientId(event.target.value)}
+                >
+                  {clients.map((client) => (
+                    <option key={client.id} value={client.id}>
+                      {client.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <Button onClick={() => void begin()}>Start</Button>
+            <Button variant="outline" onClick={declineBeforeStart}>
+              Not now
+            </Button>
+          </div>
         </div>
       )}
 
@@ -324,7 +400,10 @@ export function TalkToMomoPanel({
           <ErrorState
             message={phase.message}
             action={
-              <Button variant="outline" onClick={() => void begin()}>
+              <Button
+                variant="outline"
+                onClick={() => setPhase({ name: "ready" })}
+              >
                 Try again
               </Button>
             }
@@ -346,6 +425,17 @@ export function TalkToMomoPanel({
               You chose not to continue, so nothing was saved.
             </p>
           )}
+          {phase.outcome.kind === "not_started" && (
+            <p className="text-sm">
+              No conversation was started, the microphone stayed off and
+              nothing was saved.
+            </p>
+          )}
+          {phase.outcome.kind === "discarded" && (
+            <p className="text-sm">
+              The conversation ended without saving. Nothing was saved.
+            </p>
+          )}
           {phase.outcome.kind === "empty" && (
             <p className="text-sm">Nothing was said, so nothing was saved.</p>
           )}
@@ -356,12 +446,17 @@ export function TalkToMomoPanel({
               action={(() => {
                 const { note, context } = phase.outcome;
                 return (
-                  <Button
-                    variant="outline"
-                    onClick={() => void saveDraft(note, context)}
-                  >
-                    Try saving again
-                  </Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="outline"
+                      onClick={() => void saveDraft(note, context)}
+                    >
+                      Try saving again
+                    </Button>
+                    <Button variant="outline" onClick={dropUnsaved}>
+                      Discard
+                    </Button>
+                  </div>
                 );
               })()}
             />
@@ -384,6 +479,12 @@ export function TalkToMomoPanel({
             </Button>
             <Button variant="destructive" onClick={() => void finish()}>
               End call
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => void finish({ discard: true })}
+            >
+              End without saving
             </Button>
             <span className="text-muted-foreground text-sm">
               {answerCount === 1

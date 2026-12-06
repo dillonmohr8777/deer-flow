@@ -11,6 +11,14 @@
 import { fetch as apiFetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
+/**
+ * The AI and transcription notice, shown before the microphone opens. Must
+ * match CONSENT_LINE in backend/app/gateway/routers/voice.py and in
+ * voice/momo_voice/persona.py (a backend test checks this file for the words).
+ */
+export const CONSENT_NOTICE =
+  "Hi, I'm Momo, an AI assistant. This conversation is transcribed so your account manager can review it, and the audio is not recorded.";
+
 export type VoiceSession = {
   url: string;
   token: string;
@@ -130,6 +138,12 @@ export class TranscriptStore {
   upsert(line: TranscriptLine) {
     if (!this.lines.has(line.id)) this.order.push(line.id);
     this.lines.set(line.id, line);
+  }
+
+  /** Drops everything said so far (a declined or discarded call). */
+  clear() {
+    this.order = [];
+    this.lines.clear();
   }
 
   list(): TranscriptLine[] {

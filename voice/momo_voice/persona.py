@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from .session import SessionMeta
 
-# Must match CONSENT_LINE in backend/app/gateway/routers/voice.py (the panel
-# shows the same words before the microphone opens). tests/test_persona.py
-# checks the two stay identical.
+# Must match CONSENT_LINE in backend/app/gateway/routers/voice.py and
+# CONSENT_NOTICE in frontend/src/core/voice/voice.ts. The panel shows these
+# words in its idle state with Start and Not now buttons, before the microphone
+# opens and before any token is requested; Momo then says them again as its
+# first words and asks "Is it okay to continue?". The test in
+# tests/test_persona_and_worker.py checks this file against the gateway, and
+# backend/tests/test_voice_session.py checks the gateway against the panel.
+
 CONSENT_LINE = "Hi, I'm Momo, an AI assistant. This conversation is transcribed so your account manager can review it, and the audio is not recorded."
 CONSENT_QUESTION = "Is it okay to continue?"
 HANDOFF_LINE = "I'll have your account manager reach out."

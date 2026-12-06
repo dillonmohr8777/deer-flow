@@ -19,6 +19,9 @@ class SessionMeta:
     client_name: str
     audience: Literal["client", "staff"]
     user_identity: str
+    # Copied from the gateway's ``voice.allow_openai_for_clients``. Missing or
+    # not a real boolean means False, so an old or odd token never opens OpenAI.
+    allow_openai_for_clients: bool = False
 
 
 def parse_metadata(raw: str | None) -> SessionMeta:
@@ -40,4 +43,5 @@ def parse_metadata(raw: str | None) -> SessionMeta:
         raise ValueError("metadata audience is invalid")
     name = data.get("client_name")
     name = name.strip()[:MAX_CLIENT_NAME] if isinstance(name, str) else ""
-    return SessionMeta(client_name=name, audience=audience, **fields)
+    allow_openai = data.get("allow_openai_for_clients") is True
+    return SessionMeta(client_name=name, audience=audience, allow_openai_for_clients=allow_openai, **fields)

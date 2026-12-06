@@ -19,7 +19,7 @@ from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobRequ
 from .bridge import BrowserBridge
 from .config import VoiceWorkerConfig
 from .persona import build_instructions, opening_instructions
-from .providers import build_realtime_model
+from .providers import ProviderNotAllowed, build_realtime_model, ensure_provider_allowed
 from .session import SessionMeta, parse_metadata
 from .tools import MomoTools
 
@@ -96,6 +96,7 @@ async def run_conversation(
     session_factory: Callable[[], Any] = AgentSession,
 ) -> Any:
     meta = parse_metadata(ctx.job.metadata)
+    ensure_provider_allowed(config, meta)  # before any model object (or provider connection) exists
     bridge = BrowserBridge(lambda: ctx.room.local_participant, meta.user_identity, timeout=config.rpc_timeout_seconds)
     agent = build_agent(meta, bridge, model_factory(config))
     session = session_factory()
@@ -120,17 +121,28 @@ async def run_conversation(
     return session
 
 
+async def screen_request(request: JobRequest, config: VoiceWorkerConfig) -> None:
+    """Accept a dispatch only when its metadata is valid and the provider is allowed for that audience."""
+    try:
+        meta = parse_metadata(request.job.metadata)
+    except ValueError:
+        logger.warning("rejecting a voice job with invalid metadata")
+        await request.reject()
+        return
+    try:
+        ensure_provider_allowed(config, meta)
+    except ProviderNotAllowed:
+        logger.warning("rejecting a client voice job: the configured provider is not allowed for clients")
+        await request.reject()
+        return
+    await request.accept(name="Momo")
+
+
 def create_server(config: VoiceWorkerConfig) -> AgentServer:
     server = AgentServer()
 
     async def on_request(request: JobRequest) -> None:
-        try:
-            parse_metadata(request.job.metadata)
-        except ValueError:
-            logger.warning("rejecting a voice job with invalid metadata")
-            await request.reject()
-            return
-        await request.accept(name="Momo")
+        await screen_request(request, config)
 
     @server.rtc_session(agent_name=config.agent_name, on_request=on_request)
     async def entrypoint(ctx: JobContext) -> None:
