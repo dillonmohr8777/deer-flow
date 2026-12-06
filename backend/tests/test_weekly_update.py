@@ -1,4 +1,4 @@
-"""Weekly client update drafts: builder, hold rule, endpoints and scheduler gate.
+"""Weekly client update drafts: builder, hold rule and endpoints.
 
 Synthetic engagement JSON only (the shape the engagement store returns). No model,
 no network and no send: the email approval stays pending and its adapter is a spy.
@@ -17,7 +17,6 @@ from app.gateway import approval_adapters
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.routers import approvals, client_portal, weekly_updates
 from app.gateway.weekly_update import AT_RISK, KEPT, MISSING_EVIDENCE, build_weekly_update, polish_note
-from deerflow.config.scheduler_config import SchedulerConfig, WeeklyClientUpdatesConfig
 from deerflow.persistence.approvals import PendingActionRepository
 from deerflow.persistence.approvals.model import PendingActionRow
 from deerflow.persistence.audit_events import AuditEventRepository
@@ -29,7 +28,6 @@ from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
 from deerflow.persistence.organizations.model import OrganizationMemberRow
 from deerflow.persistence.thread_meta import ThreadMetaRepository
 from deerflow.persistence.user.model import UserRow
-from deerflow.scheduler.workflow_templates import WEEKLY_UPDATE_KEY, plan_seed, validate_template, workflow_templates
 
 AM, MEMBER, CONTACT, OTHER_AM = "user-am", "user-member", "user-contact", "user-other-am"
 DASHBOARD = "https://dashboards.example.test/client-a"
@@ -213,6 +211,61 @@ def test_bad_input_is_rejected():
         build_weekly_update(_snap(), 0, None)
 
 
+def _cadence_snapshot(cadence, shipped_week, week):
+    """One deliverable with the given cadence, shipped once in `shipped_week`, and a promise due in `week`."""
+    return _snap(
+        signed_scope={"reference": "s", "signed": True, "deliverables": [{"id": "d-rep", "clause": "1", "title": "Performance report", "cadence": cadence, "due_week": 1}]},
+        promises=[{"id": "p-rep", "text": "Report delivered", "source": "contract", "clause_ref": "1", "week": week, "status": "open", "evidence": None}],
+        week_plan=[{"week": week, "starts_on": "2026-12-14", "items": [{"deliverable_id": "d-rep", "title": "Performance report", "promise_ids": ["p-rep"]}]}],
+        work_log=[
+            {"week": shipped_week, "deliverable_id": "d-rep", "state": "shipped", "note": "Report sent", "evidence": "https://evidence.example.test/report"},
+            {"week": week, "deliverable_id": "d-rep", "state": "next", "note": "Next report", "evidence": None},
+            {"week": week, "deliverable_id": "d-other", "state": "next", "note": "Other work", "evidence": None},
+        ],
+    )
+
+
+def test_weekly_deliverable_needs_evidence_from_the_selected_week():
+    stale = build_weekly_update(_cadence_snapshot("weekly", 1, 3), 3, None)
+    assert stale.held and stale.promise_check[0].status == MISSING_EVIDENCE
+    fresh = build_weekly_update(_cadence_snapshot("weekly", 3, 3), 3, None)
+    assert not fresh.held and fresh.promise_check[0].status == KEPT
+
+
+def test_monthly_deliverable_counts_evidence_from_the_last_four_weeks_only():
+    assert not build_weekly_update(_cadence_snapshot("monthly", 1, 4), 4, None).held  # weeks 1..4 is the window
+    assert build_weekly_update(_cadence_snapshot("monthly", 1, 5), 5, None).held  # week 1 is five weeks back
+    assert not build_weekly_update(_cadence_snapshot("monthly", 2, 5), 5, None).held
+
+
+def test_once_deliverable_keeps_earlier_evidence():
+    draft = build_weekly_update(_cadence_snapshot("once", 1, 3), 3, None)
+    assert not draft.held and draft.promise_check[0].status == KEPT
+
+
+def test_open_promise_from_an_earlier_week_holds_as_overdue():
+    snapshot = _snap()
+    snapshot["work_log"][1]["evidence"] = None  # p-ads never proven
+    snapshot["work_log"].append({"week": 2, "deliverable_id": "d-tracking", "state": "shipped", "note": "Numbers live", "evidence": "https://evidence.example.test/tracking"})
+    snapshot["work_log"].append({"week": 2, "deliverable_id": "d-landing", "state": "next", "note": "Monthly refresh", "evidence": None})
+    draft = build_weekly_update(snapshot, 2, None)
+    overdue = next(c for c in draft.promise_check if c.promise_id == "p-ads")
+    assert overdue.status == MISSING_EVIDENCE and overdue.reason.startswith("Overdue (due week 1)")
+    assert draft.held and any("p-ads" in r and "overdue" in r for r in draft.hold_reasons)
+    assert draft.can_submit("Evidence link coming from the client")
+
+
+def test_earlier_promise_proven_late_or_on_time_does_not_hold():
+    snapshot = _snap()
+    snapshot["work_log"].append({"week": 2, "deliverable_id": "d-tracking", "state": "shipped", "note": "Numbers live", "evidence": "https://evidence.example.test/tracking"})
+    snapshot["work_log"].append({"week": 2, "deliverable_id": "d-landing", "state": "next", "note": "Monthly refresh", "evidence": None})
+    draft = build_weekly_update(snapshot, 2, None)
+    assert not draft.held and [c.promise_id for c in draft.promise_check] == ["p-tracking"]
+    snapshot["work_log"][1]["evidence"] = None
+    snapshot["work_log"].append({"week": 2, "deliverable_id": "d-ads", "state": "shipped", "note": "Evidence supplied", "evidence": "https://evidence.example.test/ads-late"})
+    assert not build_weekly_update(snapshot, 2, None).held
+
+
 class _FakeModel:
     def __init__(self, reply=None, error=None):
         self.reply, self.error, self.calls = reply, error, []
@@ -247,25 +300,6 @@ async def test_polish_uses_a_safe_rewrite_and_falls_back_otherwise():
 # ---------------------------------------------------------------------------
 # Scheduler entry (off by default)
 # ---------------------------------------------------------------------------
-
-
-def test_scheduler_entry_is_off_by_default():
-    assert SchedulerConfig().weekly_client_updates.enabled is False
-    assert WEEKLY_UPDATE_KEY not in {t["key"] for t in workflow_templates()}
-    assert len(workflow_templates()) == 4
-    assert WEEKLY_UPDATE_KEY not in {t.get("key") for t in plan_seed(set())}
-
-
-def test_scheduler_entry_when_enabled_only_drafts_on_the_set_weekday():
-    settings = WeeklyClientUpdatesConfig(enabled=True, weekday="thursday", hour=10)
-    template = next(t for t in workflow_templates(settings) if t["key"] == WEEKLY_UPDATE_KEY)
-    validate_template(template)
-    assert template["schedule_spec"]["cron"] == "0 10 * * 4"
-    assert template["timezone"] == "America/New_York"
-    prompt = template["prompt"]
-    for phrase in ("Drafts only", "propose_action", "Never send", "engagement record", "missing evidence", "Missing is not zero"):
-        assert phrase in prompt
-    assert "http" not in prompt and "@" not in prompt and "—" not in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -522,3 +556,25 @@ async def test_preview_weekly_update_loads_lazily_and_handles_absent_store(monke
     monkeypatch.setattr(module, "engagement_service", lambda: lambda client_id: _snap(client_id="client-b"))
     with pytest.raises(ValueError):
         await module.preview_weekly_update("client-a", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flagged", [False, True])
+async def test_polish_is_skipped_for_no_phi_clients(org_world, engagements, monkeypatch, flagged):  # noqa: F811
+    await _seed(org_world)
+    if flagged:
+        async with org_world() as session, session.begin():
+            row = await session.get(ClientRow, "client-a")
+            row.no_phi = True
+    model = _FakeModel(build_weekly_update(_snap(), 1, None).note.replace("Everything is on track this week.", "Good week, all on track."))
+    monkeypatch.setattr(weekly_updates, "_polish_model", lambda: model)
+    async with _http(_app(org_world)) as client:
+        result = await client.get(f"{URL}/preview", params={"week": 1, "polish": "true"}, headers=auth_headers(AM, ORG_S))
+    assert result.status_code == 200, result.text
+    body = result.json()
+    if flagged:
+        assert model.calls == [] and body["polished"] is False
+        assert any("no-PHI" in w for w in body["warnings"])
+        assert "Everything is on track" in body["note"]
+    else:
+        assert len(model.calls) == 1 and body["polished"] is True

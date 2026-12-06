@@ -199,6 +199,26 @@ def _next_call_line(snapshot: dict, warnings: list[str]) -> str:
     return line
 
 
+MONTHLY_WINDOW_WEEKS = 4
+
+
+def _cadences(snapshot: dict) -> dict[str, str]:
+    scope = snapshot.get("signed_scope") if isinstance(snapshot.get("signed_scope"), dict) else {}
+    return {d["id"]: str(d.get("cadence")) for d in _list(scope.get("deliverables")) if isinstance(d.get("id"), str)}
+
+
+def _counts_for(entry: dict, cadence: str, week: int) -> bool:
+    """Does a work log entry count as proof for the selected week, given the deliverable's cadence?"""
+    logged = _int(entry.get("week"))
+    if logged is None or logged > week:
+        return False
+    if cadence == "weekly":
+        return logged == week
+    if cadence == "monthly":
+        return logged > week - MONTHLY_WINDOW_WEEKS
+    return True  # "once" (and anything unrecognized): earlier evidence stands
+
+
 def _promise_check(snapshot: dict, week: int, work_log: list[dict], titles: dict[str, str]) -> list[PromiseCheckItem]:
     linked: dict[str, set[str]] = {}
     for plan in _list(snapshot.get("week_plan")):
@@ -206,37 +226,44 @@ def _promise_check(snapshot: dict, week: int, work_log: list[dict], titles: dict
             for promise_id in item.get("promise_ids") or []:
                 if isinstance(promise_id, str) and isinstance(item.get("deliverable_id"), str):
                     linked.setdefault(promise_id, set()).add(item["deliverable_id"])
+    cadences = _cadences(snapshot)
     checks: list[PromiseCheckItem] = []
     for promise in _list(snapshot.get("promises")):
-        if _int(promise.get("week")) != week:
+        due = _int(promise.get("week"))
+        if due is None or due > week:
             continue
+        overdue = due < week
         promise_id = promise.get("id") if isinstance(promise.get("id"), str) else ""
         deliverables = linked.get(promise_id, set())
-        entries = [e for e in work_log if e.get("deliverable_id") in deliverables and (_int(e.get("week")) or 0) <= week]
+        # Evidence counts in the promise's own window; an overdue promise may also be proven by later catch-up work.
+        entries = [e for e in work_log if e.get("deliverable_id") in deliverables and (_counts_for(e, cadences.get(e.get("deliverable_id"), "once"), due) or (overdue and due < (_int(e.get("week")) or 0) <= week))]
         shipped = [e for e in entries if e.get("state") == "shipped" and _text(e.get("evidence"))]
         shipped_without = [e for e in entries if e.get("state") == "shipped" and not _text(e.get("evidence"))]
         blocked = [e for e in entries if e.get("state") == "blocked" and _int(e.get("week")) == week]
         own = _text(promise.get("evidence")) or None
         status = promise.get("status")
         base = {"promise_id": promise_id, "text": _text(promise.get("text")), "source": str(promise.get("source") or ""), "clause_ref": _text(promise.get("clause_ref")) or None}
+        prefix = f"Overdue (due week {due}): " if overdue else ""
+        if overdue and (own or shipped) and status not in {"at_risk", "missed"}:
+            continue  # An earlier promise that has since been proven is closed; nothing to hold.
         if status in {"at_risk", "missed"} or blocked:
             why = f"marked {status}" if status in {"at_risk", "missed"} else f"{titles.get(blocked[0]['deliverable_id'], blocked[0]['deliverable_id'])} is blocked"
             proof = own or next((_text(e.get("evidence")) or _text(e.get("note")) for e in blocked if _text(e.get("evidence")) or _text(e.get("note"))), None)
-            if proof:
+            if proof and not overdue:
                 checks.append(PromiseCheckItem(**base, status=AT_RISK, evidence=proof, reason=f"At risk: {why}."))
             else:
-                checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason=f"At risk ({why}) with no evidence or note explaining why."))
+                checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason=f"{prefix}At risk ({why}) with no evidence or note explaining why." if not overdue else f"{prefix}still {why} and not proven kept."))
         elif own:
             checks.append(PromiseCheckItem(**base, status=KEPT, evidence=own, reason="Evidence attached to the promise."))
         elif shipped:
             entry = shipped[-1]
             checks.append(PromiseCheckItem(**base, status=KEPT, evidence=_text(entry.get("evidence")), reason=f"{titles.get(entry['deliverable_id'], entry['deliverable_id'])} shipped with evidence."))
         elif shipped_without:
-            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason="Linked work is logged as shipped but has no evidence link."))
+            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason=f"{prefix}Linked work is logged as shipped but has no evidence link."))
         elif status == "kept":
-            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason="Marked kept but no evidence is attached."))
+            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason=f"{prefix}Marked kept but no evidence is attached."))
         else:
-            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason="No evidence that this promise was kept."))
+            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason=f"{prefix}No evidence that this promise was kept."))
     return checks
 
 
@@ -333,7 +360,8 @@ def build_weekly_update(snapshot: dict, week: int, dashboard_url: str | None) ->
     checks = _promise_check(snapshot, week, work_log, titles)
     for check in checks:
         if check.status == MISSING_EVIDENCE:
-            hold_reasons.append(f"Promise {check.promise_id or '(no id)'} is due this week and has no evidence: {check.reason}")
+            when = "is overdue from an earlier week" if check.reason.startswith("Overdue") else "is due this week"
+            hold_reasons.append(f"Promise {check.promise_id or '(no id)'} {when} and has no evidence: {check.reason}")
 
     candidates = [_bullet(i) for i in (*shipped, *blocked, *next_tuple)]
     if len(candidates) < 2:

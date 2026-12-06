@@ -28,10 +28,14 @@ is pure and deterministic. It returns a `WeeklyUpdateDraft` with:
   draft as `week-<N>-details.md`. Evidence links stay out of client text.
 - **Promise check** for each promise due this week:
   - `kept`: evidence on the promise, or a linked deliverable shipped with evidence.
+    Shipped evidence counts by the deliverable's cadence: `weekly` needs it logged in
+    the selected week, `monthly` within the last four weeks, `once` from any earlier week.
   - `at_risk`: marked at risk or missed, or a linked deliverable is blocked this
     week, and there is evidence or a note that explains why.
   - `missing_evidence`: anything else, including a promise marked kept with no
     evidence.
+  Promises due in an earlier week that are still unproven are checked too and
+  labeled overdue (they hold the draft; later catch-up evidence closes them).
   A promise links to a deliverable through `week_plan.items[].promise_ids`.
 - **Internal review** (`review_markdown`): the promise check with evidence, hold
   reasons, warnings, out-of-scope kickoff requests and a short checklist. Saved as
@@ -41,7 +45,7 @@ is pure and deterministic. It returns a `WeeklyUpdateDraft` with:
 
 The draft is `held` (with `hold_reasons`) when:
 
-- a promise due this week is `missing_evidence`;
+- a promise due this week, or overdue from an earlier week, is `missing_evidence`;
 - the scope is not marked signed; or
 - the work log has fewer than two items for the week, so a bullet would be filler.
 
@@ -82,35 +86,24 @@ authorize access to the client first. It saves and sends nothing.
 
 ## Optional polish
 
-`polish=true` asks the model named by
-`scheduler.weekly_client_updates.polish_model` to reword the note. The rewrite is
-used only if it keeps the same links, adds no digits, keeps exactly two bullets
-and uses no long dashes. On any failure, timeout or unset model, the
-deterministic template is kept. Leave `polish_model` unset to keep client text
-away from any model.
+`polish=true` asks the default configured chat model to reword the note. The
+rewrite is used only if it keeps the same links, adds no digits, keeps exactly two
+bullets and uses no long dashes. On any failure, timeout or missing model, the
+deterministic template is kept. Polish is skipped (with a warning on the draft)
+for any client or workspace flagged no-PHI, so that client's text never reaches a
+model. Omit `polish` to keep client text away from any model.
 
-## Scheduled drafting (off by default)
+## Scheduled drafting (not in this release)
 
-```yaml
-scheduler:
-  weekly_client_updates:
-    enabled: false      # default
-    weekday: friday
-    hour: 9             # America/New_York
-    polish_model: null
-```
-
-When enabled, `workflow_templates()` adds `weekly-client-update-drafts`, which the
-seed script creates paused like the other templates. The prompt only drafts: it
-reads engagement records, skips held clients (and names them in the run summary),
-and files `propose_action` emails for approval.
-
-Known limit: the scheduled agent writes its note from the prompt rules. It does
-not call `build_weekly_update`, so the endpoints above are the deterministic path.
+There is no scheduled entry. A scheduled agent would only follow a prompt, so the
+hold would not be enforced, and the engagement tools are not bound in scheduled
+runs. The endpoints above are the only path. Follow-up: a scheduled job must call
+`build_weekly_update` (or `preview_weekly_update`) server-side, skip held clients,
+and file the portal draft and email approval through these same routes.
 
 ## Tests
 
 `tests/test_weekly_update.py` covers the note format, exactly two bullets, the
 promise check, the hold and override, the portal draft, the pending (never
 executed) email approval, permissions, the missing engagement store, contact
-selection, polish fallback, and the scheduler entry being off by default.
+selection, polish fallback and the no-PHI skip, cadence-aware promise evidence, and overdue promises.

@@ -23,6 +23,7 @@ import inspect
 import json
 import logging
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -32,13 +33,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.gateway.client_context import require_staff_client
 from app.gateway.deps import audit_actor_id, get_current_user_from_request, get_pending_action_repo, record_audit_event
+from app.gateway.no_phi import organization_is_no_phi
 from app.gateway.routers import client_portal
 from app.gateway.weekly_update import WeeklyUpdateDraft, build_weekly_update, engagement_service, polish_note
 from deerflow.approvals import InvalidPayloadError
 from deerflow.factcheck import Evidence, check_for_filing
 from deerflow.persistence.approvals.model import PendingActionRow
 from deerflow.persistence.board.model import BoardMessageRow, BoardPortalRow, BoardThreadRow
-from deerflow.persistence.clients.model import ClientAssignmentRow
+from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
 from deerflow.persistence.user.model import UserRow
 from deerflow.runtime.user_context import get_effective_user_id, resolve_organization_id
 
@@ -102,29 +104,36 @@ async def _load_snapshot(client_id: str) -> dict:
 
 
 def _polish_model():
-    """Model named by ``scheduler.weekly_client_updates.polish_model``; None when unset or unavailable."""
+    """The default configured chat model; None when unavailable (the template note is kept)."""
     try:
-        from deerflow.config.app_config import get_app_config
-
-        name = get_app_config().scheduler.weekly_client_updates.polish_model
-        if not name:
-            return None
         from deerflow.models.factory import create_chat_model
 
-        return create_chat_model(name=name, thinking_enabled=False)
+        return create_chat_model(thinking_enabled=False)
     except Exception:
         logger.warning("weekly update polish model unavailable; using the template note", exc_info=True)
         return None
 
 
-async def _draft(client_id: str, week: int, dashboard_url: str | None, polish: bool) -> tuple[dict, WeeklyUpdateDraft]:
+async def _polish_allowed(org: str, client_id: str) -> bool:
+    """Client text never goes to a model for a no-PHI workspace or client (a missing client row counts as flagged)."""
+    if await organization_is_no_phi(org):
+        return False
+    async with client_portal._sf()() as session:
+        flag = await session.scalar(select(ClientRow.no_phi).where(ClientRow.id == client_id))
+    return flag is not None and not bool(flag)
+
+
+async def _draft(client_id: str, week: int, dashboard_url: str | None, polish: bool, org: str) -> tuple[dict, WeeklyUpdateDraft]:
     snapshot = await _load_snapshot(client_id)
     try:
         draft = build_weekly_update(snapshot, week, dashboard_url)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if polish:
-        draft = await polish_note(draft, _polish_model())
+        if await _polish_allowed(org, client_id):
+            draft = await polish_note(draft, _polish_model())
+        else:
+            draft = replace(draft, warnings=(*draft.warnings, "Model polish was skipped because this client or workspace is flagged no-PHI."))
     return snapshot, draft
 
 
@@ -152,8 +161,8 @@ async def _audit_override(request, *, org, client_id, week, draft, override, tar
 
 @router.get("/{client_id}/preview")
 async def preview(client_id: str, request: Request, week: int = Query(ge=1, le=260), dashboard_url: str | None = Query(default=None, max_length=2048), polish: bool = False):
-    await _staff(request, client_id)
-    _, draft = await _draft(client_id, week, dashboard_url, polish)
+    _, org = await _staff(request, client_id)
+    _, draft = await _draft(client_id, week, dashboard_url, polish, org)
     return {**draft.to_dict(), "can_submit": draft.can_submit(), "fingerprint": draft.fingerprint()}
 
 
@@ -191,7 +200,7 @@ async def _update_thread(*, org: str, actor: str, client_id: str, week: int, sub
 @router.post("/{client_id}/portal-draft")
 async def portal_draft(client_id: str, body: UpdateRequest, request: Request):
     actor, org = await _staff(request, client_id)
-    _, draft = await _draft(client_id, body.week, body.dashboard_url, body.polish)
+    _, draft = await _draft(client_id, body.week, body.dashboard_url, body.polish, org)
     override = _require_submittable(draft, body.override_note)
     thread, portal = await _update_thread(org=org, actor=actor, client_id=client_id, week=body.week, subject=draft.subject)
     if portal.published_id:
@@ -250,7 +259,7 @@ async def _contact(client_id: str, contact_user_id: str | None) -> tuple[str, st
 @router.post("/{client_id}/email-approval", status_code=201)
 async def email_approval(client_id: str, body: EmailRequest, request: Request):
     _, org = await _staff(request, client_id)
-    snapshot, draft = await _draft(client_id, body.week, body.dashboard_url, body.polish)
+    snapshot, draft = await _draft(client_id, body.week, body.dashboard_url, body.polish, org)
     override = _require_submittable(draft, body.override_note)
     contact_id, email = await _contact(client_id, body.contact_user_id)
     title = f"Weekly update for {client_id}, week {body.week}"
