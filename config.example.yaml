@@ -2460,6 +2460,21 @@ momentum_internal:
 no_phi:
   organization_slugs: []
 
+# Talk to Momo: the real-time voice panel in the client inbox. Off by default;
+# while off, POST /api/voice/session answers 404, the panel stays hidden for
+# clients and staff see one line saying voice is off. When on, the Gateway mints short-lived LiveKit join tokens
+# (one room per conversation) that dispatch the separate `voice/` worker
+# (voice/README.md). The LiveKit key and secret are read from the environment
+# variables named below, never from this file. The worker's model provider
+# (Gemini Live or OpenAI Realtime) is configured on the worker, not here.
+voice:
+  enabled: false
+  livekit_url: ""                 # e.g. wss://livekit.internal.example:7880 or a LiveKit Cloud project URL
+  agent_name: momo-voice          # must match the worker's VOICE_AGENT_NAME
+  token_ttl_seconds: 600          # 60..3600; the join token only, not the call length
+  api_key_env: LIVEKIT_API_KEY
+  api_secret_env: LIVEKIT_API_SECRET
+
 # The client chat. MomoBot Max is the base subscription plus the all-in-one
 # agent: every client account chats with this one built-in agent (one memory),
 # a client listed in `clients` gets it as MomoBot Max (`model`, effort, subagent
