@@ -293,7 +293,10 @@ async def test_no_phi_workspace_never_calls_the_model(org_world, monkeypatch):  
     """A workspace-level no-PHI flag blocks model steps even when the client row is not flagged."""
     await _seed(org_world)
 
+    calls: list[str] = []
+
     async def must_not_run(system: str, user: str) -> str:
+        calls.append(user[:40])
         raise AssertionError("model called in a no-PHI workspace")
 
     async def flagged(*args, **kwargs) -> bool:
@@ -306,7 +309,7 @@ async def test_no_phi_workspace_never_calls_the_model(org_world, monkeypatch):  
         questions = await client.post(f"{BASE}/kickoff/questions", json={"use_model": True}, headers=AM)
         derived = await client.post(f"{BASE}/promises/derive", json={"use_model": True}, headers=AM)
     assert questions.status_code == 200 and derived.status_code == 200
-    assert questions.json()["source"] != "model" and derived.json()["source"] != "model"
+    assert calls == []  # the service swallows model errors, so check the model was never reached
 
 
 # ---------------------------------------------------------------------------
