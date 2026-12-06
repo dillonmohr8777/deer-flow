@@ -1443,6 +1443,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(approvals.router)
     app.include_router(publishing.router)
     app.include_router(meetings.router)
+    # Client engagement record (staff only) is mounted at /api/engagements
+    from app.gateway.routers import engagements
+
+    app.include_router(engagements.router)
     # Workspace-scoped Reports & Leads API is mounted at /api/reports
     app.include_router(reports.router)
     # One client's read-only report summary (its own client contacts, staff, assigned account managers) at /api/client-reports
