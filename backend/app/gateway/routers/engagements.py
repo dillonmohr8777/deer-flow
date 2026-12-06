@@ -119,6 +119,17 @@ async def _run_model(system: str, user: str) -> str:
     return await svc.default_model(system, user)
 
 
+def _if_match(request: Request) -> int | None:
+    """The revision the caller last read (``If-Match``), or ``None`` to write against the latest."""
+    raw = (request.headers.get("If-Match") or "").strip()
+    if not raw or raw == "*":
+        return None
+    token = (raw[2:] if raw.startswith("W/") else raw).strip().strip('"')
+    if not token.isdigit():
+        raise HTTPException(400, f"If-Match must be the {REVISION_HEADER} value")
+    return int(token)
+
+
 def _http(exc: svc.EngagementError) -> HTTPException:
     return HTTPException(exc.status_code, str(exc) or "Engagement request failed")
 
@@ -171,7 +182,9 @@ async def put_scope(client_id: str, body: SignedScope, request: Request, respons
     """Create the engagement or replace its signed scope (deliverables tied to clauses)."""
     client, actor_id = await _client(request, client_id)
     scope = body.model_dump(mode="json")
-    return await _write(request, response, client, actor_id, "scope", svc.upsert_signed_scope(client, actor_id=actor_id, signed_scope=scope), deliverables=len(scope["deliverables"]), signed=scope["signed"])
+    return await _write(
+        request, response, client, actor_id, "scope", svc.upsert_signed_scope(client, actor_id=actor_id, expected_revision=_if_match(request), signed_scope=scope), deliverables=len(scope["deliverables"]), signed=scope["signed"]
+    )
 
 
 @router.patch("/{client_id}")
@@ -182,7 +195,7 @@ async def patch_links(client_id: str, body: LinksBody, request: Request, respons
     changes = body.model_dump(mode="json", exclude_unset=True)
     if "next_call" in changes and changes["next_call"] is None:
         changes["next_call"] = NextCall().model_dump(mode="json")
-    return await _write(request, response, client, actor_id, "links", svc.update_links(client, actor_id=actor_id, changes=changes), fields=sorted(changes))
+    return await _write(request, response, client, actor_id, "links", svc.update_links(client, actor_id=actor_id, expected_revision=_if_match(request), changes=changes), fields=sorted(changes))
 
 
 @router.put("/{client_id}/kickoff")
@@ -191,7 +204,7 @@ async def put_kickoff(client_id: str, body: KickoffBody, request: Request, respo
     """Record the kickoff: objective, notes, lead events, dependencies, out-of-scope requests."""
     client, actor_id = await _client(request, client_id)
     kickoff = {k: v for k, v in body.model_dump(mode="json", exclude_unset=True).items() if v is not None or k == "held_at"}
-    return await _write(request, response, client, actor_id, "kickoff", svc.record_kickoff(client, actor_id=actor_id, kickoff=kickoff), fields=sorted(kickoff))
+    return await _write(request, response, client, actor_id, "kickoff", svc.record_kickoff(client, actor_id=actor_id, expected_revision=_if_match(request), kickoff=kickoff), fields=sorted(kickoff))
 
 
 @router.post("/{client_id}/kickoff/questions")
@@ -202,7 +215,7 @@ async def post_questions(client_id: str, body: QuestionsBody, request: Request, 
     snapshot, revision = await _current(client)
     source, questions = await svc.propose_questions(snapshot, client, model=_run_model if body.use_model else None)
     if body.save:
-        snapshot = await _write(request, response, client, actor_id, "questions", svc.save_questions(client, actor_id=actor_id, questions=questions), source=source, count=len(questions))
+        snapshot = await _write(request, response, client, actor_id, "questions", svc.save_questions(client, actor_id=actor_id, expected_revision=_if_match(request), questions=questions), source=source, count=len(questions))
         questions = snapshot["kickoff"]["questions"]
     else:
         response.headers[REVISION_HEADER] = str(revision)
@@ -214,14 +227,14 @@ async def post_questions(client_id: str, body: QuestionsBody, request: Request, 
 async def put_answers(client_id: str, body: AnswersBody, request: Request, response: Response) -> dict:
     client, actor_id = await _client(request, client_id)
     answers = {a.question_id: a.answer for a in body.answers}
-    return await _write(request, response, client, actor_id, "answers", svc.set_answers(client, actor_id=actor_id, answers=answers), count=len(answers))
+    return await _write(request, response, client, actor_id, "answers", svc.set_answers(client, actor_id=actor_id, expected_revision=_if_match(request), answers=answers), count=len(answers))
 
 
 @router.post("/{client_id}/kickoff/notes")
 @require_permission("clients", "write")
 async def post_notes(client_id: str, body: NotesBody, request: Request, response: Response) -> dict:
     client, actor_id = await _client(request, client_id)
-    return await _write(request, response, client, actor_id, "notes", svc.append_notes(client, actor_id=actor_id, text=body.text), chars=len(body.text))
+    return await _write(request, response, client, actor_id, "notes", svc.append_notes(client, actor_id=actor_id, expected_revision=_if_match(request), text=body.text), chars=len(body.text))
 
 
 @router.post("/{client_id}/kickoff/import-fireflies")
@@ -250,7 +263,7 @@ async def import_fireflies(client_id: str, body: FirefliesImportBody, request: R
     if meeting is None or not matches_workspace_binding(meeting, binding):
         raise HTTPException(404, "Transcript not found for this workspace")
     text = svc.fireflies_notes(meeting)
-    snapshot = await _write(request, response, client, actor_id, "fireflies_import", svc.append_notes(client, actor_id=actor_id, text=text), transcript_id=meeting.id)
+    snapshot = await _write(request, response, client, actor_id, "fireflies_import", svc.append_notes(client, actor_id=actor_id, expected_revision=_if_match(request), text=text), transcript_id=meeting.id)
     return {"client_id": client.id, "transcript_id": meeting.id, "imported_chars": len(text), "action_items": len(meeting.action_items), "kickoff": snapshot["kickoff"]}
 
 
@@ -262,7 +275,9 @@ async def derive_promises(client_id: str, body: DeriveBody, request: Request, re
     snapshot, _revision = await _current(client)
     source, from_notes = await svc.extract_commitments(snapshot, client, model=_run_model if body.use_model else None)
     commitments = [c.model_dump() for c in body.commitments] + from_notes
-    snapshot = await _write(request, response, client, actor_id, "promises", svc.save_promises(client, actor_id=actor_id, commitments=commitments, weeks=body.weeks), source=source, commitments=len(commitments))
+    snapshot = await _write(
+        request, response, client, actor_id, "promises", svc.save_promises(client, actor_id=actor_id, expected_revision=_if_match(request), commitments=commitments, weeks=body.weeks), source=source, commitments=len(commitments)
+    )
     return {"client_id": client.id, "source": source, "promises": snapshot["promises"]}
 
 
@@ -271,7 +286,7 @@ async def derive_promises(client_id: str, body: DeriveBody, request: Request, re
 async def build_plan(client_id: str, body: PlanBody, request: Request, response: Response) -> dict:
     """Build the week-by-week plan from the signed deliverables and promises."""
     client, actor_id = await _client(request, client_id)
-    snapshot = await _write(request, response, client, actor_id, "plan", svc.save_week_plan(client, actor_id=actor_id, start=body.start_date, weeks=body.weeks))
+    snapshot = await _write(request, response, client, actor_id, "plan", svc.save_week_plan(client, actor_id=actor_id, expected_revision=_if_match(request), start=body.start_date, weeks=body.weeks))
     return {"client_id": client.id, "week_plan": snapshot["week_plan"], "check": planning.check_plan_against_contract(snapshot)}
 
 
@@ -280,7 +295,7 @@ async def build_plan(client_id: str, body: PlanBody, request: Request, response:
 async def patch_promise(client_id: str, promise_id: str, body: PromiseStatusBody, request: Request, response: Response) -> dict:
     """Update a promise's status; ``kept`` requires evidence."""
     client, actor_id = await _client(request, client_id)
-    call = svc.set_promise_status(client, actor_id=actor_id, promise_id=promise_id, status=body.status, evidence=body.evidence)
+    call = svc.set_promise_status(client, actor_id=actor_id, expected_revision=_if_match(request), promise_id=promise_id, status=body.status, evidence=body.evidence)
     snapshot = await _write(request, response, client, actor_id, "promise_status", call, promise_id=promise_id, status=body.status)
     return next(p for p in snapshot["promises"] if p["id"] == promise_id)
 
@@ -291,7 +306,9 @@ async def post_work_log(client_id: str, body: WorkLogEntry, request: Request, re
     """Upsert one work log entry by (week, deliverable_id)."""
     client, actor_id = await _client(request, client_id)
     entry = body.model_dump(mode="json")
-    snapshot = await _write(request, response, client, actor_id, "work_log", svc.upsert_work_log(client, actor_id=actor_id, entry=entry), week=entry["week"], deliverable_id=entry["deliverable_id"], state=entry["state"])
+    snapshot = await _write(
+        request, response, client, actor_id, "work_log", svc.upsert_work_log(client, actor_id=actor_id, expected_revision=_if_match(request), entry=entry), week=entry["week"], deliverable_id=entry["deliverable_id"], state=entry["state"]
+    )
     return {"client_id": client.id, "work_log": snapshot["work_log"]}
 
 

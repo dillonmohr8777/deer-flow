@@ -29,7 +29,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
@@ -45,6 +45,7 @@ CLIENT_SYSTEM_ROLE = "client"
 ENGAGEMENT_ASSIGNMENT_ROLES = frozenset({"account_manager", "contributor"})
 STAFF_MEMBER_ROLES = frozenset({"owner", "admin"})
 MAX_MODEL_QUESTIONS = 15
+_SNAPSHOT_COLUMNS = ("signed_scope", "kickoff", "promises", "week_plan", "work_log", "next_call", "dashboard_url")
 
 ModelFn = Callable[[str, str], Awaitable[str]]
 
@@ -217,7 +218,13 @@ def _validated(snapshot: dict) -> dict:
 
 
 async def save_engagement(client: EngagementClient, *, actor_id: str, mutate: Callable[[dict], dict], create: bool = False, expected_revision: int | None = None) -> tuple[dict, int]:
-    """Apply ``mutate`` to the stored snapshot, validate, and write one new revision."""
+    """Apply ``mutate`` to the stored snapshot, validate, and write one new revision.
+
+    Optimistic concurrency: the row is written with ``UPDATE ... WHERE id = :id AND
+    revision = :read_revision``. If another writer committed in between (or the
+    caller's ``expected_revision``, from ``If-Match``, is stale) nothing is written
+    and ``EngagementConflict`` (409) is raised, so no edit is silently overwritten.
+    """
     try:
         async with _factory()() as session, session.begin():
             row = await session.scalar(select(EngagementRow).where(EngagementRow.client_id == client.id))
@@ -226,34 +233,50 @@ async def save_engagement(client: EngagementClient, *, actor_id: str, mutate: Ca
             if row is None and not create:
                 raise EngagementNotFound("No engagement yet: save the signed scope first")
             current = snapshot_from_row(row) if row is not None else empty_snapshot(client.id)
-            if expected_revision is not None and int(getattr(row, "revision", 0) or 0) != expected_revision:
+            read_revision = int(row.revision or 0) if row is not None else 0
+            if expected_revision is not None and read_revision != expected_revision:
                 raise EngagementConflict("The engagement changed since it was read; reload and retry")
             updated = _validated({**mutate(current), "client_id": client.id})
             now = datetime.now(UTC)
+            revision = read_revision + 1
             if row is None:
-                row = EngagementRow(id=f"eng_{uuid.uuid4().hex[:24]}", organization_id=client.organization_id, client_id=client.id, revision=0, created_by_user_id=actor_id, created_at=now)
-                session.add(row)
-            for field in ("signed_scope", "kickoff", "promises", "week_plan", "work_log", "next_call", "dashboard_url"):
-                setattr(row, field, updated[field])
-            row.revision = int(row.revision or 0) + 1
-            row.updated_by_user_id = actor_id
-            row.updated_at = now
-            revision = row.revision
+                session.add(
+                    EngagementRow(
+                        id=f"eng_{uuid.uuid4().hex[:24]}",
+                        organization_id=client.organization_id,
+                        client_id=client.id,
+                        revision=revision,
+                        created_by_user_id=actor_id,
+                        updated_by_user_id=actor_id,
+                        created_at=now,
+                        updated_at=now,
+                        **{f: updated[f] for f in _SNAPSHOT_COLUMNS},
+                    )
+                )
+            else:
+                result = await session.execute(
+                    update(EngagementRow)
+                    .where(EngagementRow.id == row.id, EngagementRow.revision == read_revision)
+                    .values(**{f: updated[f] for f in _SNAPSHOT_COLUMNS}, revision=revision, updated_by_user_id=actor_id, updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount != 1:
+                    raise EngagementConflict("The engagement changed while saving; reload and retry")
         return updated, revision
     except IntegrityError:
         raise EngagementConflict("The engagement was created concurrently; reload and retry") from None
 
 
-async def upsert_signed_scope(client: EngagementClient, *, actor_id: str, signed_scope: dict) -> tuple[dict, int]:
-    return await save_engagement(client, actor_id=actor_id, create=True, mutate=lambda s: {**s, "signed_scope": signed_scope})
+async def upsert_signed_scope(client: EngagementClient, *, actor_id: str, signed_scope: dict, expected_revision: int | None = None) -> tuple[dict, int]:
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, create=True, mutate=lambda s: {**s, "signed_scope": signed_scope})
 
 
-async def update_links(client: EngagementClient, *, actor_id: str, changes: dict) -> tuple[dict, int]:
+async def update_links(client: EngagementClient, *, actor_id: str, changes: dict, expected_revision: int | None = None) -> tuple[dict, int]:
     allowed = {k: v for k, v in changes.items() if k in {"dashboard_url", "next_call"}}
-    return await save_engagement(client, actor_id=actor_id, mutate=lambda s: {**s, **allowed})
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=lambda s: {**s, **allowed})
 
 
-async def record_kickoff(client: EngagementClient, *, actor_id: str, kickoff: dict) -> tuple[dict, int]:
+async def record_kickoff(client: EngagementClient, *, actor_id: str, kickoff: dict, expected_revision: int | None = None) -> tuple[dict, int]:
     """Replace the kickoff record. Questions keep their answers unless the body sends questions."""
 
     def mutate(s: dict) -> dict:
@@ -262,14 +285,14 @@ async def record_kickoff(client: EngagementClient, *, actor_id: str, kickoff: di
             merged["questions"] = s["kickoff"].get("questions", [])
         return {**s, "kickoff": merged}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
-async def save_questions(client: EngagementClient, *, actor_id: str, questions: list[dict]) -> tuple[dict, int]:
-    return await save_engagement(client, actor_id=actor_id, mutate=lambda s: {**s, "kickoff": {**s["kickoff"], "questions": planning.merge_questions(s["kickoff"].get("questions", []), questions)}})
+async def save_questions(client: EngagementClient, *, actor_id: str, questions: list[dict], expected_revision: int | None = None) -> tuple[dict, int]:
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=lambda s: {**s, "kickoff": {**s["kickoff"], "questions": planning.merge_questions(s["kickoff"].get("questions", []), questions)}})
 
 
-async def set_answers(client: EngagementClient, *, actor_id: str, answers: dict[str, str | None]) -> tuple[dict, int]:
+async def set_answers(client: EngagementClient, *, actor_id: str, answers: dict[str, str | None], expected_revision: int | None = None) -> tuple[dict, int]:
     def mutate(s: dict) -> dict:
         questions = [dict(q) for q in s["kickoff"].get("questions", [])]
         known = {q["id"] for q in questions}
@@ -282,10 +305,10 @@ async def set_answers(client: EngagementClient, *, actor_id: str, answers: dict[
                 q["answer"] = answer or None
         return {**s, "kickoff": {**s["kickoff"], "questions": questions}}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
-async def append_notes(client: EngagementClient, *, actor_id: str, text: str) -> tuple[dict, int]:
+async def append_notes(client: EngagementClient, *, actor_id: str, text: str, expected_revision: int | None = None) -> tuple[dict, int]:
     text = text.strip()
     if not text:
         raise EngagementInvalid("Notes are empty")
@@ -294,7 +317,7 @@ async def append_notes(client: EngagementClient, *, actor_id: str, text: str) ->
         prior = (s["kickoff"].get("notes") or "").rstrip()
         return {**s, "kickoff": {**s["kickoff"], "notes": f"{prior}\n\n{text}" if prior else text}}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
 def _require_scope(s: dict) -> None:
@@ -302,15 +325,15 @@ def _require_scope(s: dict) -> None:
         raise EngagementConflict("Save the signed scope with its deliverables first")
 
 
-async def save_promises(client: EngagementClient, *, actor_id: str, commitments: list[dict], weeks: int | None = None) -> tuple[dict, int]:
+async def save_promises(client: EngagementClient, *, actor_id: str, commitments: list[dict], weeks: int | None = None, expected_revision: int | None = None) -> tuple[dict, int]:
     def mutate(s: dict) -> dict:
         _require_scope(s)
         return {**s, "promises": planning.derive_promises(s, commitments, weeks=weeks)}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
-async def save_week_plan(client: EngagementClient, *, actor_id: str, start: date | None = None, weeks: int | None = None) -> tuple[dict, int]:
+async def save_week_plan(client: EngagementClient, *, actor_id: str, start: date | None = None, weeks: int | None = None, expected_revision: int | None = None) -> tuple[dict, int]:
     def mutate(s: dict) -> dict:
         _require_scope(s)
         begin = start
@@ -321,10 +344,10 @@ async def save_week_plan(client: EngagementClient, *, actor_id: str, start: date
             begin = parse_iso_datetime(held_at).date()
         return {**s, "week_plan": planning.build_week_plan(s, begin, weeks=weeks)}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
-async def set_promise_status(client: EngagementClient, *, actor_id: str, promise_id: str, status: str, evidence: str | None) -> tuple[dict, int]:
+async def set_promise_status(client: EngagementClient, *, actor_id: str, promise_id: str, status: str, evidence: str | None, expected_revision: int | None = None) -> tuple[dict, int]:
     def mutate(s: dict) -> dict:
         promises = [dict(p) for p in s["promises"]]
         target = next((p for p in promises if p["id"] == promise_id), None)
@@ -335,10 +358,10 @@ async def set_promise_status(client: EngagementClient, *, actor_id: str, promise
             target["evidence"] = evidence.strip() or None
         return {**s, "promises": promises}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
-async def upsert_work_log(client: EngagementClient, *, actor_id: str, entry: dict) -> tuple[dict, int]:
+async def upsert_work_log(client: EngagementClient, *, actor_id: str, entry: dict, expected_revision: int | None = None) -> tuple[dict, int]:
     def mutate(s: dict) -> dict:
         ids = {d["id"] for d in s["signed_scope"].get("deliverables", [])}
         if entry.get("deliverable_id") not in ids:
@@ -348,7 +371,7 @@ async def upsert_work_log(client: EngagementClient, *, actor_id: str, entry: dic
         log.sort(key=lambda e: (e["week"], e["deliverable_id"]))
         return {**s, "work_log": log}
 
-    return await save_engagement(client, actor_id=actor_id, mutate=mutate)
+    return await save_engagement(client, actor_id=actor_id, expected_revision=expected_revision, mutate=mutate)
 
 
 # ---------------------------------------------------------------------------

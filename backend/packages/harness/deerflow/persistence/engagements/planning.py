@@ -211,6 +211,7 @@ def kickoff_promise(text: str, deliverables: list[dict], *, week: int | None = N
         "week": resolved_week,
         "status": "open",
         "evidence": None,
+        "deliverable_id": target["id"] if target else None,
     }
 
 
@@ -229,7 +230,7 @@ def derive_promises(snapshot: dict, commitments: list[dict], *, weeks: int | Non
     for d in deliverables:
         for week in occurrences(d, horizon):
             title = d["title"] if (d.get("cadence") or "once") == "once" else f"{d['title']} (week {week})"
-            derived.append({"id": contract_promise_id(d, week), "text": title, "source": "contract", "clause_ref": d["clause"], "week": week, "status": "open", "evidence": None})
+            derived.append({"id": contract_promise_id(d, week), "text": title, "source": "contract", "clause_ref": d["clause"], "week": week, "status": "open", "evidence": None, "deliverable_id": d["id"]})
     for p in existing.values():
         if p.get("source") == "kickoff":
             derived.append(dict(p))
@@ -256,18 +257,39 @@ def derive_promises(snapshot: dict, commitments: list[dict], *, weeks: int | Non
 # ---------------------------------------------------------------------------
 
 
+def promise_deliverable(promise: dict, deliverables: list[dict]) -> dict | None:
+    """The signed deliverable a promise belongs to, never guessed from a shared clause.
+
+    Uses the stored ``deliverable_id``. Older records without it fall back to the
+    contract promise id (``c-<id>`` / ``c-<id>-w<n>``), and for kickoff promises to
+    the clause only when exactly one deliverable sits under it.
+    """
+    by_id = {d["id"]: d for d in deliverables}
+    stored = _text_key(promise.get("deliverable_id"))
+    if stored is not None:
+        return by_id.get(stored)
+    if promise.get("source") == "contract":
+        pid = promise.get("id")
+        for d in deliverables:
+            if pid == contract_promise_id(d, 1) or any(pid == contract_promise_id(d, w) for w in range(1, MAX_WEEKS + 1)):
+                return d
+        return None
+    clause = _text_key(promise.get("clause_ref"))
+    same_clause = [d for d in deliverables if clause and d["clause"] == clause]
+    return same_clause[0] if len(same_clause) == 1 else None
+
+
 def build_week_plan(snapshot: dict, start: date, *, weeks: int | None = None) -> list[dict]:
     """Week-by-week plan: every item is a signed deliverable with its promise ids."""
     deliverables = _deliverables(snapshot)
     promises = snapshot.get("promises") or []
     horizon = weeks or default_weeks(snapshot, (p.get("week", 1) for p in promises))
-    by_clause = {d["clause"]: d for d in deliverables}
     plan: dict[int, dict[str, dict]] = {w: {} for w in range(1, horizon + 1)}
     for d in deliverables:
         for week in occurrences(d, horizon):
             plan[week][d["id"]] = {"deliverable_id": d["id"], "title": d["title"], "promise_ids": []}
     for p in promises:
-        d = by_clause.get(p.get("clause_ref") or "")
+        d = promise_deliverable(p, deliverables)
         if d is None:
             continue  # untied kickoff promises are flagged by the plan check, never planned
         if p.get("source") == "contract":

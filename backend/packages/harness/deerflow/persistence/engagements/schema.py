@@ -122,6 +122,9 @@ class Promise(_Strict):
     week: Week = 1
     status: PromiseStatus = "open"
     evidence: str | None = Field(default=None, max_length=2000)
+    # Which signed deliverable this promise belongs to. Several deliverables can share
+    # one clause, so the clause alone cannot say which plan item a promise belongs to.
+    deliverable_id: RecordKey | None = None
 
     @model_validator(mode="after")
     def kept_needs_evidence(self):

@@ -129,14 +129,14 @@ async def test_full_flow_returns_exact_snapshot_shape(org_world):  # noqa: F811
     assert set(body["signed_scope"]) == {"reference", "signed", "deliverables"}
     assert set(body["signed_scope"]["deliverables"][0]) == {"id", "clause", "title", "cadence", "due_week"}
     assert set(body["kickoff"]) == {"reference", "held_at", "account_manager", "objective", "questions", "notes", "expected_lead_events", "dependencies", "out_of_scope_requests"}
-    assert set(body["promises"][0]) == {"id", "text", "source", "clause_ref", "week", "status", "evidence"}
+    assert set(body["promises"][0]) == {"id", "text", "source", "clause_ref", "week", "status", "evidence", "deliverable_id"}
     assert set(body["week_plan"][0]) == {"week", "starts_on", "items"} and set(body["week_plan"][0]["items"][0]) == {"deliverable_id", "title", "promise_ids"}
     assert set(body["work_log"][0]) == {"week", "deliverable_id", "state", "note", "evidence"}
     assert set(body["next_call"]) == {"kind", "at", "link"}
     assert body["dashboard_url"] == "https://dashboard.example.test/gamma"
     assert int(got.headers[router_mod.REVISION_HEADER]) >= 7
     landing = next(p for p in body["promises"] if p["id"] == "c-landing-page")
-    assert landing == {"id": "c-landing-page", "text": "Landing page build", "source": "contract", "clause_ref": "2.2", "week": 2, "status": "kept", "evidence": "https://example.test/landing-preview"}
+    assert landing == {"id": "c-landing-page", "text": "Landing page build", "source": "contract", "clause_ref": "2.2", "week": 2, "status": "kept", "evidence": "https://example.test/landing-preview", "deliverable_id": "landing-page"}
 
 
 @pytest.mark.asyncio
@@ -595,3 +595,176 @@ def test_engagement_tools_register_with_the_work_plan_binding():
     empty: list = []
     _append_client_work_plan_tools_if_bound(empty, {"agent_name": "momobot-max"})
     assert empty == []
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: promises keyed by deliverable, and optimistic concurrency
+# ---------------------------------------------------------------------------
+
+SHARED_SCOPE = {
+    "reference": "SOW-0002",
+    "signed": True,
+    "deliverables": [
+        {"id": "weekly-report", "clause": "2.1", "title": "Weekly performance report", "cadence": "weekly", "due_week": 1},
+        {"id": "monthly-call", "clause": "2.1", "title": "Monthly strategy call", "cadence": "monthly", "due_week": 4},
+    ],
+}
+
+
+def _shared_snapshot() -> dict:
+    base = EngagementSnapshot.model_validate({"client_id": CLIENT, "signed_scope": SHARED_SCOPE}).model_dump(mode="json")
+    commitments = [{"text": "We will hold the monthly strategy call in week 4."}, {"text": "Send the Friday summary", "week": 4, "deliverable_id": "weekly-report"}]
+    base["promises"] = planning.derive_promises(base, commitments)
+    return base
+
+
+def test_two_deliverables_under_one_clause_keep_their_own_promises():
+    snap = _shared_snapshot()
+    by_id = {p["id"]: p for p in snap["promises"]}
+    assert by_id["c-weekly-report-w4"]["deliverable_id"] == "weekly-report"
+    assert by_id["c-monthly-call-w4"]["deliverable_id"] == "monthly-call"
+    assert {p["clause_ref"] for p in by_id.values() if p["source"] == "contract"} == {"2.1"}
+    kickoff = {p["text"]: p for p in snap["promises"] if p["source"] == "kickoff"}
+    assert kickoff["We will hold the monthly strategy call in week 4."]["deliverable_id"] == "monthly-call"
+    assert kickoff["Send the Friday summary"]["deliverable_id"] == "weekly-report"
+    week4 = {i["deliverable_id"]: i["promise_ids"] for i in planning.build_week_plan(snap, date(2026, 1, 5))[3]["items"]}
+    assert set(week4) == {"weekly-report", "monthly-call"}
+    assert "c-weekly-report-w4" in week4["weekly-report"] and "c-monthly-call-w4" not in week4["weekly-report"]
+    assert "c-monthly-call-w4" in week4["monthly-call"] and "c-weekly-report-w4" not in week4["monthly-call"]
+    kickoff_ids = {p["text"]: p["id"] for p in snap["promises"] if p["source"] == "kickoff"}
+    assert kickoff_ids["We will hold the monthly strategy call in week 4."] in week4["monthly-call"]
+    assert kickoff_ids["Send the Friday summary"] in week4["weekly-report"]
+
+
+def test_records_saved_before_the_deliverable_field_still_plan_correctly():
+    snap = _shared_snapshot()
+    for p in snap["promises"]:
+        p.pop("deliverable_id")  # older stored records have no deliverable_id
+    week4 = {i["deliverable_id"]: i["promise_ids"] for i in planning.build_week_plan(snap, date(2026, 1, 5))[3]["items"]}
+    assert "c-weekly-report-w4" in week4["weekly-report"] and "c-weekly-report-w4" not in week4["monthly-call"]
+    assert "c-monthly-call-w4" in week4["monthly-call"] and "c-monthly-call-w4" not in week4["weekly-report"]
+    kickoff_ids = {p["id"] for p in snap["promises"] if p["source"] == "kickoff"}
+    assert not kickoff_ids & set(week4["weekly-report"] + week4["monthly-call"])  # ambiguous under a shared clause: never guessed
+
+
+def test_promise_deliverable_id_must_be_a_record_key():
+    snap = _shared_snapshot()
+    snap["promises"][0]["deliverable_id"] = "not a key!"
+    with pytest.raises(ValueError):
+        EngagementSnapshot.model_validate(snap)
+
+
+def _race(monkeypatch, times: int) -> dict:
+    """Make a competing writer commit just before this write's UPDATE, ``times`` times.
+
+    The competing write is a real UPDATE bumping the row's revision in the same database,
+    which is what another request's committed save does to the row this write read.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.sql.dml import Update
+
+    real = svc._factory
+    fired = {"n": 0}
+
+    def factory():
+        make = real()
+
+        def new():
+            session = make()
+            original = session.execute
+
+            async def execute(stmt, *args, **kwargs):
+                if isinstance(stmt, Update) and fired["n"] < times:
+                    fired["n"] += 1
+                    async with make() as other, other.begin():  # a second connection commits first
+                        await other.execute(text("UPDATE client_engagements SET revision = revision + 1"))
+                return await original(stmt, *args, **kwargs)
+
+            session.execute = execute
+            return session
+
+        return new
+
+    monkeypatch.setattr(svc, "_factory", factory)
+    return fired
+
+
+@pytest.mark.asyncio
+async def test_stale_if_match_is_409_and_nothing_is_overwritten(org_world):  # noqa: F811
+    await _seed(org_world)
+    async with _http() as client:
+        await _scoped(client)
+        read = await client.get(BASE, headers=AM)
+        revision = read.headers[router_mod.REVISION_HEADER]
+        fresh = await client.post(f"{BASE}/kickoff/notes", json={"text": "Staff note one."}, headers={**AM, "If-Match": revision})
+        assert fresh.status_code == 200
+        assert int(fresh.headers[router_mod.REVISION_HEADER]) == int(revision) + 1
+        stale = await client.post(f"{BASE}/kickoff/notes", json={"text": "Agent note from an old read."}, headers={**AM, "If-Match": revision})
+        assert stale.status_code == 409
+        assert (await client.post(f"{BASE}/kickoff/notes", json={"text": "x"}, headers={**AM, "If-Match": "abc"})).status_code == 400
+        quoted = await client.post(f"{BASE}/kickoff/notes", json={"text": "Quoted tag works."}, headers={**AM, "If-Match": f'"{fresh.headers[router_mod.REVISION_HEADER]}"'})
+        assert quoted.status_code == 200
+        no_header = await client.post(f"{BASE}/kickoff/notes", json={"text": "No header writes against the latest."}, headers=AM)
+        assert no_header.status_code == 200
+        final = (await client.get(BASE, headers=AM)).json()["kickoff"]["notes"]
+    assert "Staff note one." in final and "Quoted tag works." in final
+    assert "Agent note from an old read." not in final  # the rejected write left no trace
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_loses_the_race_gets_409_not_a_silent_overwrite(org_world, monkeypatch):  # noqa: F811
+    await _seed(org_world)
+    async with _http() as client:
+        await _scoped(client)
+    client_row = await svc.authorize_engagement(actor_id=USER_AM, organization_id=ORG_S, client_id=CLIENT)
+    _snap, before = await svc.read_engagement(client_row)
+    fired = _race(monkeypatch, times=1)
+    with pytest.raises(svc.EngagementConflict):
+        await svc.append_notes(client_row, actor_id=USER_AM, text="Lost the race.")
+    assert fired["n"] == 1
+    snap, after = await svc.read_engagement(client_row)
+    assert after == before + 1  # only the competing writer's bump landed
+    assert "Lost the race." not in snap["kickoff"]["notes"]
+
+
+@pytest.mark.asyncio
+async def test_service_rejects_a_stale_expected_revision(org_world):  # noqa: F811
+    await _seed(org_world)
+    async with _http() as client:
+        await _scoped(client)
+    client_row = await svc.authorize_engagement(actor_id=USER_AM, organization_id=ORG_S, client_id=CLIENT)
+    _snap, revision = await svc.read_engagement(client_row)
+    await svc.append_notes(client_row, actor_id=USER_AM, text="First.", expected_revision=revision)
+    with pytest.raises(svc.EngagementConflict):
+        await svc.append_notes(client_row, actor_id=USER_AM, text="Second from the old read.", expected_revision=revision)
+    snap, _ = await svc.read_engagement(client_row)
+    assert "First." in snap["kickoff"]["notes"] and "Second from the old read." not in snap["kickoff"]["notes"]
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_rereads_and_retries_once_on_conflict(org_world, monkeypatch):  # noqa: F811
+    await _seed(org_world)
+    async with _http() as client:
+        await _scoped(client)
+        await client.put(f"{BASE}/kickoff/answers", json={"answers": []}, headers=AM)
+    client_row = await svc.authorize_engagement(actor_id=USER_AM, organization_id=ORG_S, client_id=CLIENT)
+    _snap, before = await svc.read_engagement(client_row)
+    fired = _race(monkeypatch, times=1)
+    out = json.loads(await engagement_tools.record_kickoff_notes.coroutine(runtime=_runtime(), notes="Agent note after a racing staff edit."))
+    assert fired["n"] == 1 and out["status"] == 200
+    snap, after = await svc.read_engagement(client_row)
+    assert after == before + 2 and out["revision"] == after  # the other writer's bump, then the retried write
+    assert "Agent note after a racing staff edit." in snap["kickoff"]["notes"]
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_reports_409_after_a_second_conflict(org_world, monkeypatch):  # noqa: F811
+    await _seed(org_world)
+    async with _http() as client:
+        await _scoped(client)
+    client_row = await svc.authorize_engagement(actor_id=USER_AM, organization_id=ORG_S, client_id=CLIENT)
+    fired = _race(monkeypatch, times=2)
+    out = json.loads(await engagement_tools.record_kickoff_notes.coroutine(runtime=_runtime(), notes="Never lands."))
+    assert fired["n"] == 2 and out["status"] == 409
+    snap, _ = await svc.read_engagement(client_row)
+    assert "Never lands." not in snap["kickoff"]["notes"]

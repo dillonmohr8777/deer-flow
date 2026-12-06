@@ -40,7 +40,7 @@ fields are rejected; never rename a field):
     "out_of_scope_requests": ["Social media posting"]
   },
   "promises": [
-    {"id": "c-ads-mgmt-w1", "text": "Google Ads management (week 1)", "source": "contract", "clause_ref": "2.1", "week": 1, "status": "open", "evidence": null}
+    {"id": "c-ads-mgmt-w1", "text": "Google Ads management (week 1)", "source": "contract", "clause_ref": "2.1", "week": 1, "status": "open", "evidence": null, "deliverable_id": "ads-mgmt"}
   ],
   "week_plan": [
     {"week": 1, "starts_on": "2026-01-05", "items": [{"deliverable_id": "ads-mgmt", "title": "Google Ads management", "promise_ids": ["c-ads-mgmt-w1"]}]}
@@ -62,6 +62,7 @@ Rules the schema enforces:
 | deliverable `id` | unique, `[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 64 chars |
 | `signed: true` | needs a non-empty `reference` |
 | promise `source` | `contract` or `kickoff` |
+| promise `deliverable_id` | optional key of the signed deliverable the promise belongs to (several deliverables can share one clause); `null` for a kickoff promise tied to none |
 | promise `status` | `open`, `kept`, `at_risk`, `missed`; `kept` needs `evidence` |
 | work log `state` | `shipped`, `blocked`, `next`; `shipped` needs `evidence` |
 | `next_call.kind` | `monthly_report` or `check_in` |
@@ -74,6 +75,12 @@ Promise ids are stable so status and evidence survive re-derivation:
 - `c-<deliverable_id>` for a `once` deliverable
 - `c-<deliverable_id>-w<week>` for each weekly or monthly occurrence
 - `k-<10 hex>` for a kickoff commitment (hash of its normalized text)
+
+Every promise tied to a deliverable stores its `deliverable_id`, and the week
+plan files promises by that id, never by clause, so two deliverables under one
+clause keep their own promises. Records saved before the field existed are
+mapped by their contract promise id; a kickoff promise without it is planned
+only when exactly one deliverable sits under its clause.
 
 ### Reading it from another package
 
@@ -105,6 +112,13 @@ from the agency workspace and from a customer workspace bound to the client.
 
 Writes return the full snapshot (or the noted shape) and an
 `X-Engagement-Revision` header.
+
+Concurrent edits: every write is saved with `UPDATE ... WHERE revision = <the
+revision it read>`, so a save never overwrites one that landed first. Send
+`If-Match: <revision>` (the `X-Engagement-Revision` of your last read, quotes
+allowed) to also reject a write based on a stale read; a stale or lost write
+gets **409** and changes nothing, a non-numeric value gets 400, and no header
+(or `*`) writes against the latest record. On 409, re-read and retry.
 
 | Method and path | Body | Notes |
 |---|---|---|
@@ -194,5 +208,8 @@ re-authorizes the binding, then applies the access rule above.
 | `propose_kickoff_questions(save=false)` | deterministic question list; saves only when asked |
 | `record_kickoff_notes(notes, answers)` | appends notes, records answers to existing questions |
 | `check_plan_against_contract(proposed_items)` | the plan check above |
+
+Writes re-read the latest record and retry once on a 409 (another save landed
+first); a second conflict is returned to the agent as `status: 409`.
 
 The tools cannot change the signed scope, mark a promise kept or send anything.

@@ -48,6 +48,22 @@ def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+async def _write_retrying(write):
+    """Run one engagement write; on a 409 (someone saved first) re-read and retry once.
+
+    ``write`` is a zero-argument callable returning a fresh coroutine. Every service
+    write re-reads the latest record and applies its change to it, so the retry merges
+    on top of the other writer's save instead of overwriting it. A second conflict is
+    returned to the agent as a 409 so it can tell the user to reload.
+    """
+    from deerflow.persistence.engagements import service as svc
+
+    try:
+        return await write()
+    except svc.EngagementConflict:
+        return await write()
+
+
 async def _client(runtime: Runtime):
     """The authorized engagement client for this bound request, or an error dict."""
     from deerflow.persistence.engagements import service as svc
@@ -107,7 +123,7 @@ async def propose_kickoff_questions(runtime: Runtime, save: bool = False) -> str
     source, questions = await svc.propose_questions(snapshot, client)
     if save:
         try:
-            snapshot, revision = await svc.save_questions(client, actor_id=actor_id, questions=questions)
+            snapshot, revision = await _write_retrying(lambda: svc.save_questions(client, actor_id=actor_id, questions=questions))
         except svc.EngagementError as exc:
             return _dump({"status": exc.status_code, "error": str(exc)})
         questions = snapshot["kickoff"]["questions"]
@@ -131,9 +147,9 @@ async def record_kickoff_notes(runtime: Runtime, notes: str = "", answers: dict[
     try:
         revision = None
         if notes.strip():
-            snapshot, revision = await svc.append_notes(client, actor_id=actor_id, text=notes)
+            snapshot, revision = await _write_retrying(lambda: svc.append_notes(client, actor_id=actor_id, text=notes))
         if answers:
-            snapshot, revision = await svc.set_answers(client, actor_id=actor_id, answers=answers)
+            snapshot, revision = await _write_retrying(lambda: svc.set_answers(client, actor_id=actor_id, answers=answers))
     except svc.EngagementError as exc:
         return _dump({"status": exc.status_code, "error": str(exc)})
     kickoff = snapshot["kickoff"]
