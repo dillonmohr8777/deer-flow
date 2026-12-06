@@ -16,6 +16,7 @@ Design rules (see ``backend/docs/MOMO_MCP_SERVER.md``):
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import logging
@@ -345,7 +346,7 @@ async def _build_weekly_preview(snapshot: dict[str, Any], week: int | None = Non
     returning a ``WeeklyUpdateDraft`` with ``to_dict()``.
     """
     try:
-        import app.gateway.weekly_update as weekly_update
+        weekly_update = importlib.import_module("app.gateway.weekly_update")
     except ImportError:
         return False, None
     builder = getattr(weekly_update, "build_weekly_update", None)
