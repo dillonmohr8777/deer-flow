@@ -321,14 +321,22 @@ def test_lazy_tools_use_wp1_and_wp2_when_present(env, monkeypatch):
         seen["snapshot_for"] = client_id
         return {"client_id": client_id, "promises": [], "dashboard_url": None}
 
-    async def preview_weekly_update(snapshot):
+    class FakeDraft:
+        def __init__(self, week):
+            self.week = week
+
+        def to_dict(self):
+            return {"week": self.week, "status_line": "Everything is on track.", "bullets": ["a", "b"]}
+
+    def build_weekly_update(snapshot, week, dashboard_url):
         seen["preview_input"] = snapshot
-        return {"status_line": "Everything is on track.", "bullets": ["a", "b"]}
+        seen["week"] = week
+        return FakeDraft(week)
 
     service = types.ModuleType("deerflow.persistence.engagements.service")
     service.get_engagement_snapshot = get_engagement_snapshot
     weekly = types.ModuleType("app.gateway.weekly_update")
-    weekly.preview_weekly_update = preview_weekly_update
+    weekly.build_weekly_update = build_weekly_update
     # A WP2 writer that must never be called by a read-only preview.
     weekly.create_weekly_update_draft = lambda *a, **k: pytest.fail("preview must not create drafts")
     monkeypatch.setitem(sys.modules, "deerflow.persistence.engagements.service", service)
@@ -338,7 +346,9 @@ def test_lazy_tools_use_wp1_and_wp2_when_present(env, monkeypatch):
     assert not error and payload["available"] is True and payload["snapshot"]["client_id"] == "client-a"
     error, payload = call(env, "am-one", "preview_weekly_update", client_id="client-a")
     assert not error and payload["sends_anything"] is False and payload["preview"]["bullets"] == ["a", "b"]
-    assert seen["preview_input"]["client_id"] == "client-a"
+    assert seen["preview_input"]["client_id"] == "client-a" and seen["week"] == 1
+    error, payload = call(env, "am-one", "preview_weekly_update", client_id="client-a", week=3)
+    assert not error and payload["preview"]["week"] == 3
     # Scoping still applies before any lazy module is consulted.
     seen.clear()
     error, _ = call(env, "am-two", "get_engagement_snapshot", client_id="client-a")
@@ -417,3 +427,15 @@ def test_stdio_bridge_requires_token_and_https():
     with pytest.raises(SystemExit):
         read_settings({"MOMO_MCP_URL": "http://momo.example.com/api/momo-mcp", "MOMO_MCP_TOKEN": "dfp_x"})
     assert read_settings({"MOMO_MCP_URL": "http://localhost:8001/api/momo-mcp", "MOMO_MCP_TOKEN": "dfp_x"})[1] == "dfp_x"
+
+
+def test_current_week_uses_the_plan_week_containing_today():
+    from datetime import date as _date
+
+    from app.mcp_server.server import _current_week
+
+    snapshot = {"week_plan": [{"week": 1, "starts_on": "2026-01-05"}, {"week": 2, "starts_on": "2026-01-12"}], "work_log": []}
+    assert _current_week(snapshot, _date(2026, 1, 13)) == 2
+    assert _current_week(snapshot, _date(2025, 12, 1)) == 1
+    assert _current_week({"week_plan": [], "work_log": [{"week": 4}]}, _date(2026, 1, 1)) == 4
+    assert _current_week({}, _date(2026, 1, 1)) == 1

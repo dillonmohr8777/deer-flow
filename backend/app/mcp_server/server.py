@@ -24,6 +24,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Literal
 
 from fastapi import FastAPI
@@ -321,20 +322,40 @@ async def _load_engagement_snapshot(client_id: str) -> tuple[bool, dict[str, Any
     return True, await _maybe_await(get_engagement_snapshot(client_id))
 
 
-async def _build_weekly_preview(snapshot: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
-    """(module_present, preview). Calls only a pure builder; never WP2's draft/approval writers."""
+def _current_week(snapshot: dict[str, Any], today: date | None = None) -> int:
+    """The plan week containing today; else the latest logged week; else week 1."""
+    today = today or date.today()
+    weeks: list[tuple[int, date]] = []
+    for entry in snapshot.get("week_plan") or []:
+        try:
+            weeks.append((int(entry["week"]), date.fromisoformat(str(entry["starts_on"]))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    started = [week for week, starts_on in sorted(weeks, key=lambda item: item[1]) if starts_on <= today]
+    if started:
+        return started[-1]
+    logged = [int(item["week"]) for item in snapshot.get("work_log") or [] if isinstance(item, dict) and str(item.get("week", "")).isdigit()]
+    return max(logged) if logged else 1
+
+
+async def _build_weekly_preview(snapshot: dict[str, Any], week: int | None = None) -> tuple[bool, dict[str, Any] | None]:
+    """(module_present, preview). Calls only WP2's pure builder; never its draft/approval writers.
+
+    WP2 (``app.gateway.weekly_update``) exposes ``build_weekly_update(snapshot, week, dashboard_url)``
+    returning a ``WeeklyUpdateDraft`` with ``to_dict()``.
+    """
     try:
         import app.gateway.weekly_update as weekly_update
     except ImportError:
         return False, None
-    for name in ("preview_weekly_update", "build_weekly_update_preview"):
-        builder = getattr(weekly_update, name, None)
-        if callable(builder):
-            try:
-                return True, await _maybe_await(builder(snapshot))
-            except TypeError:
-                return False, None
-    return False, None
+    builder = getattr(weekly_update, "build_weekly_update", None)
+    if not callable(builder):
+        return False, None
+    target_week = week if week is not None and week > 0 else _current_week(snapshot)
+    draft = await _maybe_await(builder(snapshot, target_week, snapshot.get("dashboard_url")))
+    if hasattr(draft, "to_dict"):
+        draft = draft.to_dict()
+    return True, draft
 
 
 def build_momo_mcp() -> FastMCP:
@@ -461,7 +482,7 @@ def build_momo_mcp() -> FastMCP:
         return await _run(ctx, "get_engagement_snapshot", client_id, body)
 
     @mcp.tool(annotations=_READ_ONLY)
-    async def preview_weekly_update(ctx: Context, client_id: str) -> dict[str, Any]:
+    async def preview_weekly_update(ctx: Context, client_id: str, week: int | None = None) -> dict[str, Any]:
         """Preview this week's client update built from the engagement record: a short status note, shipped / blocked / next, and any promise that is due without evidence.
 
         Preview only. It does not create a draft, queue an approval, or send anything. Answers
@@ -475,7 +496,10 @@ def build_momo_mcp() -> FastMCP:
                 return {"client_id": client.id, "available": False, "message": "The weekly update preview is not available yet on this Momo server (engagement records are missing)."}
             if snapshot is None:
                 return {"client_id": client.id, "available": True, "preview": None, "message": "No engagement record exists for this client yet, so there is nothing to preview."}
-            built, preview = await _build_weekly_preview(snapshot)
+            try:
+                built, preview = await _build_weekly_preview(snapshot, week)
+            except ValueError as exc:
+                return {"client_id": client.id, "available": True, "preview": None, "message": f"No preview for that week: {exc}"}
             if not built:
                 return {"client_id": client.id, "available": False, "message": "The weekly update preview is not available yet on this Momo server."}
             return {"client_id": client.id, "client_name": client.display_name, "available": True, "sends_anything": False, "preview": preview}
