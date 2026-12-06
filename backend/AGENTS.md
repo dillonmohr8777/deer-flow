@@ -369,6 +369,10 @@ See `docs/` directory for detailed documentation:
 - [plan_mode_usage.md](docs/plan_mode_usage.md) - Plan mode with TodoList
 - Agency workflow templates (`deerflow/scheduler/workflow_templates.py`) are data only, with no client data. `backend/scripts/seed_scheduled_workflows.py` creates them as paused tasks, idempotent by title, and never touches `scheduler.enabled`.
 
+## Momo MCP server
+
+`app/mcp_server/` serves a read-only MCP endpoint at `/api/momo-mcp` (PAT with `clients:read`, scoped to the caller's assigned clients) and a stdio bridge (`python -m app.mcp_server`). Keep it read-only: no write tools. The path is admitted in `_PAT_ROUTE_RULES` in `app/gateway/auth/pat.py`. See `docs/MOMO_MCP_SERVER.md`.
+
 ## Approvals inbox (`/api/approvals`)
 
 Agents propose outbound actions with `propose_action`; nothing executes before an org owner/admin approves (one winning compare-and-set decision). Mandatory built-in MCP guards also file every Composio write/unknown call, including `composio-sean`, through actor-and-active-org-scoped `composio_tool_call` approvals. These use stable proposal IDs and a durable execution claim for at most one upstream attempt per action; uncertain completion remains approved/outcome_unknown without automatic replay. Proposals and edited approvals are fact-checked (contradicted claims are refused), and edits are recorded per client in `client_corrections`, whose last 10 entries `ClientCorrectionsMiddleware` injects. Detail: [docs/APPROVALS_INBOX.md](docs/APPROVALS_INBOX.md). Tests: `tests/test_approvals_inbox.py`, `tests/test_composio_approval_guard.py`, `tests/test_client_memory.py`.

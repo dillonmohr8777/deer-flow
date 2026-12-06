@@ -1508,6 +1508,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     else:
         logger.warning("GitHub webhooks route NOT mounted: GITHUB_WEBHOOK_SECRET unset and DEER_FLOW_ALLOW_UNVERIFIED_GITHUB_WEBHOOKS not set. /api/webhooks/github will respond 404. Configure either env var to enable the route.")
 
+    # Momo as a read-only MCP server at /api/momo-mcp (PAT auth, scoped to the caller's clients).
+    from app.mcp_server import mount_momo_mcp
+
+    mount_momo_mcp(app)
+
     @app.get("/health", tags=["health"])
     async def health_check() -> dict[str, str]:
         """Health check endpoint.
