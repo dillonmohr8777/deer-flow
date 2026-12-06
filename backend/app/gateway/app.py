@@ -1432,6 +1432,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Client roster API (+ admin registry import) is mounted at /api/clients
     app.include_router(clients.router)
     app.include_router(client_portal.router)
+    # Weekly client update drafts (staff and assigned account managers; never sends) at /api/weekly-updates
+    from app.gateway.routers import weekly_updates
+
+    app.include_router(weekly_updates.router)
     # Momo Board API (client posts/tickets/concerns/DMs) is mounted at /api/board
     app.include_router(board.router)
 

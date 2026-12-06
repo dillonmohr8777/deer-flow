@@ -2744,6 +2744,12 @@ scheduler:
   queue_timeout_seconds: 3600
   min_once_delay_seconds: 60
   recursion_limit: 1000
+  # Weekly client update drafts (off by default; drafts for approval, never sends).
+  # weekly_client_updates:
+  #   enabled: false
+  #   weekday: friday           # monday..sunday, America/New_York
+  #   hour: 9                   # 0..23
+  #   polish_model: null        # optional configured model name for the note; unset keeps the template
 
 # ============================================================================
 # Long-running MCP Tasks Configuration

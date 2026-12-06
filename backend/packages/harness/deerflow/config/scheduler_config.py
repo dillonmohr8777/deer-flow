@@ -1,4 +1,17 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+class WeeklyClientUpdatesConfig(BaseModel):
+    """Weekly client update drafting. Off by default; it only ever drafts for approval."""
+
+    enabled: bool = Field(default=False, description="Add the weekly client update drafting template to the scheduled workflow seed.")
+    weekday: Weekday = Field(default="friday", description="Day the drafting run starts (America/New_York).")
+    hour: int = Field(default=9, ge=0, le=23, description="Hour the drafting run starts (America/New_York).")
+    polish_model: str | None = Field(default=None, description="Optional configured model name used to polish the short note; unset keeps the deterministic template.")
 
 
 class SchedulerConfig(BaseModel):
@@ -20,3 +33,4 @@ class SchedulerConfig(BaseModel):
             "AppConfig.max_recursion_limit are clamped."
         ),
     )
+    weekly_client_updates: WeeklyClientUpdatesConfig = Field(default_factory=WeeklyClientUpdatesConfig)

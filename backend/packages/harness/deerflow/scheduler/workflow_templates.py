@@ -76,8 +76,50 @@ _TEMPLATES: list[dict[str, Any]] = [
 ]
 
 
-def workflow_templates() -> list[dict[str, Any]]:
-    """Return create-request payloads (plus a stable ``key``) for each workflow."""
+WEEKLY_UPDATE_KEY = "weekly-client-update-drafts"
+_CRON_DAYS = {"sunday": 0, "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6}
+_WEEKLY_UPDATE_PROMPT = (
+    "Weekly client update drafts. Only for active clients in the registry that have an engagement record "
+    "(signed scope, kickoff, promises, week plan, work log). Skip every other client.\n"
+    "- Read the client's engagement record and its current week. Do not use any other source for what shipped.\n"
+    "- Promise check first: list each promise due this week as kept (has evidence), at risk, or missing evidence. "
+    "If any promise due this week has no evidence, do not file anything for that client. "
+    "Name the client and the missing evidence in the run summary so the account manager can fix it.\n"
+    "- Otherwise write the short note: one plain status line, exactly two bullets on results or work done this week "
+    "from the work log, the client's live dashboard link from the engagement record, and one line naming the next call "
+    "and its time. If the link or the call time is missing, say so in the run summary instead of guessing.\n"
+    "- File it with propose_action as an email to the client's contact so it waits in the approvals inbox. Never send it.\n"
+    "\n" + RULES
+)
+
+
+def _weekly_update_settings(settings: Any = None) -> Any:
+    """The weekly update scheduler settings; any config error means the template stays off."""
+    if settings is not None:
+        return settings
+    try:
+        from deerflow.config.app_config import get_app_config
+
+        return get_app_config().scheduler.weekly_client_updates
+    except Exception:
+        return None
+
+
+def _specs(weekly_client_updates: Any = None) -> list[dict[str, Any]]:
+    specs = list(_TEMPLATES)
+    settings = _weekly_update_settings(weekly_client_updates)
+    if settings is not None and getattr(settings, "enabled", False) is True:
+        day = _CRON_DAYS[str(settings.weekday)]
+        specs.append({"key": WEEKLY_UPDATE_KEY, "title": "Weekly client update drafts", "cron": f"0 {int(settings.hour)} * * {day}", "prompt": _WEEKLY_UPDATE_PROMPT})
+    return specs
+
+
+def workflow_templates(weekly_client_updates: Any = None) -> list[dict[str, Any]]:
+    """Return create-request payloads (plus a stable ``key``) for each workflow.
+
+    The weekly client update entry is included only when its scheduler setting is
+    turned on (off by default). Pass settings explicitly to skip reading app config.
+    """
     return [
         {
             "key": spec["key"],
@@ -88,7 +130,7 @@ def workflow_templates() -> list[dict[str, Any]]:
             "timezone": TIMEZONE,
             "context_mode": "fresh_thread_per_run",
         }
-        for spec in _TEMPLATES
+        for spec in _specs(weekly_client_updates)
     ]
 
 
