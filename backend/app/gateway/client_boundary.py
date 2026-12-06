@@ -43,6 +43,11 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         (_GET, rf"^/api/models(/{_ID})?$"),
         (_GET, r"^/api/momobot-brand/(kit|about|assets/.+)$"),
         (_GET, r"^/api/suggestions/config$"),
+        # The client's own report summary: consolidated numbers and plain
+        # highlights, no lead names or account refs. The router answers 404
+        # unless the active workspace is the caller's customer workspace bound
+        # to exactly this client. The staff /api/reports/* surface stays closed.
+        (_GET, rf"^/api/client-reports/{_ID}/summary$"),
         # The agents API, read-only. The router narrows it to MomoBot Max plus
         # the agents of the client's own dedicated workspace (``momobot_max.py``);
         # ``check`` is a management probe and stays closed.
