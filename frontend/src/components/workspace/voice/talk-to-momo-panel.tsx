@@ -37,6 +37,9 @@ export type VoiceDeps = {
   endDelayMs: number;
 };
 
+const HANDOFF_SENT_NOTE =
+  "Your request for a person was sent. Nothing else was saved.";
+
 const defaultDeps: VoiceDeps = {
   fetchEnabled: () => fetchVoiceEnabled(),
   start: startVoiceSession,
@@ -48,9 +51,9 @@ const defaultDeps: VoiceDeps = {
 
 type Outcome =
   | { kind: "saved"; target: SaveTarget }
-  | { kind: "declined" }
+  | { kind: "declined"; handoffFiled: boolean }
   | { kind: "not_started" }
-  | { kind: "discarded" }
+  | { kind: "discarded"; handoffFiled: boolean }
   | { kind: "empty" }
   | { kind: "save_failed"; note: string; context: SaveContext };
 
@@ -94,6 +97,13 @@ export function TalkToMomoPanel({
   // Set the moment the person (or Momo, on their "no") declines. Read after
   // every await, so a decline that arrives mid-exit still wins over a save.
   const discarding = useRef(false);
+  // True once Momo filed a "please reach out" request in the inbox mid-call.
+  // That request is an explicit action, so a discard cannot take it back and
+  // the outcome message must say so.
+  const handoffFiled = useRef(false);
+  // Outlives `live` (cleared when the call finishes), so a hand-off asked for
+  // after a decline is still refused.
+  const declinedByPerson = useRef(false);
   const live = useRef<{
     session: VoiceSession;
     consented: boolean;
@@ -167,7 +177,10 @@ export function TalkToMomoPanel({
           setAnswerCount(0);
           setPhase({
             name: "ended",
-            outcome: { kind: declinedByVoice ? "declined" : "discarded" },
+            outcome: {
+              kind: declinedByVoice ? "declined" : "discarded",
+              handoffFiled: handoffFiled.current,
+            },
           });
         }
         return;
@@ -222,6 +235,8 @@ export function TalkToMomoPanel({
     setMuted(false);
     finishing.current = false;
     discarding.current = false;
+    handoffFiled.current = false;
+    declinedByPerson.current = false;
     let session: VoiceSession;
     try {
       session = await deps.start(selectedClient.id);
@@ -255,7 +270,12 @@ export function TalkToMomoPanel({
       workspace,
       answers,
       onAnswer: () => setAnswerCount(answers.length),
+      isDeclined: () => declinedByPerson.current,
+      onHandoffFiled: () => {
+        handoffFiled.current = true;
+      },
       onEndRequested: (summary, declined) => {
+        if (declined) declinedByPerson.current = true;
         if (declined && live.current) {
           live.current.consented = false;
           live.current.declined = true;
@@ -305,7 +325,10 @@ export function TalkToMomoPanel({
   };
 
   const dropUnsaved = () => {
-    setPhase({ name: "ended", outcome: { kind: "discarded" } });
+    setPhase({
+      name: "ended",
+      outcome: { kind: "discarded", handoffFiled: handoffFiled.current },
+    });
   };
 
   const toggleMute = async () => {
@@ -422,18 +445,22 @@ export function TalkToMomoPanel({
           )}
           {phase.outcome.kind === "declined" && (
             <p className="text-sm">
-              You chose not to continue, so nothing was saved.
+              {phase.outcome.handoffFiled
+                ? HANDOFF_SENT_NOTE
+                : "You chose not to continue, so nothing was saved."}
             </p>
           )}
           {phase.outcome.kind === "not_started" && (
             <p className="text-sm">
-              No conversation was started, the microphone stayed off and
-              nothing was saved.
+              No conversation was started, the microphone stayed off and nothing
+              was saved.
             </p>
           )}
           {phase.outcome.kind === "discarded" && (
             <p className="text-sm">
-              The conversation ended without saving. Nothing was saved.
+              {phase.outcome.handoffFiled
+                ? HANDOFF_SENT_NOTE
+                : "The conversation ended without saving. Nothing was saved."}
             </p>
           )}
           {phase.outcome.kind === "empty" && (

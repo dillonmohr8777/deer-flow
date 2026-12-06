@@ -19,9 +19,8 @@ import {
   type VoiceSession,
 } from "@/core/voice/voice";
 
-rs.mock("@/core/api/fetcher", () => ({
-  fetch: () => Promise.reject(new Error("tests use injected deps")),
-}));
+const mocks = rs.hoisted(() => ({ fetch: rs.fn() }));
+rs.mock("@/core/api/fetcher", () => ({ fetch: mocks.fetch }));
 rs.mock("@/core/config", () => ({ getBackendBaseURL: () => "" }));
 
 const CONSENT =
@@ -76,6 +75,10 @@ async function startCall(deps: Partial<VoiceDeps>) {
 
 afterEach(() => {
   cleanup();
+  mocks.fetch.mockReset();
+  mocks.fetch.mockImplementation(() =>
+    Promise.reject(new Error("tests use injected deps")),
+  );
 });
 
 describe("TalkToMomoPanel", () => {
@@ -346,6 +349,51 @@ describe("TalkToMomoPanel", () => {
       window.dispatchEvent(new Event("pagehide"));
     });
     cleanup(); // in-app navigation unmounts the panel
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("says the hand-off request was sent when the call ends without saving after one was filed", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+    mocks.fetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: "thread-1" }), { status: 201 }),
+    );
+    await act(async () => {
+      expect(
+        await options().handlers["momo.request_human"]({ reason: "Call me" }),
+      ).toMatchObject({ ok: true });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End without saving" }));
+    expect(
+      await screen.findByText(
+        "Your request for a person was sent. Nothing else was saved.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Nothing was saved\./)).toBeNull();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("refuses a hand-off after a voice decline, files nothing and says nothing was saved", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+    mocks.fetch.mockClear();
+    await act(async () => {
+      await options().handlers["momo.end_call"]({
+        summary: "",
+        consent_declined: true,
+      });
+    });
+    await act(async () => {
+      expect(
+        await options().handlers["momo.request_human"]({ reason: "Call me" }),
+      ).toMatchObject({ ok: false, status: 403 });
+    });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText(
+        "You chose not to continue, so nothing was saved.",
+      ),
+    ).toBeTruthy();
     expect(deps.save).not.toHaveBeenCalled();
   });
 

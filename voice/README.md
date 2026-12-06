@@ -41,7 +41,9 @@ The feature is off by default. It needs all three parts:
    waiting on Momo's closing words, and over a later pagehide, room close or
    in-app navigation. One thing it cannot undo: a hand-off request the person
    asked Momo to file earlier in the same call (`momo.request_human`) is already
-   in the account manager's inbox.
+   in the account manager's inbox, and the panel then says "Your request for a
+   person was sent. Nothing else was saved." After a decline, the panel refuses
+   `momo.request_human` and files nothing.
 
 Audio is not stored. The worker starts the session with `record=False`, which
 turns off LiveKit's audio, transcript and trace recording regardless of the

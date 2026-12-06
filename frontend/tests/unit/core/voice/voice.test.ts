@@ -187,6 +187,31 @@ describe("agent tools run in the browser", () => {
     ).toEqual({ ok: false, status: 503 });
   });
 
+  it("refuses a handoff once the person declined, and files nothing", async () => {
+    const onHandoffFiled = rs.fn();
+    const result = await createToolHandlers(
+      context({ isDeclined: () => true, onHandoffFiled }),
+    )["momo.request_human"]({ reason: "Call me" });
+    expect(result).toMatchObject({ ok: false, status: 403 });
+    expect(typeof (result as { error?: unknown }).error).toBe("string");
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(onHandoffFiled).not.toHaveBeenCalled();
+  });
+
+  it("reports a filed handoff, and only a filed one", async () => {
+    const onHandoffFiled = rs.fn();
+    mocks.fetch.mockResolvedValueOnce(json(403));
+    await createToolHandlers(context({ onHandoffFiled }))["momo.request_human"](
+      {},
+    );
+    expect(onHandoffFiled).not.toHaveBeenCalled();
+    mocks.fetch.mockResolvedValueOnce(json(201, { id: "t" }));
+    await createToolHandlers(
+      context({ isDeclined: () => false, onHandoffFiled }),
+    )["momo.request_human"]({});
+    expect(onHandoffFiled).toHaveBeenCalledTimes(1);
+  });
+
   it("passes end_call to the panel", async () => {
     const ctx = context();
     await createToolHandlers(ctx)["momo.end_call"]({
