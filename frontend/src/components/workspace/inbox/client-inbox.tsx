@@ -17,6 +17,8 @@ import { useAuth } from "@/core/auth/AuthProvider";
 import { getBackendBaseURL } from "@/core/config";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 
+import { TalkToMomoPanel } from "../voice/talk-to-momo-panel";
+
 import { ClientContextPanel, type ClientContext } from "./client-context-panel";
 import { InternalWorkPlan } from "./internal-work-plan";
 import { WorkProjectPicker } from "./work-project-picker";
@@ -340,6 +342,11 @@ function InboxSession({
               New request
             </Button>
           </header>
+          <TalkToMomoPanel
+            clients={roster?.clients ?? []}
+            workspace={workspace}
+            canDraft={Boolean(roster?.can_draft)}
+          />
           {(Boolean(error) ||
             Boolean(rosterError) ||
             list.isError ||
