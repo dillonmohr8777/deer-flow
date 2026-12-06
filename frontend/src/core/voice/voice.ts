@@ -11,6 +11,14 @@
 import { fetch as apiFetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
+/**
+ * The AI and transcription notice, shown before the microphone opens. Must
+ * match CONSENT_LINE in backend/app/gateway/routers/voice.py and in
+ * voice/momo_voice/persona.py (a backend test checks this file for the words).
+ */
+export const CONSENT_NOTICE =
+  "Hi, I'm Momo, an AI assistant. This conversation is transcribed so your account manager can review it, and the audio is not recorded.";
+
 export type VoiceSession = {
   url: string;
   token: string;
@@ -130,6 +138,12 @@ export class TranscriptStore {
   upsert(line: TranscriptLine) {
     if (!this.lines.has(line.id)) this.order.push(line.id);
     this.lines.set(line.id, line);
+  }
+
+  /** Drops everything said so far (a declined or discarded call). */
+  clear() {
+    this.order = [];
+    this.lines.clear();
   }
 
   list(): TranscriptLine[] {
@@ -309,6 +323,10 @@ export type ToolContext = SaveContext & {
   answers: KickoffAnswer[];
   onAnswer?: (answer: KickoffAnswer) => void;
   onEndRequested: (summary: string, consentDeclined: boolean) => void;
+  /** True once the person has said no to the AI and transcription notice. */
+  isDeclined?: () => boolean;
+  /** Called after a hand-off request was really filed in the inbox. */
+  onHandoffFiled?: () => void;
 };
 
 const text = (value: unknown, max: number) =>
@@ -353,6 +371,14 @@ export function createToolHandlers(
       return readEndpoint(`/weekly-updates/${client}/preview?week=${week}`);
     },
     "momo.request_human": async (payload) => {
+      // A person who declined gets nothing filed, not even a hand-off.
+      if (context.isDeclined?.())
+        return {
+          ok: false,
+          status: 403,
+          error:
+            "The person declined, so nothing can be filed. End the call politely.",
+        };
       const reason =
         text(payload.reason, 1000) || "Asked to talk with a person.";
       const created = await portalRequest(
@@ -361,9 +387,9 @@ export function createToolHandlers(
         "Talk to Momo: please reach out",
         `${reason}\n\nAsked for during a Talk to Momo voice conversation (${context.conversationId}). Momo is an AI assistant; it did not reply or send anything.`,
       ).catch(() => null);
-      return created
-        ? { ok: true, request_id: created.id ?? null }
-        : { ok: false, status: 503 };
+      if (!created) return { ok: false, status: 503 };
+      context.onHandoffFiled?.();
+      return { ok: true, request_id: created.id ?? null };
     },
     "momo.end_call": async (payload) => {
       context.onEndRequested(

@@ -26,8 +26,10 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
+from collections import deque
 from datetime import UTC, datetime
 from typing import Any
 
@@ -59,6 +61,14 @@ class VoiceConfig(BaseModel):
     token_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     api_key_env: str = Field(default="LIVEKIT_API_KEY", min_length=1, max_length=64)
     api_secret_env: str = Field(default="LIVEKIT_API_SECRET", min_length=1, max_length=64)
+    # Per-person cap on minting join tokens (each one starts a billed model session).
+    session_limit: int = Field(default=6, ge=1, le=100)
+    session_limit_window_seconds: int = Field(default=600, ge=60, le=3600)
+    # Client conversations stay on the zero-retention provider path (Gemini on
+    # Vertex AI, session resumption off). The worker refuses VOICE_PROVIDER=openai
+    # for the client audience unless this is true; the flag travels in the signed
+    # token metadata so the gateway config is the one place that decides.
+    allow_openai_for_clients: bool = False
 
 
 def voice_settings(config: Any) -> VoiceConfig:
@@ -74,6 +84,37 @@ def voice_settings(config: Any) -> VoiceConfig:
     except ValidationError:
         logger.warning("voice config is invalid; voice stays disabled")
         return VoiceConfig()
+
+
+# In-memory, per gateway process, like the login limiter in ``auth.py``: a
+# restart or a second replica resets the count, which only loosens the cap.
+_mint_times: dict[str, deque[float]] = {}
+_mint_lock = threading.Lock()
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def reset_session_limits() -> None:
+    with _mint_lock:
+        _mint_times.clear()
+
+
+def _claim_session_slot(actor: str, limit: int, window_seconds: int) -> int:
+    """Record one mint for *actor*, or return the seconds until a slot frees up (0 means recorded)."""
+    now = _now()
+    with _mint_lock:
+        # Drop actors whose newest mint is outside the window so the map cannot grow without bound.
+        for key in [k for k, times in _mint_times.items() if not times or now - times[-1] >= window_seconds]:
+            del _mint_times[key]
+        times = _mint_times.setdefault(actor, deque())
+        while times and now - times[0] >= window_seconds:
+            times.popleft()
+        if len(times) >= limit:
+            return max(1, int(window_seconds - (now - times[0])) + 1)
+        times.append(now)
+        return 0
 
 
 class VoiceSessionBody(BaseModel):
@@ -135,6 +176,10 @@ async def create_voice_session(body: VoiceSessionBody, request: Request, respons
     if not settings.livekit_url or not api_key or not api_secret:
         raise HTTPException(503, "Voice is not configured on this server")
 
+    retry_after = _claim_session_slot(actor, settings.session_limit, settings.session_limit_window_seconds)
+    if retry_after:
+        raise HTTPException(429, "Too many voice conversations started. Try again later.", headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"})
+
     conversation_id = uuid.uuid4().hex
     room = f"momo-voice-{conversation_id}"
     # Pseudonymous: LiveKit (and its logs) never see the account id.
@@ -147,6 +192,7 @@ async def create_voice_session(body: VoiceSessionBody, request: Request, respons
         "client_name": str(clients[body.client_id] or "")[:MAX_CLIENT_NAME],
         "audience": audience,
         "user_identity": identity,
+        "allow_openai_for_clients": settings.allow_openai_for_clients,
     }
     issued = int(time.time())
     token = mint_join_token(api_key=api_key, api_secret=api_secret, identity=identity, room=room, ttl_seconds=settings.token_ttl_seconds, agent_name=settings.agent_name, metadata=metadata, now=issued)

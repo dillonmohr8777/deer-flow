@@ -37,6 +37,13 @@ def _http(app):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_limits():
+    voice.reset_session_limits()
+    yield
+    voice.reset_session_limits()
+
+
 @pytest.fixture
 def livekit_env(monkeypatch):
     monkeypatch.setenv("LIVEKIT_API_KEY", KEY)
@@ -77,6 +84,7 @@ async def test_client_contact_gets_token_for_own_client_only(org_world, livekit_
         "client_name": "Synthetic Alpha",
         "audience": "client",
         "user_identity": body["identity"],
+        "allow_openai_for_clients": False,
     }
     # No account id and no gateway credential travel to LiveKit.
     assert USER_B not in body["token"] and USER_B not in json.dumps(claims)
@@ -140,3 +148,68 @@ async def test_status_says_only_whether_voice_is_on(org_world, livekit_env):  # 
     assert on.status_code == 200 and on.json() == {"enabled": True}
     assert on.headers["cache-control"] == "no-store"
     assert anonymous.status_code == 401
+
+
+async def test_minting_is_rate_limited_per_person_with_retry_after(org_world, livekit_env, monkeypatch):  # noqa: F811
+    await _seed(org_world)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(voice, "_now", lambda: clock["now"])
+    config = {**ENABLED, "session_limit": 3, "session_limit_window_seconds": 600}
+    async with _http(_app(org_world, config)) as client:
+        mine = auth_headers(USER_B, ORG_S)
+        for _ in range(3):
+            clock["now"] += 10
+            assert (await client.post(URL, headers=mine, json={"client_id": "client-a"})).status_code == 200
+        clock["now"] += 10
+        blocked = await client.post(URL, headers=mine, json={"client_id": "client-a"})
+        assert blocked.status_code == 429
+        assert "token" not in blocked.text
+        # First mint was at t=1010, so the slot frees at t=1610; now is t=1040.
+        assert blocked.headers["retry-after"] == "571"
+        assert blocked.headers["cache-control"] == "no-store"
+        # Another person is not affected, and neither is a denied request.
+        assert (await client.post(URL, headers=auth_headers(USER_C, ORG_S), json={"client_id": "client-b"})).status_code == 200
+        assert (await client.post(URL, headers=mine, json={"client_id": "client-b"})).status_code == 404
+        # After the window the first slot frees up again.
+        clock["now"] = 1010.0 + 600
+        assert (await client.post(URL, headers=mine, json={"client_id": "client-a"})).status_code == 200
+        assert (await client.post(URL, headers=mine, json={"client_id": "client-a"})).status_code == 429
+
+
+async def test_default_limit_is_six_per_ten_minutes_and_failed_attempts_do_not_count(org_world, livekit_env, monkeypatch):  # noqa: F811
+    assert voice.voice_settings(SimpleNamespace(voice=ENABLED)).session_limit == 6
+    assert voice.voice_settings(SimpleNamespace(voice=ENABLED)).session_limit_window_seconds == 600
+    await _seed(org_world)
+    async with _http(_app(org_world, ENABLED)) as client:
+        headers = auth_headers(USER_A, ORG_S)
+        statuses = [(await client.post(URL, headers=headers, json={"client_id": "client-a"})).status_code for _ in range(7)]
+        # A 503 (LiveKit secret missing) must not use up a slot either.
+        voice.reset_session_limits()
+        monkeypatch.delenv("LIVEKIT_API_SECRET")
+        for _ in range(8):
+            assert (await client.post(URL, headers=headers, json={"client_id": "client-a"})).status_code == 503
+        monkeypatch.setenv("LIVEKIT_API_SECRET", SECRET)
+        assert (await client.post(URL, headers=headers, json={"client_id": "client-a"})).status_code == 200
+    assert statuses == [200] * 6 + [429]
+
+
+async def test_openai_for_clients_flag_is_off_by_default_and_travels_in_the_signed_metadata(org_world, livekit_env):  # noqa: F811
+    await _seed(org_world)
+    assert voice.voice_settings(SimpleNamespace(voice=ENABLED)).allow_openai_for_clients is False
+    seen = []
+    for value in (None, True):
+        voice.reset_session_limits()
+        config = ENABLED if value is None else {**ENABLED, "allow_openai_for_clients": value}
+        async with _http(_app(org_world, config)) as client:
+            response = await client.post(URL, headers=auth_headers(USER_B, ORG_S), json={"client_id": "client-a"})
+        claims = jwt.decode(response.json()["token"], SECRET, algorithms=["HS256"])
+        seen.append(json.loads(claims["roomConfig"]["agents"][0]["metadata"])["allow_openai_for_clients"])
+    assert seen == [False, True]
+
+
+async def test_the_panel_notice_uses_the_same_words_as_the_gateway_and_the_worker():
+    root = Path(__file__).resolve().parents[2]
+    panel_words = (root / "frontend/src/core/voice/voice.ts").read_text(encoding="utf-8")
+    persona = (root / "voice/momo_voice/persona.py").read_text(encoding="utf-8")
+    assert voice.CONSENT_LINE in panel_words
+    assert voice.CONSENT_LINE in persona

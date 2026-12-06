@@ -48,6 +48,10 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         # unless the active workspace is the caller's customer workspace bound
         # to exactly this client. The staff /api/reports/* surface stays closed.
         (_GET, rf"^/api/client-reports/{_ID}/summary$"),
+        # Talk to Momo: GET says only whether voice is on, POST mints a join
+        # token. The router answers 404 unless voice is enabled and the caller
+        # can see the client in the portal roster, and rate limits minting.
+        (frozenset({"GET", "POST"}), r"^/api/voice/session$"),
         # The agents API, read-only. The router narrows it to MomoBot Max plus
         # the agents of the client's own dedicated workspace (``momobot_max.py``);
         # ``check`` is a management probe and stays closed.

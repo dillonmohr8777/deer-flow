@@ -11,6 +11,7 @@ from fakes import META, bridge_with
 from momo_voice import worker
 from momo_voice.config import VoiceWorkerConfig
 from momo_voice.persona import CONSENT_LINE, DEFAULT_KICKOFF_QUESTIONS, HANDOFF_LINE, build_instructions, opening_instructions
+from momo_voice.providers import ProviderNotAllowed
 from momo_voice.session import parse_metadata
 
 BACKEND_ROUTER = Path(__file__).resolve().parents[2] / "backend" / "app" / "gateway" / "routers" / "voice.py"
@@ -105,3 +106,59 @@ async def test_bad_metadata_never_builds_a_model():
 
 def test_server_builds_without_credentials():
     assert worker.create_server(VoiceWorkerConfig()) is not None
+
+
+# -- client audiences stay on the zero-retention provider path ---------------
+
+
+class FakeRequest:
+    def __init__(self, metadata):
+        self.job = SimpleNamespace(metadata=metadata)
+        self.outcome = None
+
+    async def accept(self, **kwargs):
+        self.outcome = "accepted"
+
+    async def reject(self):
+        self.outcome = "rejected"
+
+
+OPENAI = VoiceWorkerConfig(provider="openai")
+
+
+def test_the_allow_flag_defaults_to_false_and_only_a_real_true_counts():
+    assert parse_metadata(json.dumps(VALID)).allow_openai_for_clients is False
+    for odd in ("true", 1, "yes", None, [True]):
+        assert parse_metadata(json.dumps({**VALID, "allow_openai_for_clients": odd})).allow_openai_for_clients is False
+    assert parse_metadata(json.dumps({**VALID, "allow_openai_for_clients": True})).allow_openai_for_clients is True
+
+
+async def test_openai_is_refused_for_clients_before_any_model_is_built():
+    models = []
+    client_meta = json.dumps({**VALID, "audience": "client"})
+    with pytest.raises(ProviderNotAllowed):
+        await worker.run_conversation(FakeCtx(client_meta), OPENAI, model_factory=lambda cfg: models.append(cfg), session_factory=FakeSession)
+    assert models == []
+    request = FakeRequest(client_meta)
+    await worker.screen_request(request, OPENAI)
+    assert request.outcome == "rejected"
+
+
+async def test_openai_for_clients_needs_the_explicit_gateway_flag():
+    models, session = [], FakeSession()
+    flagged = json.dumps({**VALID, "audience": "client", "allow_openai_for_clients": True})
+    await worker.run_conversation(FakeCtx(flagged), OPENAI, model_factory=lambda cfg: models.append(cfg) or object(), session_factory=lambda: session)
+    assert len(models) == 1 and session.started is not None
+    request = FakeRequest(flagged)
+    await worker.screen_request(request, OPENAI)
+    assert request.outcome == "accepted"
+
+
+async def test_staff_and_gemini_are_not_affected_by_the_client_rule():
+    for config, audience in ((OPENAI, "staff"), (VoiceWorkerConfig(provider="gemini"), "client"), (VoiceWorkerConfig(provider="gemini"), "staff")):
+        request = FakeRequest(json.dumps({**VALID, "audience": audience}))
+        await worker.screen_request(request, config)
+        assert request.outcome == "accepted", (config.provider, audience)
+    bad = FakeRequest("{}")
+    await worker.screen_request(bad, VoiceWorkerConfig())
+    assert bad.outcome == "rejected"

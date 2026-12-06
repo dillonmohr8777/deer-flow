@@ -13,11 +13,14 @@ import {
   type VoiceDeps,
 } from "@/components/workspace/voice/talk-to-momo-panel";
 import type { ConnectOptions } from "@/core/voice/connect";
-import { VoiceStartError, type VoiceSession } from "@/core/voice/voice";
+import {
+  CONSENT_NOTICE,
+  VoiceStartError,
+  type VoiceSession,
+} from "@/core/voice/voice";
 
-rs.mock("@/core/api/fetcher", () => ({
-  fetch: () => Promise.reject(new Error("tests use injected deps")),
-}));
+const mocks = rs.hoisted(() => ({ fetch: rs.fn() }));
+rs.mock("@/core/api/fetcher", () => ({ fetch: mocks.fetch }));
 rs.mock("@/core/config", () => ({ getBackendBaseURL: () => "" }));
 
 const CONSENT =
@@ -66,12 +69,16 @@ async function startCall(deps: Partial<VoiceDeps>) {
       deps={deps}
     />,
   );
-  fireEvent.click(await screen.findByRole("button", { name: "Talk to Momo" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Start" }));
   await screen.findByText("Live");
 }
 
 afterEach(() => {
   cleanup();
+  mocks.fetch.mockReset();
+  mocks.fetch.mockImplementation(() =>
+    Promise.reject(new Error("tests use injected deps")),
+  );
 });
 
 describe("TalkToMomoPanel", () => {
@@ -92,7 +99,7 @@ describe("TalkToMomoPanel", () => {
         "Talk to Momo is not turned on for this workspace.",
       ),
     ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Talk to Momo" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
   });
 
   it("runs a call: consent, live transcript, mute, end and save as a draft", async () => {
@@ -238,16 +245,17 @@ describe("TalkToMomoPanel", () => {
       }),
     });
     render(<TalkToMomoPanel clients={CLIENTS} canDraft={false} deps={deps} />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Talk to Momo" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
     expect(
       await screen.findByText(
         "Your account cannot start voice conversations here. Ask your account manager.",
       ),
     ).toBeTruthy();
     expect(deps.connect).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    // Trying again goes back to the notice instead of reopening the call.
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByTestId("talk-to-momo-notice")).toBeTruthy();
+    expect(deps.start).toHaveBeenCalledTimes(1);
   });
 
   it("explains a blocked microphone", async () => {
@@ -260,9 +268,7 @@ describe("TalkToMomoPanel", () => {
       }),
     });
     render(<TalkToMomoPanel clients={CLIENTS} canDraft={false} deps={deps} />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Talk to Momo" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }));
     expect(await screen.findByText(/Allow microphone access/)).toBeTruthy();
   });
 
@@ -278,7 +284,226 @@ describe("TalkToMomoPanel", () => {
     fireEvent.change(await screen.findByRole("combobox", { name: "Client" }), {
       target: { value: "client-b" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Talk to Momo" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(deps.start).toHaveBeenCalledWith("client-b"));
+  });
+
+  it("shows the AI and transcription notice with Start and Not now before anything starts", async () => {
+    const { deps } = fakeDeps();
+    render(<TalkToMomoPanel clients={CLIENTS} canDraft={false} deps={deps} />);
+    const notice = await screen.findByTestId("talk-to-momo-notice");
+    expect(notice.textContent).toContain(CONSENT_NOTICE);
+    expect(CONSENT_NOTICE).toBe(CONSENT);
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Not now" })).toBeTruthy();
+    // No token, no microphone, nothing saved until Start is pressed.
+    expect(deps.start).not.toHaveBeenCalled();
+    expect(deps.connect).not.toHaveBeenCalled();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("stores nothing and never opens the microphone when the person declines before starting", async () => {
+    const { deps } = fakeDeps();
+    render(<TalkToMomoPanel clients={CLIENTS} canDraft={false} deps={deps} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+    expect(
+      await screen.findByText(/microphone stayed off and nothing was saved/),
+    ).toBeTruthy();
+    // Leaving the page afterwards changes nothing either.
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    cleanup();
+    expect(deps.start).not.toHaveBeenCalled();
+    expect(deps.connect).not.toHaveBeenCalled();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("End without saving ends the call and stores nothing, even if the room closes or the page is left afterwards", async () => {
+    const { deps, connection, options } = fakeDeps();
+    await startCall(deps);
+    act(() => {
+      options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Private details",
+        final: true,
+      });
+    });
+    await act(async () => {
+      await options().handlers["momo.record_kickoff_answer"]({
+        question: "Which service?",
+        answer: "Cleanups",
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End without saving" }));
+    expect(
+      await screen.findByText(
+        "The conversation ended without saving. Nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(connection.disconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Private details/)).toBeNull();
+    act(() => options().onDisconnected());
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    cleanup(); // in-app navigation unmounts the panel
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("says the hand-off request was sent when the call ends without saving after one was filed", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+    mocks.fetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: "thread-1" }), { status: 201 }),
+    );
+    await act(async () => {
+      expect(
+        await options().handlers["momo.request_human"]({ reason: "Call me" }),
+      ).toMatchObject({ ok: true });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End without saving" }));
+    expect(
+      await screen.findByText(
+        "Your request for a person was sent. Nothing else was saved.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Nothing was saved\./)).toBeNull();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("refuses a hand-off after a voice decline, files nothing and says nothing was saved", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+    mocks.fetch.mockClear();
+    await act(async () => {
+      await options().handlers["momo.end_call"]({
+        summary: "",
+        consent_declined: true,
+      });
+    });
+    await act(async () => {
+      expect(
+        await options().handlers["momo.request_human"]({ reason: "Call me" }),
+      ).toMatchObject({ ok: false, status: 403 });
+    });
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText(
+        "You chose not to continue, so nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("discards when Momo reports a no, even if the page is left during the closing delay", async () => {
+    const { deps, options } = fakeDeps({ endDelayMs: 20 });
+    await startCall(deps);
+    act(() => {
+      options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "No thanks",
+        final: true,
+      });
+    });
+    await act(async () => {
+      await options().handlers["momo.end_call"]({
+        summary: "",
+        consent_declined: true,
+      });
+    });
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    cleanup();
+    await new Promise((done) => setTimeout(done, 60));
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("End without saving during Momo's closing delay still wins over the save", async () => {
+    const { deps, options } = fakeDeps({ endDelayMs: 20 });
+    await startCall(deps);
+    act(() => {
+      options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Hello",
+        final: true,
+      });
+    });
+    await act(async () => {
+      await options().handlers["momo.end_call"]({
+        summary: "Done",
+        consent_declined: false,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End without saving" }));
+    expect(
+      await screen.findByText(
+        "The conversation ended without saving. Nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("saves exactly one draft when a consented call ends normally, and when the page is left mid-call", async () => {
+    const first = fakeDeps();
+    await startCall(first.deps);
+    act(() => {
+      first.options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Hello",
+        final: true,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End call" }));
+    await screen.findByText(/Saved as a draft/);
+    act(() => first.options().onDisconnected());
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(first.deps.save).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const second = fakeDeps();
+    await startCall(second.deps);
+    act(() => {
+      second.options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Hello",
+        final: true,
+      });
+    });
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    cleanup();
+    await waitFor(() => expect(second.deps.save).toHaveBeenCalledTimes(1));
+  });
+
+  it("lets the person drop a conversation that could not be saved", async () => {
+    const save = rs.fn<VoiceDeps["save"]>().mockRejectedValue(new Error("x"));
+    const { deps, options } = fakeDeps({ save });
+    await startCall(deps);
+    act(() => {
+      options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Hello",
+        final: true,
+      });
+    });
+    act(() => options().onDisconnected());
+    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    expect(
+      await screen.findByText(
+        "The conversation ended without saving. Nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(save).toHaveBeenCalledTimes(1);
   });
 });

@@ -2474,6 +2474,13 @@ voice:
   token_ttl_seconds: 600          # 60..3600; the join token only, not the call length
   api_key_env: LIVEKIT_API_KEY
   api_secret_env: LIVEKIT_API_SECRET
+  session_limit: 6                # join tokens one person may mint per window (429 + Retry-After beyond that)
+  session_limit_window_seconds: 600
+  # Client audiences must stay on the zero-retention path (Gemini on Vertex AI,
+  # session resumption off). The worker refuses VOICE_PROVIDER=openai for client
+  # conversations unless this is true. Leave false unless you have reviewed
+  # OpenAI's data retention for client data. Staff conversations are unaffected.
+  allow_openai_for_clients: false
 
 # The client chat. MomoBot Max is the base subscription plus the all-in-one
 # agent: every client account chats with this one built-in agent (one memory),
