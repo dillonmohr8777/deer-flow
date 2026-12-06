@@ -28,6 +28,7 @@ CLIENT_REACHABLE_ROUTES = [
     "DELETE /api/threads/{thread_id}/uploads/{filename}",
     "GET /api/workspaces",
     "GET /api/client-portal/clients",
+    "GET /api/client-reports/{client_id}/summary",
     "GET /api/client-portal/threads",
     "GET /api/client-portal/threads/{thread_id}",
     "GET /api/client-portal/threads/{thread_id}/messages/{message_id}/attachments/{name}",
@@ -174,6 +175,15 @@ INTERNAL_CALLS = [
     ("POST", "/api/input-polish"),
     ("GET", "/api/assistants/x"),
     ("GET", "/api/knowledge/retrieval-catalog/datasets"),
+    ("GET", "/api/reports/summary"),
+    ("GET", "/api/reports/leads"),
+    ("GET", "/api/reports/connectors"),
+    ("POST", "/api/reports/connectors/google_ads/bind"),
+    ("GET", "/api/client-reports/x"),
+    ("GET", "/api/client-reports/x/summary/leads"),
+    ("POST", "/api/client-reports/x/summary"),
+    ("GET", "/api/engagements/x"),
+    ("GET", "/api/weekly-updates/x/preview"),
 ]
 
 

@@ -1445,6 +1445,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(meetings.router)
     # Workspace-scoped Reports & Leads API is mounted at /api/reports
     app.include_router(reports.router)
+    # One client's read-only report summary (its own client contacts, staff, assigned account managers) at /api/client-reports
+    from app.gateway.routers import client_reports
+
+    app.include_router(client_reports.router)
     # Momentum-internal, staff only (private instance + staff role, else 404):
     # team channels at /api/team and the AI Academy at /api/academy
     app.include_router(team_board.router)

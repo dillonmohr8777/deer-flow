@@ -55,6 +55,7 @@ describe("client pages", () => {
       `/workspace/agents/${CLIENT_AGENT_NAME}/chats/abc-123`,
       "/workspace/lineup",
       "/workspace/about",
+      "/workspace/my-report",
     ]) {
       expect(isClientPath(path), path).toBe(true);
     }
@@ -71,6 +72,8 @@ describe("client pages", () => {
       "/workspace/desk/agent-room",
       "/workspace/team",
       "/workspace/academy",
+      "/workspace/accounts",
+      "/workspace/my-report/other",
       "/workspace/openai",
       "/workspace/workflows",
       "/workspace/browser-research",
