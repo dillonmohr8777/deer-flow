@@ -401,3 +401,7 @@ Migration pilot recovery must preserve later unrelated target writes and refuse 
 ## Workspace Reports & Leads (`/api/reports`)
 
 Staff-only, workspace-scoped reporting router (`app/gateway/routers/reports.py`) backed by `deerflow/reports/` (Plane 0 read-only connector adapters + strict schema invariants) and `deerflow/persistence/reports/` (migration `0055_reports_leads`). Every query scopes strictly by the server-resolved active `organization_id` and blocks `client` role callers (403). Verified lead totals are strict integers covering `form`, `call`, and `appointment` only (clicks/impressions/sessions are rejected with 422), and missing or unavailable lead feeds emit `None` totals with explicit `pending`/`unavailable` states rather than zero. Google Doc review attachments validate HTTPS `docs.google.com`/`drive.google.com` URLs and record audit events on create/update. Tests: `tests/test_reports_leads.py`.
+
+## Momo MCP server
+
+`app/mcp_server/` serves a read-only MCP endpoint at `/api/momo-mcp` (PAT with `clients:read`, scoped to the caller's assigned clients) and a stdio bridge (`python -m app.mcp_server`). Keep it read-only: no write tools. The path is admitted in `_PAT_ROUTE_RULES` in `app/gateway/auth/pat.py`. See `docs/MOMO_MCP_SERVER.md`.
