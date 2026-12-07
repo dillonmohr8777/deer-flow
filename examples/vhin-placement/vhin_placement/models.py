@@ -54,6 +54,8 @@ class Referral(Input):
     sleep: Fact | None = None
     tour_focus: Annotated[str, Field(min_length=1, max_length=400)] | None = None
     next_step: Annotated[str, Field(min_length=1, max_length=300)] | None = None
+    # Set when the search ends without a placement here (found a place elsewhere, staying home).
+    closed_reason: Annotated[str, Field(min_length=1, max_length=300)] | None = None
 
     @field_validator("email")
     @classmethod
@@ -91,6 +93,8 @@ class ReferralPatch(Input):
     sleep: Fact | None = None
     tour_focus: Annotated[str, Field(min_length=1, max_length=400)] | None = None
     next_step: Annotated[str, Field(min_length=1, max_length=300)] | None = None
+    # Set when the search ends without a placement here (found a place elsewhere, staying home).
+    closed_reason: Annotated[str, Field(min_length=1, max_length=300)] | None = None
 
 
 class Transition(Input):

@@ -94,6 +94,11 @@ class Service:
             "advisor_contact": str(config.get("advisor_contact") or ""),
             "logo_data_uri": load_logo(config.get("brand_logo_file")),
         }
+        # The workspace assistants that get the chat tools. None listed means no agent with a tool allowlist gets them.
+        assistants = config.get("assistant_agents", [])
+        if not isinstance(assistants, list) or not all(isinstance(x, str) and x.strip() for x in assistants):
+            raise ValueError("assistant_agents must be a list of agent names")
+        self.assistant_agents = tuple(assistants)
         self.ready = False
 
     async def start(self, deps):
@@ -321,9 +326,15 @@ def set_contract(connection, community, update, user_id):
 
 
 def duplicate_ids(connection, candidate, exclude=None):
+    """Same phone or email means the same referral, unless both records name a different resident (a couple)."""
     values = contacts(candidate)
+    person = (candidate.get("resident_name") or "").strip().casefold()
     return [
-        row["id"] for row in records(connection, "referral") if row["id"] != exclude and any(contacts(row).get(kind) == value for kind, value in values.items())
+        row["id"]
+        for row in records(connection, "referral")
+        if row["id"] != exclude
+        and any(contacts(row).get(kind) == value for kind, value in values.items())
+        and not (person and (row.get("resident_name") or "").strip().casefold() not in ("", person))
     ]
 
 
@@ -433,7 +444,8 @@ def build_router(service):
         with store.transaction() as connection:
             referral = get(connection, "referral", referral_id)
             sheets = sheets_for(connection, [referral], name, tour_id)
-        return pdf_response(sheets, f"tour-sheet-{initials(referral).replace('.', '')}.pdf")
+        label = "".join(c for c in initials(referral) if c.isascii() and c.isalnum()) or "resident"  # a header value stays plain ASCII
+        return pdf_response(sheets, f"tour-sheet-{label}.pdf")
 
     @router.get("/tour-sheets", response_class=HTMLResponse)
     def all_tour_sheets(store: Store = account, name: str = NameChoice):

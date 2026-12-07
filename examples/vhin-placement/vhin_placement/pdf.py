@@ -34,7 +34,14 @@ def text_width(text, size, bold=False):
 def wrap(text, size, width, bold=False, max_lines=None):
     """Break on spaces to fit the width; the last allowed line ends with an ellipsis when text remains."""
     lines, current = [], ""
+    words = []
     for word in " ".join(str(text).split()).split(" "):
+        while word and text_width(word, size, bold) > width:  # one token wider than the line is cut to fit
+            cut = max(1, next((index for index in range(1, len(word) + 1) if text_width(word[:index], size, bold) > width), len(word)) - 1)
+            words.append(word[:cut])
+            word = word[cut:]
+        words.append(word)
+    for word in words:
         candidate = f"{current} {word}".strip()
         if current and text_width(candidate, size, bold) > width:
             lines.append(current)

@@ -54,9 +54,13 @@ def validate_schema(schema, *, tool=False):
 
 
 def run_scope(context):
-    """The host-stamped organization and acting person of a run; None when either is absent."""
-    if not isinstance(context, Mapping) or context.get("channel_name"):
-        return None, None  # a channel run acts as its bound owner whoever wrote the message
+    """The host-stamped organization and acting person of a lead run; None when either is absent.
+
+    A channel run acts as its bound owner whoever wrote the message, and subagent and
+    bootstrap runs are not the person's own conversation, so none of them has a scope.
+    """
+    if not isinstance(context, Mapping) or context.get("channel_name") or context.get("is_subagent") or context.get("is_bootstrap"):
+        return None, None
     organization_id, actor_user_id = context.get("organization_id"), context.get("actor_user_id")
     return (organization_id if isinstance(organization_id, str) and organization_id else None, actor_user_id if isinstance(actor_user_id, str) and actor_user_id else None)
 
@@ -73,12 +77,19 @@ def plugin_admits(plugin, organization_id, actor_user_id):
         return False
 
 
-def scoped_plugin_tool_names(loaded, context):
-    """Tool names of workspace-scoped plugins that accept this run, for an agent's tool allowlist."""
+def agent_receives(plugin, agent_name):
+    """A scoped plugin that names agents gives its tools to those agents only."""
+    names = getattr(plugin, "agent_names", ())
+    return getattr(plugin, "authorize", None) is None or not names or (isinstance(agent_name, str) and agent_name in names)
+
+
+def scoped_plugin_tool_names(loaded, context, agent_name):
+    """Tools that pass an agent's own tool allowlist: scoped plugins that accept this run and name this agent."""
     organization_id, actor_user_id = run_scope(context)
     names = []
     for _source, plugin in getattr(loaded, "plugins", ()):
-        if plugin.tools and getattr(plugin, "authorize", None) is not None and plugin_admits(plugin, organization_id, actor_user_id):
+        named = isinstance(agent_name, str) and agent_name in getattr(plugin, "agent_names", ())
+        if plugin.tools and named and getattr(plugin, "authorize", None) is not None and plugin_admits(plugin, organization_id, actor_user_id):
             names.extend(plugin_tool_name(plugin.namespace, declaration.name) for declaration in plugin.tools)
     return names
 
@@ -132,8 +143,8 @@ def build_plugin_tools(loaded, *, groups=None, reserved_names=(), run_context=No
     for source, plugin in loaded.plugins:
         if not plugin.tools:
             continue
-        if not plugin_admits(plugin, organization_id, actor_user_id):
-            continue  # a workspace-scoped plugin stays out of every other run's tool list
+        if not plugin_admits(plugin, organization_id, actor_user_id) or not agent_receives(plugin, run_context.get("agent_name") if isinstance(run_context, Mapping) else None):
+            continue  # a workspace-scoped plugin stays out of every other run's and agent's tool list
         try:
             if plugin_settings(source, plugin)["enabled"] is not True:
                 continue

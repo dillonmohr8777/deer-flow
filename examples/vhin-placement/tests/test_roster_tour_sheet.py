@@ -218,6 +218,13 @@ def test_all_active_residents_print_one_page_each_and_a_tour_adds_its_time(desk)
     _, with_tour = pdf_text(desk.get(f"/api/vhin/referrals/{rows[0]['id']}/tour-sheet.pdf?tour_id={tour['id']}").content)
     assert "Synthetic Oaks" in with_tour and "TOUR TIME" in with_tour and "4:00 PM ET" in with_tour
     assert desk.get(f"/api/vhin/referrals/{rows[1]['id']}/tour-sheet.pdf?tour_id={tour['id']}").status_code == 404
+    foreign = resident(desk, resident_name="李雷 韩梅梅", email="family-x@example.test", phone="+1 (813) 555-0990", source_ref="synthetic:nonlatin")
+    plain = desk.get(f"/api/vhin/referrals/{foreign['id']}/tour-sheet.pdf")
+    assert plain.status_code == 200 and plain.headers["content-disposition"] == 'inline; filename="tour-sheet-resident.pdf"'
+    unbroken = desk.patch(
+        f"/api/vhin/referrals/{foreign['id']}", json={"expected_version": foreign["version"], "mobility": "x" * 200}, headers={"Idempotency-Key": str(uuid4())}
+    )
+    assert unbroken.status_code == 200 and pdf_text(desk.get(f"/api/vhin/referrals/{foreign['id']}/tour-sheet.pdf").content)[0] == 1
     long_focus = "Please show the quiet dining table, the garden path and the nurse station. " * 20
     version = desk.get(f"/api/vhin/referrals/{rows[1]['id']}").json()["version"]
     assert (
@@ -229,3 +236,30 @@ def test_all_active_residents_print_one_page_each_and_a_tour_adds_its_time(desk)
         == 200
     )
     assert pdf_text(desk.get(f"/api/vhin/referrals/{rows[1]['id']}/tour-sheet.pdf").content)[0] == 1
+
+
+def test_a_couple_shares_one_family_contact_and_a_closed_search_leaves_the_active_list(desk):
+    father = resident(desk, resident_name="Synthetic Father")
+    mother = post(
+        desk, "/referrals", referral_data(**{**STEP_TWO, "resident_name": "Synthetic Mother", "source_ref": "synthetic:mother"})
+    )  # same phone and email, another person
+    assert mother.status_code == 201, mother.text
+    again = post(desk, "/referrals", referral_data(**{**STEP_TWO, "resident_name": "synthetic father", "source_ref": "synthetic:again"}))
+    assert again.status_code == 409 and again.json()["detail"]["duplicate_ids"] == [father["id"]]
+    unnamed = post(desk, "/referrals", referral_data(source_ref="synthetic:unnamed"))
+    assert unnamed.status_code == 409 and len(unnamed.json()["detail"]["duplicate_ids"]) == 2  # no resident named, so the contact rule holds
+    roster = desk.get("/api/vhin/state").json()["roster"]
+    assert roster["active_count"] == 2 and roster["closed_count"] == 0
+    path, version = f"/api/vhin/referrals/{father['id']}", father["version"]
+    closed = desk.patch(
+        path, json={"expected_version": version, "closed_reason": "Moved in elsewhere", "next_step": "old note"}, headers={"Idempotency-Key": str(uuid4())}
+    )
+    assert closed.status_code == 200, closed.text
+    roster = desk.get("/api/vhin/state").json()["roster"]
+    card = next(c for c in roster["residents"] if c["id"] == father["id"])
+    assert roster["active_count"] == 1 and roster["closed_count"] == 1 and roster["residents"][-1]["id"] == father["id"]
+    assert card["active"] is False and card["stage_label"] == "Closed" and card["next_step"] == "Closed: Moved in elsewhere"
+    assert pdf_text(desk.get("/api/vhin/tour-sheets.pdf").content)[0] == 1  # only the active resident prints in the batch
+    assert desk.get(f"{path}/tour-sheet.pdf").status_code == 200  # a single sheet is still available
+    reopened = desk.patch(path, json={"expected_version": version + 1, "closed_reason": None}, headers={"Idempotency-Key": str(uuid4())})
+    assert reopened.status_code == 200 and desk.get("/api/vhin/state").json()["roster"]["active_count"] == 2

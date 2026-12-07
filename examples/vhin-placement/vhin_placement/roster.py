@@ -42,7 +42,7 @@ def first_name_last_initial(referral):
 
 
 def is_active(referral):
-    return referral.get("status") in ACTIVE_STAGES and referral.get("contact_status") != "stopped"
+    return referral.get("status") in ACTIVE_STAGES and referral.get("contact_status") != "stopped" and not referral.get("closed_reason")
 
 
 def when(value):
@@ -54,6 +54,8 @@ def next_step(referral, tours, plans, placements, communities, moment):
     """What the advisor does next for this person, from the records alone."""
     if referral.get("contact_status") == "stopped":
         return "Contact stopped at the family's request. No follow-up."
+    if referral.get("closed_reason") and referral["status"] != "Placed":
+        return f"Closed: {referral['closed_reason']}"
     if referral["status"] == "Placed":
         placement = next((p for p in placements if p["referral_id"] == referral["id"]), None)
         return f"Placed. Moved in {placement['move_in_date']}; check the day 30 and day 60 fee milestones." if placement else "Placed."
@@ -88,7 +90,10 @@ def resident_card(referral, tours, plans, placements, communities, moment):
         "initials": initials(referral),
         "family_contact": referral.get("responsible_contact") or (referral["name"] if referral.get("resident_name") else None),
         "stage": referral["status"],
-        "stage_label": STAGE_LABELS.get(referral["status"], referral["status"]),
+        "stage_label": "Closed"
+        if referral.get("closed_reason") and referral["status"] != "Placed"
+        else STAGE_LABELS.get(referral["status"], referral["status"]),
+        "closed_reason": referral.get("closed_reason"),
         "active": is_active(referral),
         "attention": referral.get("attention", "routine"),
         "contact_status": referral.get("contact_status", "active"),
@@ -102,8 +107,8 @@ def resident_card(referral, tours, plans, placements, communities, moment):
         "care_needs": referral.get("care_needs"),
         "tour_focus": referral.get("tour_focus"),
         "missing_info": missing_info(referral),
-        "next_step": referral.get("next_step") or next_step(referral, tours, plans, placements, communities, moment),
-        "next_step_source": "advisor" if referral.get("next_step") else "records",
+        "next_step": (referral.get("next_step") if is_active(referral) else None) or next_step(referral, tours, plans, placements, communities, moment),
+        "next_step_source": "advisor" if referral.get("next_step") and is_active(referral) else "records",
         "tour_sheet_path": f"/api/vhin/referrals/{referral['id']}/tour-sheet",
         "tour_sheet_pdf_path": f"/api/vhin/referrals/{referral['id']}/tour-sheet.pdf",
         "version": referral["version"],
@@ -122,6 +127,7 @@ def build_roster(connection, moment, only_active=False):
         "active_count": len(active),
         "total_count": len(cards),
         "by_stage": {stage: sum(card["stage"] == stage for card in cards) for stage in ("New", "Qualified", "Touring", "Placed")},
+        "closed_count": sum(card["stage_label"] == "Closed" for card in cards),
         "all_tour_sheets_pdf_path": "/api/vhin/tour-sheets.pdf",
     }
 

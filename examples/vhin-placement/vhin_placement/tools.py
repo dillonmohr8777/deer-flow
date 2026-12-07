@@ -28,6 +28,8 @@ from vhin_placement.models import CARE_FIELDS, Community, CommunityPatch, Contra
 from vhin_placement.roster import build_roster, find_residents, is_active
 from vhin_placement.store import get, now, put, records
 
+SAVE_CONTROLS = ("resident_id", "budget_monthly_dollars", "confirmed_new_person", "reopen")
+
 
 class Problem(Exception):
     """Something the advisor can fix; returned to the assistant as a sentence."""
@@ -112,6 +114,7 @@ def build_plugin(service):
         keep = (
             "resident",
             "stage_label",
+            "closed_reason",
             "age",
             "area",
             "timeline",
@@ -141,11 +144,11 @@ def build_plugin(service):
         }
 
     def save_resident(payload, store):
-        fields = {
-            key: value for key, value in payload.items() if key not in ("resident_id", "budget_monthly_dollars", "confirmed_new_person") and value is not None
-        }
+        fields = {key: value for key, value in payload.items() if key not in SAVE_CONTROLS and value is not None}
         if payload.get("budget_monthly_dollars") is not None:
             fields["budget_cents"] = round(payload["budget_monthly_dollars"] * 100)
+        if payload.get("reopen") is True:
+            fields["closed_reason"] = None
 
         def operation(connection):
             existing = payload.get("resident_id")
@@ -263,16 +266,15 @@ def build_plugin(service):
         return {"ok": True, "saved": True, **facility_row(saved), "note": "Saved. No contract or agreement reference is needed to keep a tour rating."}
 
     def set_facility_contract(payload, store):
-        status = payload["status"]
-        update = ContractUpdate(
-            status=status, agreement_ref=payload.get("agreement_ref") or ("Signed agreement on file" if status == "contracted" else None), human_confirmed=True
-        )
-        saved = store.mutate(
-            str(uuid4()),
-            "community.contract:chat",
-            payload,
-            lambda connection: set_contract(connection, resolve_facility(connection, payload["facility"]), update, store.user_id),
-        )
+        status, note = payload["status"], " ".join(str(payload.get("agreement_ref") or "").split())
+        if status == "contracted" and not note:
+            raise Problem("To mark a community contracted, say who signed the placement agreement and when. That is saved as the agreement note.")
+        update = ContractUpdate(status=status, agreement_ref=note or None, human_confirmed=True)
+
+        def operation(connection):
+            return set_contract(connection, resolve_facility(connection, payload["facility"]), update, store.user_id)
+
+        saved = store.mutate(str(uuid4()), "community.contract:chat", payload, operation)
         return {"ok": True, "saved": True, **facility_row(saved)}
 
     def save_facility(payload, store):
@@ -288,7 +290,9 @@ def build_plugin(service):
                     if row["name"].strip().casefold() == str(payload.get("name") or "").strip().casefold()
                     and row["city"].strip().casefold() == str(payload.get("city") or "").strip().casefold()
                 ]
-                current = same[0] if len(same) == 1 else None
+                if len(same) > 1:
+                    raise Problem("More than one community has that name and city. Pass facility_id for the one to update.")
+                current = same[0] if same else None
             if current is not None:
                 return community_view(put(connection, "community", {**current, **CommunityPatch(**details).model_dump(mode="json", exclude_unset=True)}))
             if payload.get("facility_id"):
@@ -347,6 +351,13 @@ def build_plugin(service):
                     "description": "What the community should know or show on the tour; printed on the tour sheet",
                 },
                 "next_step": {"type": "string", "minLength": 1, "maxLength": 300},
+                "closed_reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 300,
+                    "description": "The search ended without a placement here; takes them off the active list",
+                },
+                "reopen": {"type": "boolean", "description": "True puts a closed resident back on the active list"},
                 "attention": {"type": "string", "enum": ["routine", "urgent", "human_request"]},
             },
             save_resident,
@@ -400,7 +411,7 @@ def build_plugin(service):
             {
                 "facility": facility,
                 "status": {"type": "string", "enum": ["not_contracted", "in_progress", "contracted"]},
-                "agreement_ref": {**text, "description": "Optional note on the signed agreement"},
+                "agreement_ref": {**text, "description": "Needed for contracted: who signed and when, in the advisor's words. Never invent it."},
             },
             set_facility_contract,
             required=("facility", "status"),
@@ -435,6 +446,7 @@ def build_plugin(service):
         "enabled": True,
         "tools": tools,
     }
-    if "authorize" in {field.name for field in dataclasses.fields(PluginContribution)}:
-        plugin["authorize"] = service.authorizes  # the host then offers these tools only inside this workspace
+    supported = {field.name for field in dataclasses.fields(PluginContribution)}
+    if {"authorize", "agent_names"} <= supported:  # the host then offers these tools only inside this workspace, to these assistants
+        plugin.update(authorize=service.authorizes, agent_names=service.assistant_agents)
     return PluginContribution(**plugin)

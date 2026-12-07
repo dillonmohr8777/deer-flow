@@ -76,8 +76,12 @@ class PluginContribution:
     are installed through the existing operator-controlled Python loader.
 
     ``authorize(organization_id, actor_user_id)`` scopes the model tools to one workspace:
-    the host offers them only to runs it accepts, and for those runs admits them through an
-    agent's tool allowlist. Without it the tools follow the ordinary tool policy.
+    the host offers them only to lead runs it accepts, never to channel, subagent or
+    bootstrap runs. ``agent_names`` then names the agents that receive them: with names,
+    only those agents get the tools, and for them the tools pass the agent's own tool
+    allowlist; with no names, an agent that has a tool allowlist never receives them.
+    Without ``authorize`` the tools follow the ordinary tool policy and ``agent_names``
+    is ignored.
     """
 
     namespace: str
@@ -90,11 +94,13 @@ class PluginContribution:
     api_version: int = 1
     tools: tuple[ModelTool, ...] = ()
     authorize: Callable[[str | None, str | None], bool] | None = None
+    agent_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", tuple(self.fields))
         object.__setattr__(self, "backend", tuple(self.backend))
         object.__setattr__(self, "tools", tuple(self.tools))
+        object.__setattr__(self, "agent_names", tuple(self.agent_names))
 
     def settings_contribution(self) -> SettingsContribution:
         return SettingsContribution(
