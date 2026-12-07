@@ -90,8 +90,8 @@ function AccountsBody() {
     list = <ErrorState message="Your clients could not load right now." />;
   } else if (rows.length === 0) {
     list = (
-      <EmptyState momo="lead" title="No clients assigned to you yet">
-        Clients appear here once you are assigned as their account manager.
+      <EmptyState momo="lead" title="No clients here yet">
+        Active clients appear here once they are created or assigned to you.
       </EmptyState>
     );
   } else {
@@ -110,7 +110,9 @@ function AccountsBody() {
             ))}
           </ul>
         </section>
-        {selected ? <ClientDetail row={selected} now={now} /> : null}
+        {selected ? (
+          <ClientDetail key={selected.client.id} row={selected} now={now} />
+        ) : null}
       </div>
     );
   }

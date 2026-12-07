@@ -68,10 +68,13 @@ export async function probe<T>(
 
 const id = (value: string) => encodeURIComponent(value);
 
-/** ``GET /api/clients/mine``: only the clients the caller is assigned to. */
+/**
+ * ``GET /api/clients?status=active``: active org clients for workspace
+ * owners/admins, and only assigned active clients for plain account managers.
+ */
 export async function listMyClients(signal?: AbortSignal): Promise<Client[]> {
   const body = await getJson<{ clients: Client[] }>(
-    "/api/clients/mine",
+    "/api/clients?status=active",
     "Could not load your clients.",
     signal,
   );
