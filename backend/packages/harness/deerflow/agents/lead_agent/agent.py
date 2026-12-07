@@ -1040,6 +1040,13 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
         from deerflow.tools.engagement_access import ENGAGEMENT_TOOL_NAMES
 
         tool_names = [*tool_names, *CLIENT_WORK_PLAN_TOOL_NAMES, *ENGAGEMENT_TOOL_NAMES]
+    if tool_names is not None and not is_bootstrap and not cfg.get("is_subagent") and not cfg.get("channel_name"):
+        # A workspace-scoped plugin (see PluginContribution.authorize) accepted this exact organization
+        # and person, so its tools pass the agent's allowlist. Channel and subagent runs get none.
+        from deerflow.extensions import get_agent_build_extensions, resolve_run_extensions
+        from deerflow.extensions.plugin_tools import scoped_plugin_tool_names
+
+        tool_names = [*tool_names, *scoped_plugin_tool_names(resolve_run_extensions(cfg) or get_agent_build_extensions(), cfg)]
     public_news_channel = cfg.get("public_news_channel") is True
     if public_news_channel:
         if is_bootstrap or agent_name != "ai-tech-news" or agent_config is None:

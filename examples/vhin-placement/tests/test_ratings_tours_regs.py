@@ -68,12 +68,15 @@ def verify(client, community_id, vacancies):
 # ---------------------------------------------------------------- star ratings
 
 
-def test_stars_need_contract_and_owner(owner, coordinator):
+def test_owner_rates_any_community_without_a_contract(owner, coordinator):
     home = add_community(owner, "Synthetic Oaks")
     assert home["contract_status"] == "not_contracted"
     assert home["owner_rating"] == {"stars": None, "label": "Not yet rated by the owner"}
-    early = post(owner, f"/communities/{home['id']}/rating", {"stars": 3})
-    assert early.status_code == 409 and "contracted" in early.json()["detail"]
+    assert home["contract_warning"].startswith("UNCONTRACTED")
+    # The reported bug: a visit rating on a home with no signed agreement was refused and asked for a contract reference.
+    early = post(owner, f"/communities/{home['id']}/rating", {"stars": 3, "note": "Toured before signing"})
+    assert early.status_code == 200, early.text
+    assert early.json()["owner_rating"]["stars"] == 3 and early.json()["contracted"] is False
     assert post(coordinator, f"/communities/{home['id']}/contract", {"status": "contracted", "agreement_ref": "x", "human_confirmed": True}).status_code == 403
     assert post(owner, f"/communities/{home['id']}/contract", {"status": "contracted", "human_confirmed": True}).status_code == 422
     assert contract(owner, home["id"]).status_code == 200
@@ -84,18 +87,36 @@ def test_stars_need_contract_and_owner(owner, coordinator):
     assert rated.status_code == 200, rated.text
     assert rated.json()["owner_rating"]["label"] == "2 of 3 stars"
     assert rated.json()["owner_rating"]["rated_by"] == "owner"
+    assert rated.json()["contract_warning"] is None
     state = coordinator.get("/api/vhin/state").json()
     assert state["communities"][0]["owner_rating"]["stars"] == 2  # the coordinator sees the same record
     assert any(event["action"].startswith("community.rating") for event in state["audit"])
 
 
-def test_stars_clear_when_contract_ends(owner):
+def test_stars_stay_when_contract_status_changes(owner):
     home = add_community(owner, "Synthetic Pines")
     contract(owner, home["id"])
     post(owner, f"/communities/{home['id']}/rating", {"stars": 3})
     ended = contract(owner, home["id"], status="not_contracted", ref=None)
     assert ended.status_code == 200
-    assert ended.json()["owner_rating"]["stars"] is None
+    assert ended.json()["owner_rating"]["stars"] == 3
+    assert ended.json()["contract_warning"].startswith("UNCONTRACTED")
+    assert contract(owner, home["id"], status="in_progress", ref=None).json()["owner_rating"]["stars"] == 3
+
+
+def test_owner_adds_and_corrects_a_home_without_a_public_listing(owner, coordinator):
+    created = post(owner, "/communities", {"name": "Synthetic Family Care Home", "city": "Valrico", "category": "Adult Family Care Home", "licensed_beds": 5})
+    assert created.status_code == 201, created.text
+    home = created.json()
+    assert home["listing"] == "owner_added" and home["source_url"] is None and home["contract_status"] == "not_contracted"
+    path = f"/api/vhin/communities/{home['id']}"
+    key = {"Idempotency-Key": str(uuid4())}
+    assert coordinator.patch(path, json={"notes": "x"}, headers=key).status_code == 403
+    fixed = owner.patch(path, json={"contact_name": "Synthetic Owner", "notes": "Owner lives on site"}, headers={"Idempotency-Key": str(uuid4())})
+    assert fixed.status_code == 200, fixed.text
+    assert fixed.json()["contact_name"] == "Synthetic Owner" and fixed.json()["licensed_beds"] == 5
+    assert owner.patch(path, json={"name": None}, headers={"Idempotency-Key": str(uuid4())}).status_code == 422
+    assert owner.patch(path, json={"rating": {"stars": 3}}, headers={"Idempotency-Key": str(uuid4())}).status_code == 422
 
 
 # ---------------------------------------------------------------- recommendations

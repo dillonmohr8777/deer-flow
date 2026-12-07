@@ -7,6 +7,9 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, Stric
 
 Text = Annotated[str, Field(min_length=1, max_length=2000)]
 Money = Annotated[StrictInt, Field(ge=1, le=100_000_000)]
+Name = Annotated[str, Field(min_length=1, max_length=200)]
+Fact = Annotated[str, Field(min_length=1, max_length=200)]
+ContractStatus = Literal["not_contracted", "in_progress", "contracted"]
 
 
 def check_email(value):
@@ -34,9 +37,23 @@ class Referral(Input):
     budget_cents: Money | None = None
     care_needs: Text | None = None
     timing: Text | None = None
-    source_ref: Text
+    # A form submission keeps its reference. A hand-entered or chat-entered record gets one from the server.
+    source_ref: Text | None = None
     contact_preference: Literal["email", "phone", "none"] = "none"
     attention: Literal["routine", "urgent", "human_request"] = "routine"
+    # The person being placed and the second-step intake facts a community needs before a tour.
+    resident_name: Name | None = None
+    resident_age: Annotated[StrictInt, Field(ge=18, le=120)] | None = None
+    payment_type: Fact | None = None
+    mobility: Fact | None = None
+    toileting: Fact | None = None
+    memory: Fact | None = None
+    medications: Fact | None = None
+    bathing: Fact | None = None
+    eating: Fact | None = None
+    sleep: Fact | None = None
+    tour_focus: Annotated[str, Field(min_length=1, max_length=400)] | None = None
+    next_step: Annotated[str, Field(min_length=1, max_length=300)] | None = None
 
     @field_validator("email")
     @classmethod
@@ -62,6 +79,18 @@ class ReferralPatch(Input):
     source_ref: Text | None = None
     contact_preference: Literal["email", "phone", "none"] | None = None
     attention: Literal["routine", "urgent", "human_request"] | None = None
+    resident_name: Name | None = None
+    resident_age: Annotated[StrictInt, Field(ge=18, le=120)] | None = None
+    payment_type: Fact | None = None
+    mobility: Fact | None = None
+    toileting: Fact | None = None
+    memory: Fact | None = None
+    medications: Fact | None = None
+    bathing: Fact | None = None
+    eating: Fact | None = None
+    sleep: Fact | None = None
+    tour_focus: Annotated[str, Field(min_length=1, max_length=400)] | None = None
+    next_step: Annotated[str, Field(min_length=1, max_length=300)] | None = None
 
 
 class Transition(Input):
@@ -79,22 +108,22 @@ class Draft(Input):
     body: Text
 
 
-Name = Annotated[str, Field(min_length=1, max_length=200)]
-ContractStatus = Literal["not_contracted", "in_progress", "contracted"]
-
-
 class Community(Input):
     name: Name
     city: Text
     services: Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(max_length=50)] = []
     licensed_beds: Annotated[StrictInt, Field(ge=0, le=10000)] | None = None
-    source_url: HttpUrl
-    observed_at: AwareDatetime
+    # A directory listing carries its source. A home the owner adds by hand has none yet.
+    source_url: HttpUrl | None = None
+    observed_at: AwareDatetime | None = None
     category: Annotated[str, Field(min_length=1, max_length=100)] | None = None
     miles_from_office: Annotated[float, Field(ge=0, le=500)] | None = None
     contact_name: Name | None = None
     contact_email: Annotated[str, Field(max_length=254)] | None = None
     contact_phone: Annotated[str, Field(max_length=40)] | None = None
+    address: Annotated[str, Field(min_length=1, max_length=300)] | None = None
+    license_number: Annotated[str, Field(min_length=1, max_length=60)] | None = None
+    notes: Annotated[str, Field(min_length=1, max_length=1000)] | None = None
 
     @field_validator("contact_email")
     @classmethod
@@ -121,8 +150,35 @@ class ContractUpdate(Input):
         return self
 
 
+class CommunityPatch(Input):
+    """The owner corrects a community record. Contract and stars keep their own routes."""
+
+    name: Name | None = None
+    city: Text | None = None
+    services: Annotated[list[Annotated[str, Field(min_length=1, max_length=100)]], Field(max_length=50)] | None = None
+    licensed_beds: Annotated[StrictInt, Field(ge=0, le=10000)] | None = None
+    category: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+    miles_from_office: Annotated[float, Field(ge=0, le=500)] | None = None
+    contact_name: Name | None = None
+    contact_email: Annotated[str, Field(max_length=254)] | None = None
+    contact_phone: Annotated[str, Field(max_length=40)] | None = None
+    address: Annotated[str, Field(min_length=1, max_length=300)] | None = None
+    license_number: Annotated[str, Field(min_length=1, max_length=60)] | None = None
+    notes: Annotated[str, Field(min_length=1, max_length=1000)] | None = None
+
+    @field_validator("contact_email")
+    @classmethod
+    def valid_contact_email(cls, value):
+        return check_email(value)
+
+    @field_validator("contact_phone")
+    @classmethod
+    def valid_contact_phone(cls, value):
+        return check_phone(value)
+
+
 class Rating(Input):
-    """The owner's own 1 to 3 star rating, only for communities they have contracted."""
+    """The owner's own 1 to 3 star rating from a visit, on any community, contracted or not."""
 
     stars: Annotated[StrictInt, Field(ge=1, le=3)]
     note: Annotated[str, Field(max_length=500)] = ""
@@ -235,3 +291,15 @@ def missing_info(record):
 def before_now(value: datetime, now: datetime):
     if value > now:
         raise ValueError("observation or verification cannot be in the future")
+
+
+CARE_FIELDS = (
+    ("mobility", "Mobility & transfers"),
+    ("toileting", "Toileting & incontinence"),
+    ("memory", "Memory & cognition"),
+    ("medications", "Medication support"),
+    ("bathing", "Bathing & grooming"),
+    ("eating", "Eating & dining"),
+    ("sleep", "Sleep & nighttime routine"),
+)
+ACTIVE_STAGES = ("New", "Qualified", "Touring")

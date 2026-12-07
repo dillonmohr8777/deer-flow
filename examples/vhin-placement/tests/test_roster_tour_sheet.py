@@ -1,0 +1,231 @@
+"""Synthetic acceptance for hand entry, the resident roster and the one-page tour sheet."""
+
+import re
+import zlib
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from test_api import BASE, build_test_app, post, referral_data
+from test_ratings_tours_regs import add_community
+
+BRAND = {
+    "brand_name": "Synthetic Senior Placement",
+    "brand_site": "example.test",
+    "territory": "Synthetic County",
+    "advisor_name": "Synthetic Advisor",
+    "advisor_contact": "advisor@example.test",
+}
+STEP_TWO = {
+    "resident_name": "Margaret Thompson",
+    "resident_age": 82,
+    "payment_type": "Private pay",
+    "mobility": "Uses a walker",
+    "toileting": "Needs some assistance",
+    "memory": "Some memory loss",
+    "medications": "Needs reminders",
+    "bathing": "Standby assistance",
+    "eating": "Independent",
+    "sleep": "Sleeps through the night",
+    "tour_focus": "Show the walking route to the dining room.",
+}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    for module in ("api", "store", "tools"):
+        monkeypatch.setattr(f"vhin_placement.{module}.now", lambda: BASE)
+
+
+@pytest.fixture
+def desk(tmp_path, clock):
+    app, _ = build_test_app(tmp_path, service_config=BRAND)
+    with TestClient(app) as client:
+        yield client
+
+
+def resident(client, **changes):
+    body = referral_data(
+        name="Dana Thompson", location="Valrico, FL", budget_cents=520000, care_needs="PRIVATE: toured Other Home last month", **{**STEP_TWO, **changes}
+    )
+    response = post(client, "/referrals", body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def pdf_text(content):
+    assert content.startswith(b"%PDF-1.4") and content.rstrip().endswith(b"%%EOF")
+    pages = len(re.findall(rb"/Type /Page\b", content))
+    text = []
+    for stream in re.findall(rb"stream\n(.*?)\nendstream", content, re.S):
+        for chunk in re.findall(rb"<([0-9a-f]+)> Tj", zlib.decompress(stream)):
+            text.append(bytes.fromhex(chunk.decode()).decode("cp1252"))
+    return pages, " | ".join(text)
+
+
+def test_hand_entered_resident_needs_no_form_reference(desk):
+    body = {"name": "Synthetic Caller", "resident_name": "Synthetic Resident"}
+    key = str(uuid4())
+    first = post(desk, "/referrals", body, key=key)
+    assert first.status_code == 201, first.text
+    assert first.json()["source_ref"].startswith("manual:")
+    assert post(desk, "/referrals", body, key=key).json()["id"] == first.json()["id"]  # a retry is the same record
+    second = post(desk, "/referrals", body)
+    assert second.status_code == 201 and second.json()["id"] != first.json()["id"]  # a new entry is a new record
+    form = post(desk, "/referrals", referral_data(source_ref="synthetic-form:77"))
+    assert form.json()["source_ref"] == "synthetic-form:77"
+    assert post(desk, "/referrals", {**body, "resident_age": 12}).status_code == 422
+
+
+def test_roster_shows_stage_care_needs_and_next_step(desk):
+    incomplete = post(desk, "/referrals", {"name": "Lee Park", "resident_name": "Sam Park"}).json()
+    ready = resident(desk)
+    home = add_community(desk, "Synthetic Oaks")
+    roster = desk.get("/api/vhin/state").json()["roster"]
+    assert roster["active_count"] == 2 and roster["by_stage"]["New"] == 2
+    cards = {card["id"]: card for card in roster["residents"]}
+    assert cards[incomplete["id"]]["next_step"].startswith("Finish intake: responsible contact, preferred area, budget")
+    card = cards[ready["id"]]
+    assert card["resident"] == "Margaret Thompson" and card["initials"] == "M.T." and card["family_contact"] == "Synthetic Adult Child"
+    assert card["stage_label"] == "New lead" and card["next_step"] == "Review the intake and mark qualified."
+    assert "Mobility & transfers: Uses a walker" in card["care_summary"] and card["age"] == 82
+    assert card["tour_sheet_pdf_path"] == f"/api/vhin/referrals/{ready['id']}/tour-sheet.pdf"
+    assert post(desk, f"/referrals/{ready['id']}/transition", {"status": "Qualified", "human_confirmed": True}).status_code == 200
+    qualified = next(c for c in desk.get("/api/vhin/state").json()["roster"]["residents"] if c["id"] == ready["id"])
+    assert qualified["stage_label"] == "Looking for placement" and qualified["next_step"] == "Pick up to 3 communities and plan tours."
+    start = BASE + timedelta(days=2)
+    tour = post(
+        desk,
+        "/tours",
+        {"referral_id": ready["id"], "community_id": home["id"], "start_at": start.isoformat(), "end_at": (start + timedelta(hours=1)).isoformat()},
+    )
+    assert tour.status_code == 201, tour.text
+    touring = next(c for c in desk.get("/api/vhin/state").json()["roster"]["residents"] if c["id"] == ready["id"])
+    assert touring["next_step"].startswith("Tour ") and "Synthetic Oaks" in touring["next_step"]
+    version = desk.get(f"/api/vhin/referrals/{ready['id']}").json()["version"]
+    noted = desk.patch(
+        f"/api/vhin/referrals/{ready['id']}",
+        json={"expected_version": version, "next_step": "Call the daughter Friday"},
+        headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert noted.status_code == 200, noted.text
+    own = next(c for c in desk.get("/api/vhin/state").json()["roster"]["residents"] if c["id"] == ready["id"])
+    assert own["next_step"] == "Call the daughter Friday" and own["next_step_source"] == "advisor"
+    assert post(desk, f"/referrals/{incomplete['id']}/contact-events", {"event": "stop"}).status_code == 200
+    after = desk.get("/api/vhin/state").json()["roster"]
+    assert after["active_count"] == 1 and after["total_count"] == 2
+    assert desk.get("/api/vhin/state").json()["brand"] == {
+        "name": "Synthetic Senior Placement",
+        "site": "example.test",
+        "territory": "Synthetic County",
+        "advisor_name": "Synthetic Advisor",
+        "advisor_contact": "advisor@example.test",
+    }
+
+
+def test_tour_sheet_carries_step_two_facts_and_nothing_private(desk):
+    row = resident(desk)
+    page = desk.get(f"/api/vhin/referrals/{row['id']}/tour-sheet")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert page.headers["cache-control"] == "no-store" and "default-src 'none'" in page.headers["content-security-policy"]
+    shown = (
+        "Synthetic Senior Placement",
+        "example.test",
+        "Resident M.T.",
+        "82 years old",
+        "Valrico, FL",
+        "$5,200/mo",
+        "Private pay",
+        "Uses a walker",
+        "Needs some assistance",
+        "Some memory loss",
+        "Needs reminders",
+        "Standby assistance",
+        "Independent",
+        "Sleeps through the night",
+        "Show the walking route",
+        "Synthetic Advisor",
+        "Within 30 days",
+    )
+    hidden = (row["id"] + "<", "Margaret", "Thompson", "Dana", row["email"], "555-0100", "PRIVATE", "Other Home", "Synthetic Adult Child")
+    assert all(value in page.text for value in shown), [value for value in shown if value not in page.text]
+    assert all(value not in page.text for value in hidden), [value for value in hidden if value in page.text]
+    named = desk.get(f"/api/vhin/referrals/{row['id']}/tour-sheet?name=first")
+    assert "Margaret T." in named.text and "Thompson" not in named.text
+    assert desk.get(f"/api/vhin/referrals/{row['id']}/tour-sheet?name=full").status_code == 422
+    pdf = desk.get(f"/api/vhin/referrals/{row['id']}/tour-sheet.pdf")
+    assert pdf.status_code == 200 and pdf.headers["content-type"] == "application/pdf" and pdf.headers["cache-control"] == "no-store"
+    assert pdf.headers["content-disposition"] == 'inline; filename="tour-sheet-MT.pdf"'
+    pages, text = pdf_text(pdf.content)
+    assert pages == 1
+    assert all(
+        value in text
+        for value in ("Synthetic Senior Placement", "Resident M.T.", "82 years old", "$5,200/mo", "Uses a walker", "RESIDENT TOUR SHEET", "Synthetic Advisor")
+    ), text
+    assert all(value not in text for value in ("Margaret", "Thompson", "Dana", "555-0100", "PRIVATE", "Other Home", row["email"])), text
+
+
+def test_tour_sheet_fails_closed_on_contacts_blanks_and_other_workspaces(tmp_path, clock):
+    allowed, _ = build_test_app(tmp_path)
+    with TestClient(allowed) as client:
+        row = post(
+            client,
+            "/referrals",
+            referral_data(location="123 Private Lane, Brandon", timing="Call 813-555-0199 first", mobility="ask daughter at d@example.test"),
+        ).json()
+        route = f"/api/vhin/referrals/{row['id']}/tour-sheet"
+        page = client.get(route)
+        assert page.status_code == 200
+        assert "Brandon" in page.text and "Placement desk" in page.text and page.text.count("To confirm") >= 9
+        assert all(value not in page.text for value in ("Private Lane", "813-555-0199", "d@example.test"))
+        _, text = pdf_text(client.get(route + ".pdf").content)
+        assert "Age to confirm" in text and all(value not in text for value in ("Private Lane", "813-555-0199", "d@example.test"))
+        assert client.get("/api/vhin/referrals/missing/tour-sheet").status_code == 404
+        assert client.get("/api/vhin/referrals/missing/tour-sheet.pdf").status_code == 404
+    for config, expected in (({"organization_id": "unrelated"}, 403), ({"user_id": "unlisted"}, 403), ({"principal": False}, 401)):
+        disallowed, _ = build_test_app(tmp_path, **config)
+        with TestClient(disallowed) as client:
+            for path in (route, route + ".pdf", "/api/vhin/tour-sheets", "/api/vhin/tour-sheets.pdf"):
+                assert client.get(path).status_code == expected, path
+
+
+def test_all_active_residents_print_one_page_each_and_a_tour_adds_its_time(desk):
+    assert desk.get("/api/vhin/tour-sheets.pdf").status_code == 404
+    assert "No active residents yet" in desk.get("/api/vhin/tour-sheets").text
+    rows = [
+        resident(
+            desk,
+            resident_name=f"Resident Number{index}",
+            email=f"family{index}@example.test",
+            phone=f"+1 (813) 555-{200 + index:04d}",
+            source_ref=f"synthetic:{index}",
+        )
+        for index in range(8)
+    ]
+    assert post(desk, f"/referrals/{rows[7]['id']}/contact-events", {"event": "stop"}).status_code == 200
+    pages, text = pdf_text(desk.get("/api/vhin/tour-sheets.pdf").content)
+    assert pages == 7 and text.count("RESIDENT TOUR SHEET") == 7 and "Resident R.N." in text
+    assert desk.get("/api/vhin/tour-sheets").text.count('<article class="sheet">') == 7
+    home = add_community(desk, "Synthetic Oaks")
+    assert post(desk, f"/referrals/{rows[0]['id']}/transition", {"status": "Qualified", "human_confirmed": True}).status_code == 200
+    start = BASE + timedelta(days=3)
+    tour = post(
+        desk,
+        "/tours",
+        {"referral_id": rows[0]["id"], "community_id": home["id"], "start_at": start.isoformat(), "end_at": (start + timedelta(hours=1)).isoformat()},
+    ).json()
+    _, with_tour = pdf_text(desk.get(f"/api/vhin/referrals/{rows[0]['id']}/tour-sheet.pdf?tour_id={tour['id']}").content)
+    assert "Synthetic Oaks" in with_tour and "TOUR TIME" in with_tour and "4:00 PM ET" in with_tour
+    assert desk.get(f"/api/vhin/referrals/{rows[1]['id']}/tour-sheet.pdf?tour_id={tour['id']}").status_code == 404
+    long_focus = "Please show the quiet dining table, the garden path and the nurse station. " * 20
+    version = desk.get(f"/api/vhin/referrals/{rows[1]['id']}").json()["version"]
+    assert (
+        desk.patch(
+            f"/api/vhin/referrals/{rows[1]['id']}",
+            json={"expected_version": version, "tour_focus": long_focus[:400]},
+            headers={"Idempotency-Key": str(uuid4())},
+        ).status_code
+        == 200
+    )
+    assert pdf_text(desk.get(f"/api/vhin/referrals/{rows[1]['id']}/tour-sheet.pdf").content)[0] == 1

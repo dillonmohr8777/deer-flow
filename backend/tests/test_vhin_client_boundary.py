@@ -28,7 +28,7 @@ def extension_route_calls():
 
 def test_optional_placement_route_inventory_is_explicitly_admitted():
     calls = list(extension_route_calls())
-    assert len(calls) == 23
+    assert len(calls) == 28
     assert all(is_client_allowed_route(method, path) for method, path in calls)
 
 
@@ -123,6 +123,11 @@ def test_coordinator_cannot_assert_owner_authority_through_host(host):
         ("GET", "/api/vhin/admin"),
         ("GET", "/api/vhin/dashboard/secrets.json"),
         ("POST", "/api/vhin/tour-plans/x/book"),
+        ("POST", "/api/vhin/tour-sheets"),
+        ("POST", "/api/vhin/referrals/x/tour-sheet"),
+        ("GET", "/api/vhin/referrals/x/tour-sheet.docx"),
+        ("GET", "/api/vhin/referrals/x/tour-sheet/send"),
+        ("DELETE", "/api/vhin/communities/x"),
         ("GET", "/api/vhin/regulations/FL/config"),
         ("GET", "/api/vhin/regulations/fl/config"),
         ("GET", "/api/vhin/regulations/fla/search"),

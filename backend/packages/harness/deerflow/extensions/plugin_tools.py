@@ -53,6 +53,36 @@ def validate_schema(schema, *, tool=False):
         raise ValueError("Invalid plugin object schema") from exc
 
 
+def run_scope(context):
+    """The host-stamped organization and acting person of a run; None when either is absent."""
+    if not isinstance(context, Mapping) or context.get("channel_name"):
+        return None, None  # a channel run acts as its bound owner whoever wrote the message
+    organization_id, actor_user_id = context.get("organization_id"), context.get("actor_user_id")
+    return (organization_id if isinstance(organization_id, str) and organization_id else None, actor_user_id if isinstance(actor_user_id, str) and actor_user_id else None)
+
+
+def plugin_admits(plugin, organization_id, actor_user_id):
+    """An unscoped plugin admits every run. A scoped one decides, and any error is a refusal."""
+    authorize = getattr(plugin, "authorize", None)
+    if authorize is None:
+        return True
+    try:
+        return authorize(organization_id, actor_user_id) is True
+    except Exception as exc:
+        logger.warning("Plugin scope check failed closed: %s (%s)", plugin.namespace, type(exc).__name__)
+        return False
+
+
+def scoped_plugin_tool_names(loaded, context):
+    """Tool names of workspace-scoped plugins that accept this run, for an agent's tool allowlist."""
+    organization_id, actor_user_id = run_scope(context)
+    names = []
+    for _source, plugin in getattr(loaded, "plugins", ()):
+        if plugin.tools and getattr(plugin, "authorize", None) is not None and plugin_admits(plugin, organization_id, actor_user_id):
+            names.extend(plugin_tool_name(plugin.namespace, declaration.name) for declaration in plugin.tools)
+    return names
+
+
 def plugin_tool_name(namespace, name):
     digest = hashlib.sha256(f"{namespace}:{name}".encode()).hexdigest()[:12]
     return f"ext_{re.sub('[^a-z0-9_]', '_', namespace)[:20]}_{name[:25]}_{digest}"
@@ -70,10 +100,15 @@ def _build_tool(source, plugin, declaration):
             if len(json.dumps(payload, allow_nan=False).encode()) > 256 * 1024 or not validator.is_valid(payload):
                 raise ToolException("Invalid plugin tool input.")
             context = runtime.context if isinstance(runtime.context, Mapping) else {}
+            organization_id, actor_user_id = run_scope(context)
+            if not plugin_admits(plugin, organization_id, actor_user_id):
+                raise ToolException("Plugin unavailable in this workspace.")
             tool_context = ToolContext(
                 ExtensionPrincipal(resolve_runtime_user_id(runtime)),
                 MappingProxyType(settings),
                 context.get("thread_id"),
+                actor_user_id=actor_user_id,
+                organization_id=organization_id,
             )
             async with asyncio.timeout(30):
                 result = await declaration.handler(MappingProxyType(payload), tool_context)
@@ -90,12 +125,15 @@ def _build_tool(source, plugin, declaration):
     return StructuredTool(name=plugin_tool_name(plugin.namespace, declaration.name), description=declaration.description, args_schema=schema, coroutine=invoke, handle_tool_error=True)
 
 
-def build_plugin_tools(loaded, *, groups=None, reserved_names=()):
+def build_plugin_tools(loaded, *, groups=None, reserved_names=(), run_context=None):
     tools = []
     names = set(reserved_names)
+    organization_id, actor_user_id = run_scope(run_context)
     for source, plugin in loaded.plugins:
         if not plugin.tools:
             continue
+        if not plugin_admits(plugin, organization_id, actor_user_id):
+            continue  # a workspace-scoped plugin stays out of every other run's tool list
         try:
             if plugin_settings(source, plugin)["enabled"] is not True:
                 continue

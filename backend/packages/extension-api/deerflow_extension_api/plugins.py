@@ -31,10 +31,14 @@ class ToolContext(ActionContext):
     """Host-bound identity for a model tool call.
 
     Resource ownership remains the plugin provider's responsibility,
-    using principal.user_id.
+    using principal.user_id. A workspace-scoped provider compares the
+    host-stamped organization and acting person with its own allowlist;
+    both are None when the host has no such identity for the run.
     """
 
     thread_id: str | None
+    actor_user_id: str | None = None
+    organization_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,10 @@ class PluginContribution:
     settings, private to the backend unless explicitly projected by BrowserModule.
     Supply at least one browser module, backend action, or model tool. Backend implementations
     are installed through the existing operator-controlled Python loader.
+
+    ``authorize(organization_id, actor_user_id)`` scopes the model tools to one workspace:
+    the host offers them only to runs it accepts, and for those runs admits them through an
+    agent's tool allowlist. Without it the tools follow the ordinary tool policy.
     """
 
     namespace: str
@@ -81,6 +89,7 @@ class PluginContribution:
     backend: tuple[BackendAction, ...] = ()
     api_version: int = 1
     tools: tuple[ModelTool, ...] = ()
+    authorize: Callable[[str | None, str | None], bool] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", tuple(self.fields))
