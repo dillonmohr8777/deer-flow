@@ -50,6 +50,8 @@ const CLIENT_PATHS: readonly RegExp[] = [
   /^\/workspace\/agents\/[^/]+\/chats\/[^/]+$/,
   /^\/workspace\/lineup$/,
   /^\/workspace\/about$/,
+  // The client's own read-only report summary (`/api/client-reports/{id}/summary`).
+  /^\/workspace\/my-report$/,
 ];
 
 export function isClientPath(pathname: string) {

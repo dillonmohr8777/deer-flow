@@ -168,7 +168,7 @@ describe("experience mode access", () => {
 });
 
 describe("the client sidebar", () => {
-  it("shows Control Panel, Client inbox, Chats, Start Here, The Momo Daily, MomoBot Agents and About, and nothing internal", () => {
+  it("shows Control Panel, Client inbox, My report, Chats, Start Here, The Momo Daily, MomoBot Agents and About, and nothing internal", () => {
     // Even if the Gateway were to report every internal feature on.
     mocks.desk = true;
     mocks.internal = true;
@@ -177,6 +177,7 @@ describe("the client sidebar", () => {
     expect(hrefs(container)).toEqual([
       "/workspace/control-panel",
       "/workspace/inbox",
+      "/workspace/my-report",
       "/workspace/chats",
       "/workspace/start-here",
       "/daily",
@@ -211,6 +212,7 @@ describe("the client sidebar", () => {
     expect(hrefs(container)).toEqual([
       "/workspace/control-panel",
       "/workspace/inbox",
+      "/workspace/my-report",
       "/workspace/chats",
       "/workspace/start-here",
       "/daily",

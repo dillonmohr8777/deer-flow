@@ -3,6 +3,7 @@
 import {
   BarChart3,
   BotIcon,
+  Briefcase,
   GraduationCap,
   Info,
   LayoutDashboard,
@@ -80,6 +81,18 @@ function ClientNavList({ showBrandKit }: { showBrandKit: boolean }) {
             <Link className="text-muted-foreground" href="/workspace/inbox">
               <Inbox />
               <span>Client inbox</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={pathname === "/workspace/my-report"}
+            asChild
+          >
+            <Link className="text-muted-foreground" href="/workspace/my-report">
+              <BarChart3 />
+              <span>My report</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>
@@ -233,6 +246,20 @@ export function WorkspaceNavChatList() {
               <Link className="text-muted-foreground" href="/workspace/inbox">
                 <Inbox />
                 <span>Client inbox</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={pathname.startsWith("/workspace/accounts")}
+              asChild
+            >
+              <Link
+                className="text-muted-foreground"
+                href="/workspace/accounts"
+              >
+                <Briefcase />
+                <span>Accounts</span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>

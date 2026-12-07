@@ -1288,7 +1288,77 @@ export const zhCN: Translations = {
       experience: "使用模式",
       audit: "审计",
       invite: "邀请成员",
+      connectAi: "连接你的 AI",
       about: "关于",
+    },
+    connectAi: {
+      title: "连接你的 AI",
+      description:
+        "把 Claude、ChatGPT 或其他支持 MCP 的助手接入 Momo，无需打开应用就能询问你的客户情况。它只读取分配给你的客户和已保存的报告，不会发送、发布或修改任何内容。",
+      warningTitle: "开始之前",
+      warnings: {
+        password:
+          "请像对待密码一样对待令牌。拿到它的人可以读取你的客户列表和报告。",
+        readOnly:
+          "令牌是只读的。它只能查询，不能发送、发布、修改或批准任何内容。",
+        revoke:
+          "如果令牌被分享、粘贴到聊天中，或你不确定谁拥有它，请在下方撤销并重新创建。",
+        dataLeaves:
+          "助手读取的内容会发送给其背后的 AI 公司。请只连接贵机构允许处理客户数据的助手。",
+      },
+      createTitle: "创建令牌",
+      nameLabel: "令牌名称",
+      namePlaceholder: "我笔记本上的 Claude",
+      expiryLabel: "有效期",
+      expiryOption: (days) => `${days} 天`,
+      submit: "创建令牌",
+      submitting: "正在创建…",
+      secretTitle: (name) => `令牌“${name}”已生成`,
+      secretLabel: "你的令牌",
+      copySecret: "复制令牌",
+      copied: "已复制",
+      copyFailed: "复制失败，请手动选中令牌后复制。",
+      secretShownOnce: "仅显示一次。之后无法再次查看，请立即复制并妥善保存。",
+      secretDone: "我已复制，隐藏它",
+      listTitle: "你的令牌",
+      listEmpty: "你没有有效的令牌。",
+      listLoading: "正在加载令牌…",
+      listFailed: "无法加载你的令牌。",
+      retry: "重试",
+      createdOn: (when) => `创建于 ${when}`,
+      lastUsed: (when) => `最近使用 ${when}`,
+      neverUsed: "从未使用",
+      expiresOn: (when) => `有效期至 ${when}`,
+      noExpiry: "永不过期",
+      revoke: "撤销",
+      revokeConfirm: (name) =>
+        `撤销“${name}”？正在使用它的助手会立即失效，且无法恢复。`,
+      revokeConfirmYes: "确认撤销",
+      revokeCancel: "保留",
+      revoking: "正在撤销…",
+      setupTitle: "设置你的助手",
+      setupIntro: (url) =>
+        `Momo 面向助手的地址是 ${url}。请把每个示例中的占位令牌换成你自己的。`,
+      snippetDesktopTitle: "Claude Desktop 及类似应用",
+      snippetDesktopNote:
+        "适用于读取 mcpServers 配置文件并允许设置请求头的应用。添加此条目后重启应用。",
+      snippetGenericTitle: "其他 MCP 客户端",
+      snippetGenericNote: "在客户端要求填写远程服务器的位置输入这三项。",
+      snippetCurlTitle: "用 curl 测试",
+      snippetCurlNote:
+        "在终端运行。返回 Momo 的工具列表说明令牌有效；返回 401 说明令牌有误、已撤销或已过期。",
+      oauthNote:
+        "部分助手（包括某些 Claude 和 ChatGPT 连接器界面）只支持 OAuth 登录或无需登录，没有填写令牌的位置。Momo 使用令牌而非 OAuth，因此这些界面暂时无法连接。请使用允许设置请求头的应用。",
+      untestedNote:
+        "这些示例尚未在所有助手上测试。请查看你的助手自带说明，了解服务器设置的位置。",
+      copySnippet: "复制",
+      errors: {
+        forbidden: "你没有管理令牌的权限。请重新登录或联系管理员。",
+        invalid: "请检查名称和有效期后重试。",
+        unavailable: "令牌功能暂时不可用，请稍后再试。",
+        network: "无法连接服务器，请检查网络后重试。",
+        unknown: "出错了，请重试。",
+      },
     },
     audit: {
       title: "审计日志",

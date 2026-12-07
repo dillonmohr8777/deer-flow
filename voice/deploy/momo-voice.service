@@ -1,0 +1,31 @@
+# Sample systemd unit for the Talk to Momo voice worker. Template only.
+# Install: copy the repo's voice/ folder to /opt/momo-voice, run `uv sync --frozen`
+# there as the service user, put real values in /etc/momo-voice/momo-voice.env
+# (owner root, group momo-voice, mode 0640 or stricter), then:
+#   systemctl daemon-reload && systemctl enable --now momo-voice
+[Unit]
+Description=Talk to Momo voice agent worker (LiveKit Agents)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=momo-voice
+Group=momo-voice
+WorkingDirectory=/opt/momo-voice
+EnvironmentFile=/etc/momo-voice/momo-voice.env
+ExecStart=/opt/momo-voice/.venv/bin/python -m momo_voice start
+Restart=on-failure
+RestartSec=5
+# Lets in-flight conversations finish when stopping.
+TimeoutStopSec=120
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/momo-voice
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
