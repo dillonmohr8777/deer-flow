@@ -271,9 +271,7 @@ describe("account manager dashboard", () => {
     ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Synthetic Gamma/ }));
-    expect(
-      screen.queryByLabelText("Weekly update preview"),
-    ).toBeNull();
+    expect(screen.queryByLabelText("Weekly update preview")).toBeNull();
     expect(
       await screen.findByRole("button", { name: "Preview week 1 update" }),
     ).toBeTruthy();

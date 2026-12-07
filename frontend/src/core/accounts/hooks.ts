@@ -52,6 +52,8 @@ export function useClientReportSummaries(
         getClientReportSummary(clientId, period, signal),
       enabled: scope.enabled,
       retry: false,
+      staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
 }
@@ -65,6 +67,8 @@ export function useClientEngagements(clientIds: readonly string[]) {
         getEngagement(clientId, signal),
       enabled: scope.enabled,
       retry: false,
+      staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
 }
