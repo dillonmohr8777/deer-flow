@@ -98,7 +98,7 @@ const notSetUp = {
 
 function route(path: string, init?: RequestInit): Response {
   const method = init?.method ?? "GET";
-  if (method === "GET" && path === "/api/clients/mine") {
+  if (method === "GET" && path === "/api/clients?status=active") {
     return json({
       clients: [
         clientRow("client-c", "Synthetic Gamma"),
@@ -218,8 +218,70 @@ describe("account manager dashboard", () => {
     ).toBeTruthy();
     // Account managers do not create clients; only admins see the wizard.
     expect(screen.queryByRole("button", { name: "New client" })).toBeNull();
-    // Only the client-scoped report route is used, never the staff reports API.
+    // Uses the role-aware active roster route, never the staff reports API.
+    expect(calls()).toContain("GET /api/clients?status=active");
+    expect(calls().some((call) => call.includes("/api/clients/mine"))).toBe(
+      false,
+    );
     expect(calls().some((call) => call.includes("/api/reports/"))).toBe(false);
+  });
+
+  it("resets the weekly update preview when switching between clients", async () => {
+    const engagementA = {
+      client_id: "client-a",
+      signed_scope: { deliverables: [], signed: true },
+      kickoff: { questions: [] },
+      promises: [{ id: "p-1", status: "open" }],
+      week_plan: [{ week: 1, starts_on: "2026-01-01", items: [] }],
+      work_log: [],
+      next_call: null,
+      dashboard_url: null,
+    };
+    const engagementC = {
+      ...engagementA,
+      client_id: "client-c",
+    };
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/engagements/client-a") {
+        return Promise.resolve(json(engagementA));
+      }
+      if (url === "/api/engagements/client-c") {
+        return Promise.resolve(json(engagementC));
+      }
+      if (url.startsWith("/api/weekly-updates/client-a/preview")) {
+        return Promise.resolve(
+          json({
+            subject: "Week 1 update for Synthetic Alpha",
+            status_line: "Everything is on track.",
+            bullets: ["Shipped week 1 milestone."],
+            held: false,
+            hold_reasons: [],
+          }),
+        );
+      }
+      return Promise.resolve(route(url, init));
+    });
+
+    renderWithQuery(<Accounts />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Preview week 1 update" }),
+    );
+    expect(
+      await screen.findByText("Week 1 update for Synthetic Alpha"),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Synthetic Gamma/ }));
+    expect(
+      screen.queryByLabelText("Weekly update preview"),
+    ).toBeNull();
+    expect(
+      await screen.findByRole("button", { name: "Preview week 1 update" }),
+    ).toBeTruthy();
+    expect(
+      calls().some((call) =>
+        call.includes("/api/weekly-updates/client-c/preview"),
+      ),
+    ).toBe(false);
   });
 
   it("chains create, assign, connect and invite, and shows the link without emailing", async () => {

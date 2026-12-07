@@ -4,15 +4,18 @@ Two pages and one backend route, added together:
 
 | Who | Page | Reads |
 | --- | --- | --- |
-| Staff and account managers | `/workspace/accounts` | `GET /api/clients/mine`, `GET /api/client-reports/{client_id}/summary`, `GET /api/engagements/{client_id}`, `GET /api/weekly-updates/{client_id}/preview`, `GET /api/clients/{client_id}/agents` |
+| Staff and account managers | `/workspace/accounts` | `GET /api/clients?status=active`, `GET /api/client-reports/{client_id}/summary`, `GET /api/engagements/{client_id}`, `GET /api/weekly-updates/{client_id}/preview`, `GET /api/clients/{client_id}/agents` |
 | A client contact | `/workspace/my-report` | `GET /api/client-portal/clients`, then `GET /api/client-reports/{client_id}/summary` for its own client |
 
 ## The account manager flow
 
-1. **My clients.** The list shows only the clients the caller is assigned to
-   (`/api/clients/mine`). Each row shows report freshness (from the summary's
-   `last_updated_at` and `report_state`), engagement status (promise status
-   from the engagement record) and the next call (`next_call.at`).
+1. **My clients.** Loads active clients via `GET /api/clients?status=active`.
+   Workspace owners and admins see every active client in the active workspace
+   (matching the Momo MCP server), while plain account managers see only the
+   active clients they are assigned to. Each row shows report freshness (from
+   the summary's `last_updated_at` and `report_state`), engagement status
+   (promise status from the engagement record) and the next call
+   (`next_call.at`).
 2. **Client detail.** Selecting a client shows the same summary the client
    sees (numbers and plain highlights), a link to chat with that client's bound
    agent (MomoBot Max when none is bound) and a preview of this week's update
