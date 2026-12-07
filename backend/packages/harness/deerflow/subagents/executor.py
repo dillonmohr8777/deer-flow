@@ -1962,11 +1962,7 @@ class SubagentExecutor:
         execution_id = str(uuid.uuid4())
 
         # Create initial pending result
-        effective_owner = (
-            self.user_id.strip()
-            if isinstance(self.user_id, str) and self.user_id.strip() and self.user_id.strip() != DEFAULT_USER_ID
-            else _context_caller_owner()
-        )
+        effective_owner = self.user_id.strip() if isinstance(self.user_id, str) and self.user_id.strip() and self.user_id.strip() != DEFAULT_USER_ID else _context_caller_owner()
         result = SubagentResult(
             task_id=execution_id,
             external_task_id=task_id,
@@ -2205,11 +2201,7 @@ def list_background_tasks(
         List of matching SubagentResult instances.
     """
     with _background_tasks_lock:
-        return [
-            result
-            for result in _background_tasks.values()
-            if _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id)
-        ]
+        return [result for result in _background_tasks.values() if _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id)]
 
 
 def cleanup_background_task(
