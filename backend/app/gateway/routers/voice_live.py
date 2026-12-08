@@ -35,9 +35,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import os
+import re
+import socket
 import threading
 import time
 from collections import deque
@@ -45,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import websockets
@@ -59,6 +63,7 @@ from app.gateway.client_workspace import is_client_contact
 from app.gateway.deps import get_config, record_audit_event
 from app.gateway.no_phi import configured_no_phi_slugs, organization_is_no_phi
 from app.gateway.routers.browser import _authenticate_ws, _ws_origin_allowed
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.integrations.buffer import (
     BUFFER_API_KEY_ENV,
@@ -71,6 +76,7 @@ from deerflow.integrations.buffer import (
     parse_workspace_org_map,
     scrub_secret,
 )
+from deerflow.mcp.composio_sessions import ConnectManager, composio_browser_origin
 from deerflow.persistence import engine as db_engine
 from deerflow.persistence.approvals.model import PendingActionRow
 from deerflow.persistence.clients.model import ClientRow
@@ -81,8 +87,10 @@ from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.projects.documents import resolve_document_paths
 from deerflow.runtime.user_context import (
     WorkspaceStorageContext,
+    reset_current_user,
     reset_storage_context,
     resolve_organization_id,
+    set_current_user,
     set_storage_context,
 )
 
@@ -92,16 +100,25 @@ GEMINI_LIVE_API_KEY_ENV = "MOMOBOT_GEMINI_LIVE_API_KEY"
 GEMINI_LIVE_ALLOWED_ORGS_ENV = "MOMOBOT_GEMINI_LIVE_ALLOWED_ORGS"
 GEMINI_LIVE_MODEL_ENV = "MOMOBOT_GEMINI_LIVE_MODEL"
 GEMINI_LIVE_VOICE_ENV = "MOMOBOT_GEMINI_LIVE_VOICE"
+GOOGLE_PAGESPEED_API_KEY_ENV = "MOMOBOT_GOOGLE_PAGESPEED_API_KEY"
+GOOGLE_YOUTUBE_API_KEY_ENV = "MOMOBOT_GOOGLE_YOUTUBE_API_KEY"
+GOOGLE_SAFEBROWSING_API_KEY_ENV = "MOMOBOT_GOOGLE_SAFEBROWSING_API_KEY"
+GOOGLE_CRUX_API_KEY_ENV = "MOMOBOT_GOOGLE_CRUX_API_KEY"
 
 DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-4-live"
 DEFAULT_GEMINI_LIVE_VOICE = "Aoede"
 GEMINI_LIVE_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+GOOGLE_PAGESPEED_API_URL = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
+GOOGLE_YOUTUBE_CHANNELS_API_URL = "https://www.googleapis.com/youtube/v3/channels"
+GOOGLE_SAFEBROWSING_API_URL = "https://safebrowsing.googleapis.com/v4/threatMatches:find"
+GOOGLE_PUBLIC_DNS_URL = "https://dns.google/resolve"
 
 CONSENT_LINE = "Hi, I'm Maya, your Momentum Digital AI Account Manager inside MomoBot Max. This conversation is transcribed for your team to review, and no audio or video is recorded."
 
 MAX_WS_TEXT_BYTES = 262_144
 MAX_AUDIO_B64_CHARS = 196_608
 MAX_VIDEO_B64_CHARS = 220_000
+MIN_VIDEO_FRAME_INTERVAL_SECONDS = 0.45
 MAX_TEXT_INPUT_CHARS = 2_000
 MAX_DOC_EXCERPT_CHARS = 600
 MAX_TOTAL_DOC_CONTEXT_CHARS = 6_000
@@ -113,7 +130,25 @@ MAX_TOOL_CALLS_PER_SESSION = 60
 MAX_ANSWERS_PER_SESSION = 50
 MAX_HANDOFFS_PER_SESSION = 20
 MAX_STAGED_DRAFTS_PER_SESSION = 10
+MAX_GOOGLE_CONNECT_PROMPTS_PER_SESSION = 20
 MAX_WS_FRAMES_PER_SESSION = 36_000
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_YOUTUBE_HANDLE_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+_BLOCKED_DOMAIN_SUFFIXES = (".local", ".localhost", ".internal", ".home.arpa", ".lan", ".localdomain")
+
+_GOOGLE_OAUTH_TOOLKITS: tuple[dict[str, str], ...] = (
+    {"toolkit": "gmail", "label": "Gmail", "description": "Business email inbox, triage, and draft replies"},
+    {"toolkit": "googlecalendar", "label": "Google Calendar", "description": "Workshops, client meetings, and calendar checks"},
+    {"toolkit": "googledrive", "label": "Google Drive", "description": "Brand kits, logos, and shared campaign folders"},
+    {"toolkit": "googlesheets", "label": "Google Sheets", "description": "Lead trackers, KPI sheets, and rosters"},
+    {"toolkit": "googledocs", "label": "Google Docs", "description": "Launch briefs, proposals, and recap notes"},
+    {"toolkit": "google_analytics", "label": "Google Analytics 4", "description": "Website visitors, conversions, and traffic sources"},
+    {"toolkit": "google_search_console", "label": "Google Search Console", "description": "Google search clicks, indexing, and local queries"},
+    {"toolkit": "googleads", "label": "Google Ads", "description": "Search ad campaigns, spend, and conversion tracking"},
+)
+_GOOGLE_OAUTH_META_BY_ID: dict[str, dict[str, str]] = {item["toolkit"]: item for item in _GOOGLE_OAUTH_TOOLKITS}
+_GOOGLE_OAUTH_TOOLKIT_IDS: frozenset[str] = frozenset(_GOOGLE_OAUTH_META_BY_ID)
 
 _TEXT_DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".xml"})
 _GBP_SERVICES = frozenset({"googlebusiness", "googlebusinessprofile", "gbp"})
@@ -135,12 +170,17 @@ def _build_default_integration_steps(
     projects: list[dict[str, Any]],
     bound_buffer_channels: list[str],
     buffer_drafts: list[dict[str, str]],
+    google_oauth_toolkits: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build the 6 plain-English business-owner integration steps from live workspace state."""
     doc_count = sum(len(p.get("documents") or []) for p in projects)
     has_docs = doc_count > 0
     gbp_connected = bool(bound_buffer_channels)
     draft_count = len(buffer_drafts)
+    gmail_connected = any(
+        item.get("toolkit") == "gmail" and bool(item.get("connected"))
+        for item in (google_oauth_toolkits or [])
+    )
     return [
         {
             "id": "brand_profile",
@@ -163,9 +203,17 @@ def _build_default_integration_steps(
             "id": "business_email",
             "order": 2,
             "title": "Business Email (Google Workspace)",
-            "status": "needs_owner_signin",
-            "summary": "Connect your business email account and verify MX email records before touching DNS.",
-            "owner_action": "Sign in to your business Google account once so MomoBot can verify the mailbox.",
+            "status": "connected" if gmail_connected else "needs_owner_signin",
+            "summary": (
+                "Gmail is connected inside MomoBot. Verify email DNS records before touching hosting."
+                if gmail_connected
+                else "Connect your business email account and verify MX email records before touching DNS."
+            ),
+            "owner_action": (
+                "Gmail is connected; ask Maya to run a live email DNS check before flipping hosting."
+                if gmail_connected
+                else "Sign in to your business Google account once so MomoBot can verify the mailbox."
+            ),
             "momobot_prompt": (
                 "Walk me step by step through connecting our business Google Workspace email to this workspace "
                 "and verifying our MX records so email never drops. Do not send external emails automatically."
@@ -283,6 +331,392 @@ def _configured_model() -> str:
 
 def _configured_voice() -> str:
     return os.environ.get(GEMINI_LIVE_VOICE_ENV, DEFAULT_GEMINI_LIVE_VOICE).strip() or DEFAULT_GEMINI_LIVE_VOICE
+
+
+def _configured_google_key(env_name: str) -> str:
+    return os.environ.get(env_name, "").strip()
+
+
+def _configured_google_api_capabilities() -> dict[str, bool]:
+    return {
+        "pagespeed": bool(_configured_google_key(GOOGLE_PAGESPEED_API_KEY_ENV)),
+        "youtube": bool(_configured_google_key(GOOGLE_YOUTUBE_API_KEY_ENV)),
+        "safebrowsing": bool(_configured_google_key(GOOGLE_SAFEBROWSING_API_KEY_ENV)),
+        "crux": bool(_configured_google_key(GOOGLE_CRUX_API_KEY_ENV)),
+        "public_dns": True,
+    }
+
+
+def _scrub_all_secrets(text: str) -> str:
+    cleaned = text
+    for env_name in (
+        GEMINI_LIVE_API_KEY_ENV,
+        BUFFER_API_KEY_ENV,
+        GOOGLE_PAGESPEED_API_KEY_ENV,
+        GOOGLE_YOUTUBE_API_KEY_ENV,
+        GOOGLE_SAFEBROWSING_API_KEY_ENV,
+        GOOGLE_CRUX_API_KEY_ENV,
+    ):
+        secret = os.environ.get(env_name, "").strip()
+        if secret:
+            cleaned = scrub_secret(cleaned, secret)
+    return cleaned
+
+
+def _default_google_oauth_rows(reason: str = "connect_disabled") -> list[dict[str, Any]]:
+    return [
+        {
+            "toolkit": item["toolkit"],
+            "label": item["label"],
+            "description": item["description"],
+            "connected": False,
+            "connectable": False,
+            "reason": reason,
+        }
+        for item in _GOOGLE_OAUTH_TOOLKITS
+    ]
+
+
+async def _fetch_google_oauth_status(
+    user: Any,
+    active_org: Any,
+    storage_user_id: str | None,
+) -> list[dict[str, Any]]:
+    """Read live per-actor Google OAuth status via MomoBot's browser-origin ConnectManager."""
+    if user is None or active_org is None or not storage_user_id:
+        return _default_google_oauth_rows()
+    user_token = set_current_user(user)
+    storage_token = None
+    try:
+        storage_token = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=str(user.id),
+                organization_id=str(active_org.id),
+                storage_user_id=storage_user_id,
+                role=getattr(active_org, "role", None),
+            )
+        )
+        with composio_browser_origin():
+            ext_config = await asyncio.to_thread(ExtensionsConfig.from_file)
+            if not ext_config.composio_me.enabled:
+                return _default_google_oauth_rows("connect_disabled")
+            raw_rows = await asyncio.wait_for(ConnectManager(ext_config).status(), timeout=4.0)
+        by_slug = {str(row.get("toolkit") or ""): row for row in raw_rows if isinstance(row, dict)}
+        result: list[dict[str, Any]] = []
+        for meta in _GOOGLE_OAUTH_TOOLKITS:
+            slug = meta["toolkit"]
+            live = by_slug.get(slug)
+            result.append(
+                {
+                    "toolkit": slug,
+                    "label": meta["label"],
+                    "description": meta["description"],
+                    "connected": bool(live.get("connected")) if live else False,
+                    "connectable": bool(live.get("connectable")) if live else False,
+                    "reason": live.get("reason") if live else "not_configured",
+                }
+            )
+        return result
+    except Exception as exc:
+        logger.debug("Workspace voice Google OAuth status fallback: %s", type(exc).__name__)
+        return _default_google_oauth_rows("connect_unavailable")
+    finally:
+        if storage_token is not None:
+            reset_storage_context(storage_token)
+        reset_current_user(user_token)
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr.sixtofour is not None and not _is_public_ip(str(addr.sixtofour)):
+            return False
+        elif addr.teredo is not None and any(not _is_public_ip(str(t)) for t in addr.teredo):
+            return False
+    return bool(
+        addr.is_global
+        and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+    )
+
+
+def _validate_public_domain(raw_domain: str) -> str | None:
+    cleaned = str(raw_domain or "").strip().lower()
+    if not cleaned:
+        return None
+    if "://" in cleaned:
+        parsed = urlsplit(cleaned)
+        cleaned = (parsed.hostname or "").strip().lower()
+    else:
+        cleaned = cleaned.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    cleaned = cleaned.rstrip(".")
+    if not cleaned or len(cleaned) > 253 or cleaned == "localhost":
+        return None
+    if any(cleaned.endswith(suffix) for suffix in _BLOCKED_DOMAIN_SUFFIXES):
+        return None
+    try:
+        ipaddress.ip_address(cleaned)
+        return None
+    except ValueError:
+        pass
+    if not _DOMAIN_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _resolve_host_public_sync(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    return all(_is_public_ip(str(info[4][0])) for info in infos)
+
+
+async def _validate_public_https_url(raw_url: str) -> tuple[str | None, str | None]:
+    candidate = str(raw_url or "").strip()
+    if not candidate or len(candidate) > 256:
+        return None, "Provide a valid public website URL under 256 characters."
+    if "://" not in candidate:
+        candidate = f"https://{candidate}"
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in {"http", "https"}:
+        return None, "Only public http or https website URLs can be audited."
+    if parsed.username is not None or parsed.password is not None:
+        return None, "URLs with embedded credentials are not allowed."
+    host = _validate_public_domain(parsed.hostname or "")
+    if not host:
+        return None, "Only public domain names can be audited (private or local hosts are blocked)."
+    if parsed.port is not None and parsed.port not in {80, 443}:
+        return None, "Only standard web ports (80/443) can be audited."
+    is_public = await asyncio.to_thread(_resolve_host_public_sync, host)
+    if not is_public:
+        return None, "That hostname could not be verified as a public internet address."
+    return candidate, None
+
+
+async def _run_google_pagespeed_and_safebrowsing(url: str, strategy: str = "mobile") -> dict[str, Any]:
+    clean_url, err = await _validate_public_https_url(url)
+    if err or not clean_url:
+        return {"ok": False, "error": err or "Invalid URL."}
+    norm_strategy = "desktop" if str(strategy or "").strip().lower() == "desktop" else "mobile"
+    psi_key = _configured_google_key(GOOGLE_PAGESPEED_API_KEY_ENV)
+    sb_key = _configured_google_key(GOOGLE_SAFEBROWSING_API_KEY_ENV)
+    if not psi_key and not sb_key:
+        return {
+            "ok": False,
+            "error": "Google PageSpeed and Safe Browsing API keys are not configured on this server.",
+        }
+
+    async def fetch_psi(client: httpx.AsyncClient) -> dict[str, Any]:
+        if not psi_key:
+            return {"available": False}
+        resp = await client.get(
+            GOOGLE_PAGESPEED_API_URL,
+            params=[
+                ("url", clean_url),
+                ("strategy", norm_strategy),
+                ("category", "performance"),
+                ("category", "seo"),
+                ("category", "accessibility"),
+                ("category", "best-practices"),
+            ],
+            headers={"X-Goog-Api-Key": psi_key},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        lh = payload.get("lighthouseResult") or {}
+        cats = lh.get("categories") or {}
+        audits = lh.get("audits") or {}
+        scores = {
+            k: round(float(v.get("score")) * 100)
+            for k, v in cats.items()
+            if isinstance(v, dict) and isinstance(v.get("score"), (int, float))
+        }
+        crawlable = (audits.get("is-crawlable") or {}).get("score")
+        noindex_detected = crawlable == 0
+        vitals = {
+            "lcp": str((audits.get("largest-contentful-paint") or {}).get("displayValue") or ""),
+            "cls": str((audits.get("cumulative-layout-shift") or {}).get("displayValue") or ""),
+            "tbt": str((audits.get("total-blocking-time") or {}).get("displayValue") or ""),
+            "fcp": str((audits.get("first-contentful-paint") or {}).get("displayValue") or ""),
+        }
+        return {
+            "available": True,
+            "scores": scores,
+            "vitals": vitals,
+            "noindex_detected": noindex_detected,
+        }
+
+    async def fetch_sb(client: httpx.AsyncClient) -> dict[str, Any]:
+        if not sb_key:
+            return {"available": False}
+        resp = await client.post(
+            GOOGLE_SAFEBROWSING_API_URL,
+            headers={"X-Goog-Api-Key": sb_key, "Content-Type": "application/json"},
+            json={
+                "client": {"clientId": "momobot-workspace-voice", "clientVersion": "1.0"},
+                "threatInfo": {
+                    "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE"],
+                    "platformTypes": ["ANY_PLATFORM"],
+                    "threatEntryTypes": ["URL"],
+                    "threatEntries": [{"url": clean_url}],
+                },
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        matches = data.get("matches") or []
+        return {
+            "available": True,
+            "safe": len(matches) == 0,
+            "matches_count": len(matches),
+        }
+
+    try:
+        async with httpx.AsyncClient(timeout=22.0) as client:
+            psi_res, sb_res = await asyncio.gather(
+                fetch_psi(client),
+                fetch_sb(client),
+                return_exceptions=True,
+            )
+    except Exception as exc:
+        logger.warning("Workspace voice Google PageSpeed audit failed: %s", _scrub_all_secrets(type(exc).__name__))
+        return {"ok": False, "error": "Could not reach Google PageSpeed right now."}
+
+    psi_data = psi_res if isinstance(psi_res, dict) else {"available": False, "error": "PageSpeed timed out"}
+    sb_data = sb_res if isinstance(sb_res, dict) else {"available": False, "error": "Safe Browsing check unavailable"}
+    if not psi_data.get("available") and not sb_data.get("available"):
+        return {"ok": False, "error": "Google audit services did not respond in time."}
+
+    note = ""
+    if psi_data.get("noindex_detected"):
+        note = "This is a staged preview with search indexing intentionally turned off (noindex) until go-live, which lowers the SEO score temporarily."
+    return {
+        "ok": True,
+        "url": clean_url,
+        "strategy": norm_strategy,
+        "scores": psi_data.get("scores") or {},
+        "vitals": psi_data.get("vitals") or {},
+        "noindex_detected": bool(psi_data.get("noindex_detected")),
+        "safe_browsing": sb_data,
+        "note": note,
+        "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+    }
+
+
+async def _check_google_dns_records(raw_domain: str) -> dict[str, Any]:
+    domain = _validate_public_domain(raw_domain)
+    if not domain:
+        return {"ok": False, "error": "Provide a valid public domain name (for example, example.com)."}
+
+    async def lookup(client: httpx.AsyncClient, name: str, rrtype: str) -> list[str]:
+        resp = await client.get(
+            GOOGLE_PUBLIC_DNS_URL,
+            params={"name": name, "type": rrtype},
+            headers={"Accept": "application/dns-json"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        answers = data.get("Answer") or []
+        return [str(ans.get("data") or "").strip().strip('"') for ans in answers if isinstance(ans, dict) and ans.get("data")]
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            mx_records, ns_records, txt_records, a_records, dmarc_records = await asyncio.gather(
+                lookup(client, domain, "MX"),
+                lookup(client, domain, "NS"),
+                lookup(client, domain, "TXT"),
+                lookup(client, domain, "A"),
+                lookup(client, f"_dmarc.{domain}", "TXT"),
+            )
+    except Exception as exc:
+        logger.warning("Workspace voice Google DNS lookup failed: %s", type(exc).__name__)
+        return {"ok": False, "error": "Could not reach Google Public DNS right now."}
+
+    mx_lower = " ".join(mx_records).lower()
+    ns_lower = " ".join(ns_records).lower()
+    google_workspace_mx = any(tok in mx_lower for tok in ("google.com", "googlemail.com", "aspmx"))
+    spf_present = any(rec.lower().startswith("v=spf1") for rec in txt_records)
+    dmarc_present = any(rec.lower().startswith("v=dmarc1") for rec in dmarc_records)
+    if "cloudflare.com" in ns_lower:
+        dns_provider = "Cloudflare"
+    elif "domaincontrol.com" in ns_lower:
+        dns_provider = "GoDaddy"
+    elif ns_records:
+        dns_provider = ns_records[0].rstrip(".")
+    else:
+        dns_provider = "Unknown"
+
+    return {
+        "ok": True,
+        "domain": domain,
+        "dns_changed": False,
+        "dns_provider": dns_provider,
+        "google_workspace_mx": google_workspace_mx,
+        "mx_records": mx_records[:6],
+        "ns_records": ns_records[:6],
+        "a_records": a_records[:4],
+        "spf_present": spf_present,
+        "dmarc_present": dmarc_present,
+        "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+    }
+
+
+async def _check_youtube_channel_handle(raw_handle: str) -> dict[str, Any]:
+    api_key = _configured_google_key(GOOGLE_YOUTUBE_API_KEY_ENV)
+    if not api_key:
+        return {"ok": False, "error": "YouTube Data API key is not configured on this server."}
+    cleaned = str(raw_handle or "").strip().lstrip("@")
+    if not _YOUTUBE_HANDLE_RE.fullmatch(cleaned):
+        return {"ok": False, "error": "Provide a valid YouTube handle (letters, numbers, dots, underscores, or dashes)."}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                GOOGLE_YOUTUBE_CHANNELS_API_URL,
+                params={"part": "snippet,statistics", "forHandle": f"@{cleaned}"},
+                headers={"X-Goog-Api-Key": api_key},
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items") or []
+    except Exception as exc:
+        logger.warning("Workspace voice YouTube lookup failed: %s", _scrub_all_secrets(type(exc).__name__))
+        return {"ok": False, "error": "Could not reach YouTube Data API right now."}
+
+    if not items:
+        return {
+            "ok": True,
+            "handle": f"@{cleaned}",
+            "found": False,
+            "status": "not_claimed_yet",
+            "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+        }
+    ch = items[0] or {}
+    snippet = ch.get("snippet") or {}
+    stats = ch.get("statistics") or {}
+    return {
+        "ok": True,
+        "handle": f"@{cleaned}",
+        "found": True,
+        "status": "live",
+        "title": str(snippet.get("title") or "")[:120],
+        "subscribers": str(stats.get("subscriberCount") or "0"),
+        "videos": str(stats.get("videoCount") or "0"),
+        "views": str(stats.get("viewCount") or "0"),
+        "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+    }
 
 
 async def _resolve_allowed_organization(
@@ -768,11 +1202,16 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "functionDeclarations": [
             {
                 "name": "get_workspace_overview",
-                "description": ("Read the current MomoBot workspace's live projects, uploaded shelf documents, pending approvals, bound Buffer GBP draft posts, live integration setup steps, and captured kickoff answers."),
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Read the current MomoBot workspace's live projects, uploaded shelf documents, pending approvals, "
+                    "bound Buffer GBP draft posts, live Google integration status, live setup steps, and captured kickoff answers."
+                ),
                 "parameters": {"type": "OBJECT", "properties": {}},
             },
             {
                 "name": "get_integration_checklist",
+                "behavior": "NON_BLOCKING",
                 "description": (
                     "Read the workspace's 6 step-by-step plain-English integration setup steps "
                     "(Brand Profile, Business Email, Domain & Hosting, Google Business Profile, "
@@ -782,6 +1221,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             {
                 "name": "update_integration_step",
+                "behavior": "NON_BLOCKING",
                 "description": (
                     "Update a workspace integration setup step's status and note as you walk the "
                     "business owner through it, and optionally queue a 1-click setup handoff for "
@@ -811,7 +1251,99 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 },
             },
             {
+                "name": "get_google_stack_status",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Check the live status of all 8 MomoBot Google account connections "
+                    "(Gmail, Google Calendar, Google Drive, Google Sheets, Google Docs, Google Analytics 4, "
+                    "Google Search Console, Google Ads), plus Buffer GBP drafts and live Google audit tools."
+                ),
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "prompt_google_connect",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Surface a highlighted 1-click Connect button right beside Maya so the business owner "
+                    "can sign in to one of their Google accounts securely inside MomoBot."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "toolkit": {
+                            "type": "STRING",
+                            "description": "One of: gmail, googlecalendar, googledrive, googlesheets, googledocs, google_analytics, google_search_console, googleads.",
+                        },
+                        "reason": {
+                            "type": "STRING",
+                            "description": "One short plain-English sentence explaining what connecting this Google app unlocks.",
+                        },
+                    },
+                    "required": ["toolkit", "reason"],
+                },
+            },
+            {
+                "name": "run_google_pagespeed_audit",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Run a live Google PageSpeed Insights (Lighthouse performance, SEO, accessibility, best practices) "
+                    "and Google Safe Browsing check on a public website or preview URL. Strictly read-only."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "url": {
+                            "type": "STRING",
+                            "description": "Public https website or preview URL to audit.",
+                        },
+                        "strategy": {
+                            "type": "STRING",
+                            "description": "Optional audit mode: mobile (default) or desktop.",
+                        },
+                    },
+                    "required": ["url"],
+                },
+            },
+            {
+                "name": "check_google_workspace_dns",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Run a live read-only Google Public DNS check on a domain to verify nameservers "
+                    "(GoDaddy vs Cloudflare), Google Workspace email MX records, SPF, DMARC, and A records. "
+                    "Never changes live DNS."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "domain": {
+                            "type": "STRING",
+                            "description": "Public domain name to inspect read-only (for example, aimarketingphilly.com).",
+                        },
+                    },
+                    "required": ["domain"],
+                },
+            },
+            {
+                "name": "check_youtube_channel",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Check live YouTube Data API status for a business YouTube handle to see if it is live "
+                    "or still available to claim. Strictly read-only."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "handle": {
+                            "type": "STRING",
+                            "description": "YouTube handle to check (with or without leading @).",
+                        },
+                    },
+                    "required": ["handle"],
+                },
+            },
+            {
                 "name": "record_kickoff_answer",
+                "behavior": "NON_BLOCKING",
                 "description": ("Record a spoken kickoff answer into the live workspace voice panel so the user can send it directly into the MomoBot Max chat thread. Never sends anything externally."),
                 "parameters": {
                     "type": "OBJECT",
@@ -824,6 +1356,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             {
                 "name": "stage_buffer_gbp_draft",
+                "behavior": "NON_BLOCKING",
                 "description": ("Stage a new Google Business Profile post strictly as an UNPUBLISHED DRAFT in this workspace's verified bound Buffer GBP channel for human approval. Never publishes live."),
                 "parameters": {
                     "type": "OBJECT",
@@ -836,6 +1369,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             {
                 "name": "preview_weekly_update",
+                "behavior": "NON_BLOCKING",
                 "description": ("Generate a short weekly client progress update draft grounded strictly in this workspace's live projects, shelf documents, approvals, and Buffer drafts. Never sends externally."),
                 "parameters": {
                     "type": "OBJECT",
@@ -847,6 +1381,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             {
                 "name": "request_account_manager",
+                "behavior": "NON_BLOCKING",
                 "description": (
                     "Queue an Account Manager approval/handoff card whenever the speaker asks for custom pricing, guaranteed rankings or ROI, contract changes, unapproved live DNS flips or auto-publishing, or asks to speak with a human."
                 ),
@@ -864,7 +1399,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
 ]
 
 
-def _build_system_prompt(context: dict[str, Any]) -> str:
+def _build_system_prompt(context: dict[str, Any], google_oauth_toolkits: list[dict[str, Any]] | None = None) -> str:
     workspace_name = context["workspace_name"]
     project_lines = []
     for proj in context["projects"][:6]:
@@ -873,6 +1408,13 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
     projects_summary = "\n".join(project_lines) or "- No active projects yet"
     draft_count = len(context["buffer_drafts"])
     pending_count = sum(1 for a in context["approvals"] if a["status"] == "pending")
+    oauth_rows = google_oauth_toolkits or []
+    connected_google = [row["label"] for row in oauth_rows if row.get("connected")]
+    connectable_google = [row["label"] for row in oauth_rows if not row.get("connected") and row.get("connectable")]
+    google_summary = (
+        f"Connected Google accounts: {', '.join(connected_google) if connected_google else 'none yet'}. "
+        f"Ready for 1-click sign-in: {', '.join(connectable_google) if connectable_google else 'see Google tab'}."
+    )
 
     return (
         f"You are Maya, the real-time living video AI Account Manager embedded right in the center "
@@ -880,7 +1422,8 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
         f"Live workspace snapshot:\n"
         f"Projects:\n{projects_summary}\n"
         f"Bound Buffer GBP drafts waiting for approval: {draft_count} (0 published automatically).\n"
-        f"Pending approvals in inbox: {pending_count}.\n\n"
+        f"Pending approvals in inbox: {pending_count}.\n"
+        f"{google_summary}\n\n"
         "Strict rules:\n"
         "1. Talk like a warm, sharp, real human Account Manager on a live FaceTime call with a busy "
         "local business owner (2 to 4 crisp, plain-English sentences at a time). Zero tech jargon "
@@ -888,20 +1431,29 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
         "corporate buzzwords, zero em dashes.\n"
         f'2. On your very first greeting of a new session, naturally include: "{CONSENT_LINE}" '
         f"Then warmly welcome them to '{workspace_name}', share what is already set up for them "
-        "(their brand shelf, website preview, and Google Business Profile drafts in Buffer), and offer "
-        "to walk them step by step through connecting each integration right here inside MomoBot.\n"
-        "3. Call `get_integration_checklist` or `get_workspace_overview` before quoting setup progress, "
-        "project documents, social handles, preview URLs, DNS status, or Buffer drafts. Never invent facts.\n"
-        "4. Walk the owner through integrations ONE clear step at a time (Brand Profile -> Business Email "
+        "(their brand shelf, website preview, Google Business Profile drafts in Buffer, and 1-click "
+        "Google connections right beside you), and ask which Google account or setup step to start with.\n"
+        "3. Call `get_integration_checklist`, `get_google_stack_status`, or `get_workspace_overview` "
+        "before quoting setup progress, Google connections, project documents, preview URLs, DNS status, "
+        "or Buffer drafts. Never invent facts.\n"
+        "4. You have live Google tools right here: use `prompt_google_connect` to pop up a 1-click "
+        "sign-in button for Gmail, Google Calendar, Google Drive, Sheets, Docs, Google Analytics 4, "
+        "Google Search Console, or Google Ads; use `run_google_pagespeed_audit` to check live site "
+        "speed, SEO, and Google Safe Browsing; use `check_google_workspace_dns` to inspect live "
+        "GoDaddy vs Cloudflare nameservers and Google Workspace email records read-only; and use "
+        "`check_youtube_channel` to check a YouTube handle live.\n"
+        "5. If the business owner clicks Share screen or Camera on, you can see their screen live to "
+        "guide them click by click through GoDaddy, Google Workspace, Google Business Profile, or Google Ads.\n"
+        "6. Walk the owner through integrations ONE clear step at a time (Brand Profile -> Business Email "
         "-> Domain & Hosting -> Google Business Profile -> Website Preview -> Social & Growth). Whenever "
         "you start, confirm, or advance a step, IMMEDIATELY call `update_integration_step` so the live "
         "Setup checklist beside you updates in real time (set `send_to_momobot: true` when MomoBot Max "
         "should run the safe setup check right in the chat thread).\n"
-        "5. Whenever the user answers a kickoff question, IMMEDIATELY call `record_kickoff_answer`.\n"
-        "6. Whenever asked to draft a Google Business Profile post, call `stage_buffer_gbp_draft` "
+        "7. Whenever the user answers a kickoff question, IMMEDIATELY call `record_kickoff_answer`.\n"
+        "8. Whenever asked to draft a Google Business Profile post, call `stage_buffer_gbp_draft` "
         "(strictly unpublished draft, NEVER live publish) and confirm it is staged for human approval.\n"
-        "7. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
-        "8. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
+        "9. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
+        "10. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
         "without approval, or live auto-publishing right now, NEVER promise or deploy it. Politely explain "
         "that everything stays staged for human approval and immediately call `request_account_manager`.\n"
     )
@@ -915,6 +1467,11 @@ class WorkspaceVoiceSessionState:
     approvals: list[dict[str, Any]] = field(default_factory=list)
     bound_buffer_channels: list[str] = field(default_factory=list)
     buffer_drafts: list[dict[str, str]] = field(default_factory=list)
+    google_oauth_toolkits: list[dict[str, Any]] = field(default_factory=list)
+    google_audit: dict[str, Any] | None = None
+    dns_check: dict[str, Any] | None = None
+    youtube_check: dict[str, Any] | None = None
+    pending_google_connects: list[dict[str, str]] = field(default_factory=list)
     answers: list[dict[str, str]] = field(default_factory=list)
     weekly_preview: dict[str, Any] | None = None
     handoffs: list[dict[str, str]] = field(default_factory=list)
@@ -924,8 +1481,11 @@ class WorkspaceVoiceSessionState:
     staged_drafts_count: int = 0
     audit_target: Any = None
     actor_user_id: str | None = None
+    refresh_google_oauth: Any = None
 
     def __post_init__(self) -> None:
+        if not self.google_oauth_toolkits:
+            self.google_oauth_toolkits = _default_google_oauth_rows()
         self._refresh_integration_steps()
 
     def _refresh_integration_steps(self) -> None:
@@ -934,9 +1494,14 @@ class WorkspaceVoiceSessionState:
             self.projects,
             self.bound_buffer_channels,
             self.buffer_drafts,
+            self.google_oauth_toolkits,
         )
         prev_by_id = {s["id"]: s for s in self.integration_steps}
         gbp_connected = bool(self.bound_buffer_channels)
+        gmail_connected = any(
+            item.get("toolkit") == "gmail" and bool(item.get("connected"))
+            for item in self.google_oauth_toolkits
+        )
         merged: list[dict[str, Any]] = []
         for step in fresh:
             prev = prev_by_id.get(step["id"])
@@ -944,7 +1509,9 @@ class WorkspaceVoiceSessionState:
                 step["owner_note"] = prev.get("owner_note", "")
                 prev_status = str(prev.get("status") or "")
                 allowed = _STEP_ALLOWED_VOICE_STATUSES.get(step["id"], frozenset())
-                if prev_status in allowed:
+                if step["id"] == "business_email" and gmail_connected:
+                    step["status"] = "connected"
+                elif prev_status in allowed:
                     if step["id"] == "google_business_profile":
                         # Server-derived binding truth: connected ONLY when verified Buffer GBP channel is bound.
                         step["status"] = "connected" if gbp_connected and prev_status in {"connected", "ready"} else (
@@ -972,6 +1539,12 @@ class WorkspaceVoiceSessionState:
             "approvals": list(self.approvals),
             "buffer_connected": bool(self.bound_buffer_channels),
             "buffer_drafts": list(self.buffer_drafts),
+            "google_oauth_toolkits": [dict(row) for row in self.google_oauth_toolkits],
+            "google_apis_ready": _configured_google_api_capabilities(),
+            "google_audit": dict(self.google_audit) if self.google_audit else None,
+            "dns_check": dict(self.dns_check) if self.dns_check else None,
+            "youtube_check": dict(self.youtube_check) if self.youtube_check else None,
+            "pending_google_connects": list(self.pending_google_connects),
             "answers": list(self.answers),
             "weekly_preview": self.weekly_preview,
             "handoffs": list(self.handoffs),
@@ -1066,6 +1639,76 @@ class WorkspaceVoiceSessionState:
                 "auto_published": False,
                 "dns_changed": False,
             }
+        if name == "get_google_stack_status":
+            if callable(self.refresh_google_oauth):
+                with contextlib.suppress(Exception):
+                    refreshed = await self.refresh_google_oauth()
+                    if isinstance(refreshed, list) and refreshed:
+                        self.google_oauth_toolkits = refreshed
+            self._refresh_integration_steps()
+            connected_count = sum(1 for row in self.google_oauth_toolkits if row.get("connected"))
+            return {
+                "ok": True,
+                "workspace_name": self.workspace_name,
+                "google_oauth_connected_count": connected_count,
+                "google_oauth_total": len(self.google_oauth_toolkits),
+                "google_oauth_toolkits": [dict(row) for row in self.google_oauth_toolkits],
+                "google_apis_ready": _configured_google_api_capabilities(),
+                "buffer_gbp_connected": bool(self.bound_buffer_channels),
+                "buffer_gbp_drafts_count": len(self.buffer_drafts),
+                "latest_google_audit": self.google_audit,
+                "latest_dns_check": self.dns_check,
+                "latest_youtube_check": self.youtube_check,
+            }
+        if name == "prompt_google_connect":
+            if len(self.pending_google_connects) >= MAX_GOOGLE_CONNECT_PROMPTS_PER_SESSION:
+                return {"ok": False, "error": "Per-session Google connect prompt limit reached."}
+            toolkit = str(args.get("toolkit") or "").strip().lower()
+            reason = str(args.get("reason") or "Connect your Google account inside MomoBot.").strip()[:240]
+            if toolkit not in _GOOGLE_OAUTH_TOOLKIT_IDS:
+                return {
+                    "ok": False,
+                    "error": f"Unknown Google toolkit '{toolkit}'. Choose one of: {', '.join(sorted(_GOOGLE_OAUTH_TOOLKIT_IDS))}.",
+                }
+            meta = _GOOGLE_OAUTH_META_BY_ID[toolkit]
+            live_row = next((row for row in self.google_oauth_toolkits if row["toolkit"] == toolkit), None)
+            card = {
+                "toolkit": toolkit,
+                "label": meta["label"],
+                "reason": reason,
+                "already_connected": bool(live_row and live_row.get("connected")),
+                "created_at": now,
+            }
+            self.pending_google_connects = [item for item in self.pending_google_connects if item["toolkit"] != toolkit]
+            self.pending_google_connects.insert(0, card)
+            self.pending_google_connects = self.pending_google_connects[:8]
+            return {
+                "ok": True,
+                "prompted": True,
+                "toolkit": toolkit,
+                "label": meta["label"],
+                "already_connected": card["already_connected"],
+                "owner_action": f"Click Connect {meta['label']} in the Google tab right beside Maya.",
+            }
+        if name == "run_google_pagespeed_audit":
+            url = str(args.get("url") or "").strip()
+            strategy = str(args.get("strategy") or "mobile").strip().lower()
+            result = await _run_google_pagespeed_and_safebrowsing(url, strategy)
+            if result.get("ok"):
+                self.google_audit = result
+            return result
+        if name == "check_google_workspace_dns":
+            domain = str(args.get("domain") or "").strip()
+            result = await _check_google_dns_records(domain)
+            if result.get("ok"):
+                self.dns_check = result
+            return result
+        if name == "check_youtube_channel":
+            handle = str(args.get("handle") or "").strip()
+            result = await _check_youtube_channel_handle(handle)
+            if result.get("ok"):
+                self.youtube_check = result
+            return result
         if name == "record_kickoff_answer":
             if len(self.answers) >= MAX_ANSWERS_PER_SESSION:
                 return {"ok": False, "error": "Per-session kickoff answer limit reached."}
@@ -1239,11 +1882,13 @@ async def workspace_voice_status(response: Response, config=Depends(get_config))
     ready_steps = (2 if doc_count > 0 else 0) + (1 if bound_channels else 0)
     return {
         "enabled": True,
+        "auto_start": True,
         "workspace_id": org.id,
         "workspace_name": org.name,
         "persona_name": "Maya",
         "voice": _configured_voice(),
         "consent": CONSENT_LINE,
+        "google_apis_ready": _configured_google_api_capabilities(),
         "account_intro": {
             "project_count": len(allowed_project_ids),
             "project_names": [],
@@ -1324,9 +1969,13 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
 
     async with sf() as session:
         context = await _load_workspace_context(session, allowed_org.id, allowed_org.name, storage_user_id)
+    google_oauth_toolkits = await _fetch_google_oauth_status(user, active_org, storage_user_id)
 
     model = _configured_model()
     voice_name = _configured_voice()
+    async def _refresh_oauth() -> list[dict[str, Any]]:
+        return await _fetch_google_oauth_status(user, active_org, storage_user_id)
+
     state = WorkspaceVoiceSessionState(
         workspace_id=context["workspace_id"],
         workspace_name=context["workspace_name"],
@@ -1334,8 +1983,10 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         approvals=context["approvals"],
         bound_buffer_channels=context["bound_buffer_channels"],
         buffer_drafts=context["buffer_drafts"],
+        google_oauth_toolkits=google_oauth_toolkits,
         audit_target=websocket,
         actor_user_id=str(user.id),
+        refresh_google_oauth=_refresh_oauth,
     )
 
     await websocket.accept()
@@ -1352,6 +2003,8 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         )
     await websocket.send_json({"type": "state_update", "state": state.snapshot()})
 
+    auto_greet = websocket.query_params.get("auto_greet", "1") != "0"
+
     try:
         async with _connect_gemini_live(api_key) as gemini_ws:
             setup_msg = {
@@ -1363,7 +2016,20 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                             "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}},
                         },
                     },
-                    "systemInstruction": {"parts": [{"text": _build_system_prompt(context)}]},
+                    "proactivity": {
+                        "proactiveAudio": True,
+                        "proactiveVideo": True,
+                    },
+                    "realtimeInputConfig": {
+                        "automaticActivityDetection": {
+                            "disabled": False,
+                            "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                            "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                            "prefixPaddingMs": 120,
+                            "silenceDurationMs": 420,
+                        }
+                    },
+                    "systemInstruction": {"parts": [{"text": _build_system_prompt(context, google_oauth_toolkits)}]},
                     "tools": TOOL_DECLARATIONS,
                     "inputAudioTranscription": {},
                     "outputAudioTranscription": {},
@@ -1383,20 +2049,98 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                     "workspace_id": state.workspace_id,
                     "workspace_name": state.workspace_name,
                     "consent": CONSENT_LINE,
+                    "auto_greet": auto_greet,
                 }
             )
 
+            gemini_send_lock = asyncio.Lock()
+            browser_send_lock = asyncio.Lock()
+
+            async def send_gemini(payload: dict[str, Any]) -> None:
+                async with gemini_send_lock:
+                    await gemini_ws.send(json.dumps(payload))
+
+            async def send_browser(payload: dict[str, Any]) -> None:
+                async with browser_send_lock:
+                    await websocket.send_json(payload)
+
+            if auto_greet:
+                doc_count = sum(len(p.get("documents") or []) for p in state.projects)
+                connected_google = sum(1 for row in state.google_oauth_toolkits if row.get("connected"))
+                greeting_prompt = (
+                    f"The business owner just opened {state.workspace_name} inside MomoBot Max with live voice active. "
+                    "Speak right now in 2 to 3 warm, crisp, plain-English sentences: naturally include the notice "
+                    f"({CONSENT_LINE}), tell them what is already ready here ({len(state.projects)} project(s), "
+                    f"{doc_count} workspace file(s), {len(state.buffer_drafts)} staged Google Business Profile draft(s) "
+                    f"in Buffer with 0 published, and {connected_google} of {len(state.google_oauth_toolkits)} Google "
+                    "accounts connected so far), and ask which Google account or setup step they want to handle first."
+                )
+                await send_gemini(
+                    {
+                        "clientContent": {
+                            "turns": [{"role": "user", "parts": [{"text": greeting_prompt}]}],
+                            "turnComplete": True,
+                        }
+                    }
+                )
+
+            tool_queue: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue(maxsize=32)
+            tools_eof = asyncio.Event()
+
+            async def tool_worker() -> None:
+                try:
+                    while True:
+                        if tools_eof.is_set() and tool_queue.empty():
+                            return
+                        get_task = asyncio.create_task(tool_queue.get())
+                        eof_task = asyncio.create_task(tools_eof.wait())
+                        done_q, pending_q = await asyncio.wait(
+                            {get_task, eof_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for pt in pending_q:
+                            pt.cancel()
+                        with contextlib.suppress(Exception):
+                            await asyncio.gather(*pending_q, return_exceptions=True)
+                        if get_task not in done_q or get_task.cancelled():
+                            if tool_queue.empty():
+                                return
+                            calls = tool_queue.get_nowait()
+                        else:
+                            calls = get_task.result()
+                        responses = []
+                        for fc in calls:
+                            call_id = fc.get("id")
+                            fname = str(fc.get("name") or "")
+                            fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                            result = await state.run_tool(fname, fargs)
+                            responses.append(
+                                {
+                                    "id": call_id,
+                                    "name": fname,
+                                    "response": result,
+                                    "scheduling": "WHEN_IDLE",
+                                }
+                            )
+                            await send_browser({"type": "tool_event", "name": fname, "args": fargs, "result": result})
+                        await send_browser({"type": "state_update", "state": state.snapshot()})
+                        with contextlib.suppress(websockets.ConnectionClosed):
+                            await send_gemini({"toolResponse": {"functionResponses": responses}})
+                except (WebSocketDisconnect, asyncio.CancelledError):
+                    return
+
             async def browser_to_gemini() -> None:
                 frames = 0
+                last_video_ts = 0.0
                 try:
                     while True:
                         raw_text = await websocket.receive_text()
                         frames += 1
                         if frames > MAX_WS_FRAMES_PER_SESSION:
-                            await websocket.send_json({"type": "error", "message": "Session frame limit reached."})
+                            await send_browser({"type": "error", "message": "Session frame limit reached."})
                             return
                         if len(raw_text.encode("utf-8")) > MAX_WS_TEXT_BYTES:
-                            await websocket.send_json({"type": "error", "message": "Voice payload exceeded size limit."})
+                            await send_browser({"type": "error", "message": "Voice payload exceeded size limit."})
                             continue
                         try:
                             msg = json.loads(raw_text)
@@ -1406,40 +2150,43 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                             continue
                         kind = msg.get("type")
                         if kind == "audio" and isinstance(msg.get("data"), str) and 0 < len(msg["data"]) <= MAX_AUDIO_B64_CHARS:
-                            await gemini_ws.send(
-                                json.dumps(
-                                    {
-                                        "realtimeInput": {
-                                            "audio": {
-                                                "data": msg["data"],
-                                                "mimeType": "audio/pcm;rate=16000",
-                                            }
+                            await send_gemini(
+                                {
+                                    "realtimeInput": {
+                                        "audio": {
+                                            "data": msg["data"],
+                                            "mimeType": "audio/pcm;rate=16000",
                                         }
                                     }
-                                )
+                                }
                             )
                         elif kind == "video" and isinstance(msg.get("data"), str) and 0 < len(msg["data"]) <= MAX_VIDEO_B64_CHARS:
-                            await gemini_ws.send(
-                                json.dumps(
-                                    {
-                                        "realtimeInput": {
-                                            "video": {
-                                                "data": msg["data"],
-                                                "mimeType": "image/jpeg",
-                                            }
+                            now_ts = _now()
+                            if now_ts - last_video_ts < MIN_VIDEO_FRAME_INTERVAL_SECONDS:
+                                continue
+                            last_video_ts = now_ts
+                            await send_gemini(
+                                {
+                                    "realtimeInput": {
+                                        "video": {
+                                            "data": msg["data"],
+                                            "mimeType": "image/jpeg",
                                         }
                                     }
-                                )
+                                }
                             )
                         elif kind == "text" and isinstance(msg.get("text"), str) and msg["text"].strip():
                             clean_txt = msg["text"].strip()[:MAX_TEXT_INPUT_CHARS]
-                            await gemini_ws.send(json.dumps({"realtimeInput": {"text": clean_txt}}))
+                            await send_gemini({"realtimeInput": {"text": clean_txt}})
                         elif kind == "audio_end":
-                            await gemini_ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                            await send_gemini({"realtimeInput": {"audioStreamEnd": True}})
                         elif kind == "refresh_state":
-                            await websocket.send_json({"type": "state_update", "state": state.snapshot()})
+                            state.google_oauth_toolkits = await _fetch_google_oauth_status(user, active_org, storage_user_id)
+                            await send_browser({"type": "state_update", "state": state.snapshot()})
                 except WebSocketDisconnect:
                     return
+
+            t_tools = asyncio.create_task(tool_worker())
 
             async def gemini_to_browser() -> None:
                 try:
@@ -1447,38 +2194,36 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                         data = json.loads(raw)
                         if "toolCall" in data:
                             calls = (data["toolCall"] or {}).get("functionCalls") or []
-                            responses = []
-                            for fc in calls:
-                                call_id = fc.get("id")
-                                fname = str(fc.get("name") or "")
-                                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                                result = await state.run_tool(fname, fargs)
-                                responses.append({"id": call_id, "name": fname, "response": result})
-                                await websocket.send_json({"type": "tool_event", "name": fname, "args": fargs, "result": result})
-                            await websocket.send_json({"type": "state_update", "state": state.snapshot()})
-                            await gemini_ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+                            if calls:
+                                await tool_queue.put(calls)
+                            continue
+                        if "toolCallCancellation" in data:
                             continue
 
                         sc = data.get("serverContent")
                         if not isinstance(sc, dict):
                             continue
                         if sc.get("interrupted") is True:
-                            await websocket.send_json({"type": "interrupted"})
+                            await send_browser({"type": "interrupted"})
                         in_t = sc.get("inputTranscription")
                         if isinstance(in_t, dict) and in_t.get("text"):
-                            await websocket.send_json({"type": "input_transcript", "text": str(in_t["text"])})
+                            await send_browser({"type": "input_transcript", "text": str(in_t["text"])})
                         out_t = sc.get("outputTranscription")
                         if isinstance(out_t, dict) and out_t.get("text"):
-                            await websocket.send_json({"type": "output_transcript", "text": str(out_t["text"])})
+                            await send_browser({"type": "output_transcript", "text": str(out_t["text"])})
                         mt = sc.get("modelTurn") or {}
                         for part in mt.get("parts") or []:
                             idata = (part or {}).get("inlineData") or {}
                             if idata.get("data"):
-                                await websocket.send_json({"type": "audio", "data": str(idata["data"])})
+                                await send_browser({"type": "audio", "data": str(idata["data"])})
                         if sc.get("turnComplete") is True:
-                            await websocket.send_json({"type": "turn_complete"})
+                            await send_browser({"type": "turn_complete"})
                 except websockets.ConnectionClosed:
-                    return
+                    pass
+                finally:
+                    tools_eof.set()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(t_tools, timeout=10.0)
 
             t1 = asyncio.create_task(browser_to_gemini())
             t2 = asyncio.create_task(gemini_to_browser())
@@ -1490,8 +2235,10 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 )
                 for task in pending:
                     task.cancel()
+                if not t_tools.done():
+                    t_tools.cancel()
                 with contextlib.suppress(Exception):
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    await asyncio.gather(*pending, t_tools, return_exceptions=True)
                 for task in done:
                     if not task.cancelled():
                         exc = task.exception()
@@ -1499,10 +2246,10 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                             logger.warning(
                                 "Workspace voice bridge loop ended: org=%s err=%s",
                                 state.workspace_id,
-                                scrub_secret(type(exc).__name__, api_key),
+                                _scrub_all_secrets(type(exc).__name__),
                             )
             finally:
-                for task in (t1, t2):
+                for task in (t1, t2, t_tools):
                     if not task.done():
                         task.cancel()
         with contextlib.suppress(Exception):
@@ -1511,7 +2258,7 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         logger.warning(
             "Workspace voice bridge closed: org=%s err=%s",
             state.workspace_id,
-            scrub_secret(type(exc).__name__, api_key),
+            _scrub_all_secrets(type(exc).__name__),
         )
         with contextlib.suppress(Exception):
             await websocket.send_json({"type": "error", "message": "Live voice connection closed. Click Start to reconnect."})

@@ -14,7 +14,6 @@ const DEPTH_URL = "/momentum/voice/maya-depth.png";
 const IDLE_VIDEO_URL = "/momentum/voice/maya-idle-loop.mp4";
 const VISEME_SPRITE_URL = "/momentum/voice/maya-visemes.webp";
 const IDLE_TRACK_URL = "/momentum/voice/maya-idle-track.json";
-const HALO_BAR_COUNT = 36;
 
 type IdleFaceTrack = {
   videoWidth: number;
@@ -796,44 +795,6 @@ export function MayaLivingAvatar({
         ctx.restore();
       }
 
-      // 2. Signature Momentum 36-bar radial voice-frequency ring (drawn at 60 FPS with zero React churn)
-      const isMini = variantRef.current === "mini";
-      const ringSize = Math.min(cssW, cssH) * (isMini ? 0.92 : 0.94);
-      const rCenterX = cssW * 0.5;
-      const rCenterY = cssH * 0.5;
-      const scaleUnit = ringSize / 240;
-
-      ctx.save();
-      ctx.globalAlpha = talkingNow ? 0.78 : 0.24;
-      ctx.beginPath();
-      ctx.setLineDash([4 * scaleUnit, 7 * scaleUnit]);
-      ctx.arc(rCenterX, rCenterY, 102 * scaleUnit, 0, TAU);
-      ctx.strokeStyle = talkingNow ? "#E27113" : "#3897CC";
-      ctx.lineWidth = (isMini ? 1.4 : 1.1) * scaleUnit;
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      const timePhase = now * 0.008;
-      ctx.lineCap = "round";
-      ctx.lineWidth = (isMini ? 2.2 : 2.0) * scaleUnit;
-      for (let i = 0; i < HALO_BAR_COUNT; i++) {
-        const ang = (i / HALO_BAR_COUNT) * TAU - Math.PI * 0.5;
-        const wave = talkingNow
-          ? 0.32 +
-            0.68 *
-              Math.abs(Math.sin(i * 0.65 + timePhase + energy * 9.0)) *
-              Math.max(0.28, energy)
-          : 0.12;
-        const r1 = 104 * scaleUnit;
-        const r2 = r1 + (isMini ? 7 : 12) * wave * scaleUnit;
-        ctx.beginPath();
-        ctx.moveTo(rCenterX + r1 * Math.cos(ang), rCenterY + r1 * Math.sin(ang));
-        ctx.lineTo(rCenterX + r2 * Math.cos(ang), rCenterY + r2 * Math.sin(ang));
-        ctx.strokeStyle = i % 6 === 0 ? "#E27113" : "#3897CC";
-        ctx.stroke();
-      }
-      ctx.restore();
-
       rafId = window.requestAnimationFrame(renderFrame);
     };
 
@@ -1194,7 +1155,10 @@ export function MayaLivingAvatar({
       data-viseme="SIL"
       data-speaking={isActivelyTalking ? "true" : "false"}
       className={cn(
-        "relative overflow-hidden bg-[#0E1417] select-none",
+        "relative overflow-hidden bg-[#0E1417] select-none transition-shadow duration-200",
+        isActivelyTalking
+          ? "ring-2 ring-[#E27113]/75 ring-inset"
+          : "ring-1 ring-[#3897CC]/30 ring-inset",
         variant === "mini"
           ? "h-full w-full rounded-xl"
           : "aspect-[4/3] w-full rounded-lg",
