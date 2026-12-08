@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 import { describe, expect, it } from "@rstest/core";
 
 import {
@@ -187,5 +190,47 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
     expect(after.primary).toBe(VISEME_INDEX_BY_ID.SIL);
     expect(after.speaking).toBe(false);
     expect(after.level).toBe(0);
+  });
+
+  it("ships upright lighting-matched v3 Maya viseme & optical-flow assets", () => {
+    const voiceDir = path.resolve(
+      process.cwd(),
+      "public/momentum/voice",
+    );
+    const trackPath = path.join(voiceDir, "maya-idle-track.json");
+    const spritePath = path.join(voiceDir, "maya-visemes.webp");
+    const flowPath = path.join(voiceDir, "maya-visemes-flow.png");
+    const idlePath = path.join(voiceDir, "maya-idle-loop.mp4");
+
+    expect(fs.statSync(spritePath).size).toBeGreaterThan(20_000);
+    expect(fs.statSync(flowPath).size).toBeGreaterThan(20_000);
+    expect(fs.statSync(idlePath).size).toBeGreaterThan(100_000);
+
+    const track = JSON.parse(fs.readFileSync(trackPath, "utf-8")) as {
+      version: number;
+      videoWidth: number;
+      videoHeight: number;
+      fps: number;
+      frameCount: number;
+      flowMaxPx: number;
+      patch: { w: number; h: number; cols: number; rows: number };
+      visemes: string[];
+      frames: number[][];
+    };
+    expect(track.version).toBe(3);
+    expect(track.visemes).toEqual([...VISEME_IDS]);
+    expect(track.patch.cols * track.patch.rows).toBe(VISEME_IDS.length);
+    expect(track.flowMaxPx).toBeGreaterThan(0);
+    expect(track.frames.length).toBe(track.frameCount);
+    for (const row of track.frames) {
+      expect(row.length).toBe(7);
+      const angleRad = row[3]!;
+      // Guarantee Maya stays upright (<= 3 deg) so lip-sync patch never distorts on a 16 deg head tilt
+      expect(Math.abs(angleRad)).toBeLessThan(0.055);
+      for (const gain of row.slice(4, 7)) {
+        expect(gain).toBeGreaterThanOrEqual(0.9);
+        expect(gain).toBeLessThanOrEqual(1.1);
+      }
+    }
   });
 });
