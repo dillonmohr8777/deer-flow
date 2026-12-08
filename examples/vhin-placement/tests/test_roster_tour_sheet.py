@@ -219,6 +219,15 @@ def test_tour_sheet_fails_closed_on_contacts_blanks_and_other_workspaces(tmp_pat
         st_louis_row = post(client, "/referrals", st_louis_data).json()
         st_louis_page = client.get(f"/api/vhin/referrals/{st_louis_row['id']}/tour-sheet")
         assert "St. Louis Park, MN" in st_louis_page.text and "St. James" not in st_louis_page.text
+        hyphen_st_data = referral_data(
+            source_ref="synthetic:hyphenst",
+            email="hs@example.test",
+            phone="+1 (813) 555-0191",
+            location="Main-St., Brandon, FL",
+        )
+        hyphen_st_row = post(client, "/referrals", hyphen_st_data).json()
+        hyphen_st_page = client.get(f"/api/vhin/referrals/{hyphen_st_row['id']}/tour-sheet")
+        assert "Brandon, FL" in hyphen_st_page.text and "Main-St." not in hyphen_st_page.text
         assert client.get("/api/vhin/referrals/missing/tour-sheet").status_code == 404
         assert client.get("/api/vhin/referrals/missing/tour-sheet.pdf").status_code == 404
     for config, expected in (({"organization_id": "unrelated"}, 403), ({"user_id": "unlisted"}, 403), ({"principal": False}, 401)):
