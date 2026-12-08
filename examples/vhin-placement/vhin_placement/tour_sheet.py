@@ -22,12 +22,9 @@ UNKNOWN = "To confirm"
 DEFAULT_FOCUS = "Confirm any outstanding care details with the placement advisor before the tour."
 CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|(?:\+?\d[\s().-]*){7,}")
 STREET_SEGMENT = re.compile(
-    r"(?i)(?:\d|#|\bp\.?\s*o\.?\s*box\b|\bbox\b|"
-    r"\b(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|court|ct|circle|cir|"
+    r"(?i)(?:\d|#|\bp\.?\s*o\.?\s*box\b|\bbox\b|^st\.?$|\S+\s+st\b\.?|"
+    r"\b(?:street|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|court|ct|circle|cir|"
     r"way|place|pl|terrace|ter|parkway|pkwy|highway|hwy|trail|trl|apt|apartment|suite|ste|unit|building|bldg|lot|floor)\b\.?)"
-)
-SAINT_LOCALITY = re.compile(
-    r"(?i)^st\.?\s+(?:petersburg|pete(?:\s+beach)?|cloud|augustine(?:\s+beach)?|johns|lucie|clairsville|marys|louis|paul|charles|george|thomas|joseph)$"
 )
 LOCALITY_SEGMENT = re.compile(r"^[A-Za-z][A-Za-z .'/&-]{0,60}$")
 WIDE = ' style="grid-column: 1 / -1;"'
@@ -40,16 +37,12 @@ def shareable(value):
 
 
 def shareable_area(value):
-    """City or region only: keep only clean locality segments (broad street/unit/PO-box rejection with saint-city allowlist)."""
+    """City or region only: keep only clean locality segments (strip street/unit/PO-box segments, keep leading St. cities)."""
     text = " ".join(str(value or "").split())
     if not text or CONTACT.search(text):
         return UNKNOWN
     parts = [part.strip() for part in text.split(",") if part.strip()]
-    safe = [
-        part
-        for part in parts
-        if LOCALITY_SEGMENT.fullmatch(part) and (SAINT_LOCALITY.fullmatch(part) or not STREET_SEGMENT.search(part))
-    ]
+    safe = [part for part in parts if LOCALITY_SEGMENT.fullmatch(part) and not STREET_SEGMENT.search(part)]
     return shareable(", ".join(safe))
 
 
