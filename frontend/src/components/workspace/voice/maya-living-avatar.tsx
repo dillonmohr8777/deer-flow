@@ -11,15 +11,18 @@ import { cn } from "@/lib/utils";
 
 const PORTRAIT_URL = "/momentum/voice/maya-account-manager.webp";
 const DEPTH_URL = "/momentum/voice/maya-depth.png";
-const IDLE_VIDEO_URL = "/momentum/voice/maya-idle-loop.mp4";
-const VISEME_SPRITE_URL = "/momentum/voice/maya-visemes.webp";
-const IDLE_TRACK_URL = "/momentum/voice/maya-idle-track.json";
+const IDLE_VIDEO_URL = "/momentum/voice/maya-idle-loop.mp4?v=3";
+const VISEME_SPRITE_URL = "/momentum/voice/maya-visemes.webp?v=3";
+const VISEME_FLOW_URL = "/momentum/voice/maya-visemes-flow.png?v=3";
+const IDLE_TRACK_URL = "/momentum/voice/maya-idle-track.json?v=3";
 
 type IdleFaceTrack = {
+  version?: number;
   videoWidth: number;
   videoHeight: number;
   fps: number;
   frameCount: number;
+  flowMaxPx?: number;
   patch: {
     w: number;
     h: number;
@@ -30,11 +33,12 @@ type IdleFaceTrack = {
     drawW: number;
     drawH: number;
   };
-  frames: [number, number, number, number][];
+  frames: number[][];
 };
 
 type LipSyncAssets = {
   sprite: HTMLImageElement;
+  flow: HTMLImageElement | null;
   track: IdleFaceTrack;
 };
 
@@ -43,18 +47,100 @@ let cachedLipSyncAssetsPromise: Promise<LipSyncAssets> | null = null;
 function loadLipSyncAssets(): Promise<LipSyncAssets> {
   cachedLipSyncAssetsPromise ??= Promise.all([
     loadImage(VISEME_SPRITE_URL),
+    loadImage(VISEME_FLOW_URL).catch(() => null),
     fetch(IDLE_TRACK_URL).then((res) => {
       if (!res.ok) throw new Error(`Failed loading ${IDLE_TRACK_URL}`);
       return res.json() as Promise<IdleFaceTrack>;
     }),
   ])
-    .then(([sprite, track]) => ({ sprite, track }))
+    .then(([sprite, flow, track]) => ({ sprite, flow, track }))
     .catch((err) => {
       cachedLipSyncAssetsPromise = null;
       throw err;
     });
   return cachedLipSyncAssetsPromise;
 }
+
+const LIP_FLOW_VERTEX = `
+  precision highp float;
+  attribute vec2 aQuad;
+  uniform vec2 uStageSize;
+  uniform vec2 uOrigin;
+  uniform float uCoverScale;
+  uniform vec2 uPivot;
+  uniform float uFaceScale;
+  uniform float uFaceAngle;
+  uniform vec2 uOffset;
+  uniform vec2 uDrawSize;
+  varying vec2 vLocalUV;
+  void main() {
+    vec2 local = (uOffset + aQuad * uDrawSize) * uFaceScale;
+    float c = cos(uFaceAngle);
+    float s = sin(uFaceAngle);
+    vec2 rotated = vec2(c * local.x - s * local.y, s * local.x + c * local.y);
+    vec2 vid = uPivot + rotated;
+    vec2 css = uOrigin + vid * uCoverScale;
+    vec2 ndc = vec2(
+      (css.x / max(1.0, uStageSize.x)) * 2.0 - 1.0,
+      1.0 - (css.y / max(1.0, uStageSize.y)) * 2.0
+    );
+    vLocalUV = aQuad;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+  }
+`;
+
+const LIP_FLOW_FRAGMENT = `
+  precision highp float;
+  uniform sampler2D uSprite;
+  uniform sampler2D uFlow;
+  uniform float uHasFlow;
+  uniform vec2 uGrid;
+  uniform vec2 uPatchSize;
+  uniform float uFlowMaxPx;
+  uniform vec2 uPrimaryCell;
+  uniform vec2 uSecondaryCell;
+  uniform float uBlend;
+  uniform float uOverlayAlpha;
+  uniform vec3 uColorGain;
+  varying vec2 vLocalUV;
+
+  vec2 cellToAtlas(vec2 localUV, vec2 cell) {
+    vec2 pad = 0.5 / max(vec2(1.0), uPatchSize);
+    vec2 safe = clamp(localUV, pad, 1.0 - pad);
+    return (cell + safe) / uGrid;
+  }
+
+  vec2 sampleFlowUV(vec2 localUV, vec2 cell) {
+    vec2 enc = texture2D(uFlow, cellToAtlas(localUV, cell)).rg;
+    vec2 px = ((enc * 255.0 - 128.0) / 127.0) * uFlowMaxPx;
+    return px / max(vec2(1.0), uPatchSize);
+  }
+
+  void main() {
+    vec4 baseSample = texture2D(uSprite, cellToAtlas(vLocalUV, uPrimaryCell));
+    vec3 rgb = baseSample.rgb;
+    float envAlpha = baseSample.a;
+
+    if (uBlend > 0.015) {
+      float t = smoothstep(0.0, 1.0, uBlend);
+      if (uHasFlow > 0.5) {
+        vec2 fP = sampleFlowUV(vLocalUV, uPrimaryCell);
+        vec2 fS = sampleFlowUV(vLocalUV, uSecondaryCell);
+        vec2 d = fS - fP;
+        vec3 cP = texture2D(uSprite, cellToAtlas(vLocalUV - uBlend * d, uPrimaryCell)).rgb;
+        vec3 cS = texture2D(uSprite, cellToAtlas(vLocalUV + (1.0 - uBlend) * d, uSecondaryCell)).rgb;
+        rgb = mix(cP, cS, t);
+      } else {
+        vec3 cS = texture2D(uSprite, cellToAtlas(vLocalUV, uSecondaryCell)).rgb;
+        rgb = mix(baseSample.rgb, cS, t);
+      }
+    }
+
+    rgb = clamp(rgb * uColorGain, 0.0, 1.0);
+    float a = envAlpha * uOverlayAlpha;
+    gl_FragColor = vec4(rgb * a, a);
+  }
+`;
 
 const COLS = 96;
 const ROWS = 72;
@@ -466,11 +552,12 @@ export type MayaLivingAvatarProps = {
 /**
  * Always-on, living, breathing photorealistic human Account Manager (Maya).
  *
- * Plays Maya's real HD breathing/blinking video (`maya-idle-loop.mp4`) and
- * composites word-for-word MuseTalk 1.5 neural viseme mouth patches at 60 FPS
- * locked directly to the live Web Audio playback clock (`LipSyncDriver`) with
- * sub-frame ECC head tracking and zero React re-render lag. Falls back cleanly
- * to the 3D depth WebGL mesh / portrait when video is unavailable.
+ * Plays Maya's upright HD breathing/blinking video (`maya-idle-loop.mp4`) and
+ * composites Google AI Studio photorealistic 15-viseme mouth patches at 60 FPS
+ * with a GPU optical-flow morph shader and per-frame lighting normalization
+ * locked directly to the live Web Audio playback clock (`LipSyncDriver`).
+ * Falls back cleanly to a 2D canvas compositor or the 3D depth WebGL mesh /
+ * portrait when WebGL or video is unavailable.
  */
 export function MayaLivingAvatar({
   speaking,
@@ -527,20 +614,192 @@ export function MayaLivingAvatar({
     }
   }, [videoFailed]);
 
-  // 60 FPS zero-lag MuseTalk viseme + radial voice-halo compositor over live Maya video
+  // 60 FPS GPU optical-flow morph + lighting-matched viseme compositor (2D fallback)
   useEffect(() => {
     if (videoFailed || typeof window === "undefined") return;
     const stageEl = stageRef.current;
     const overlayCanvas = lipCanvasRef.current;
     if (!stageEl || !overlayCanvas) return;
 
-    let ctx: CanvasRenderingContext2D | null = null;
+    type GlLipRenderer = {
+      gl: WebGLRenderingContext;
+      program: WebGLProgram;
+      locations: Record<string, WebGLUniformLocation | null>;
+      quadAttr: number;
+      quadBuf: WebGLBuffer;
+      spriteTex: WebGLTexture | null;
+      flowTex: WebGLTexture | null;
+      hasFlow: boolean;
+      contextLost: boolean;
+    };
+
+    let glRenderer: GlLipRenderer | null = null;
+    let ctx2d: CanvasRenderingContext2D | null = null;
+
+    const initGlResources = (
+      gl: WebGLRenderingContext,
+    ): Omit<GlLipRenderer, "spriteTex" | "flowTex" | "hasFlow" | "contextLost"> | null => {
+      const compiled = compileProgram(gl, LIP_FLOW_VERTEX, LIP_FLOW_FRAGMENT, [
+        "uStageSize",
+        "uOrigin",
+        "uCoverScale",
+        "uPivot",
+        "uFaceScale",
+        "uFaceAngle",
+        "uOffset",
+        "uDrawSize",
+        "uSprite",
+        "uFlow",
+        "uHasFlow",
+        "uGrid",
+        "uPatchSize",
+        "uFlowMaxPx",
+        "uPrimaryCell",
+        "uSecondaryCell",
+        "uBlend",
+        "uOverlayAlpha",
+        "uColorGain",
+      ]);
+      const quadBuf = gl.createBuffer();
+      const quadAttr = gl.getAttribLocation(compiled.program, "aQuad");
+      if (!quadBuf || quadAttr < 0) {
+        gl.deleteProgram(compiled.program);
+        if (quadBuf) gl.deleteBuffer(quadBuf);
+        return null;
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 1]),
+        gl.STATIC_DRAW,
+      );
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+      return {
+        gl,
+        program: compiled.program,
+        locations: compiled.locations,
+        quadAttr,
+        quadBuf,
+      };
+    };
+
     try {
-      ctx = overlayCanvas.getContext("2d");
+      const gl = overlayCanvas.getContext("webgl", {
+        alpha: true,
+        premultipliedAlpha: true,
+        antialias: true,
+        depth: false,
+        powerPreference: "low-power",
+      });
+      if (gl) {
+        const core = initGlResources(gl);
+        if (core) {
+          glRenderer = {
+            ...core,
+            spriteTex: null,
+            flowTex: null,
+            hasFlow: false,
+            contextLost: false,
+          };
+        }
+      }
     } catch {
-      ctx = null;
+      glRenderer = null;
     }
-    if (!ctx) return;
+
+    if (!glRenderer) {
+      try {
+        ctx2d = overlayCanvas.getContext("2d");
+      } catch {
+        ctx2d = null;
+      }
+    }
+    if (!glRenderer && !ctx2d) return;
+
+    const uploadGlTexture = (
+      gl: WebGLRenderingContext,
+      unit: number,
+      img: HTMLImageElement,
+      format: number,
+    ): WebGLTexture | null => {
+      const tex = gl.createTexture();
+      if (!tex) return null;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, format, gl.UNSIGNED_BYTE, img);
+      return tex;
+    };
+
+    const uploadDummyFlowTex = (gl: WebGLRenderingContext): WebGLTexture | null => {
+      const tex = gl.createTexture();
+      if (!tex) return null;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGB,
+        1,
+        1,
+        0,
+        gl.RGB,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array([128, 128, 128]),
+      );
+      return tex;
+    };
+
+    const onContextLost = (ev: Event) => {
+      ev.preventDefault();
+      if (glRenderer) {
+        glRenderer.contextLost = true;
+        glRenderer.spriteTex = null;
+        glRenderer.flowTex = null;
+        glRenderer.hasFlow = false;
+      }
+    };
+    const onContextRestored = () => {
+      if (!glRenderer) return;
+      try {
+        const core = initGlResources(glRenderer.gl);
+        if (!core) return;
+        glRenderer.program = core.program;
+        glRenderer.locations = core.locations;
+        glRenderer.quadAttr = core.quadAttr;
+        glRenderer.quadBuf = core.quadBuf;
+        glRenderer.contextLost = false;
+        if (assets) {
+          glRenderer.spriteTex = uploadGlTexture(
+            glRenderer.gl,
+            0,
+            assets.sprite,
+            glRenderer.gl.RGBA,
+          );
+          glRenderer.flowTex = assets.flow
+            ? uploadGlTexture(glRenderer.gl, 1, assets.flow, glRenderer.gl.RGB)
+            : uploadDummyFlowTex(glRenderer.gl);
+          glRenderer.hasFlow = Boolean(assets.flow && glRenderer.flowTex);
+        }
+      } catch {
+        glRenderer.contextLost = true;
+      }
+    };
+    if (glRenderer) {
+      overlayCanvas.addEventListener("webglcontextlost", onContextLost);
+      overlayCanvas.addEventListener("webglcontextrestored", onContextRestored);
+    }
 
     let cancelled = false;
     let rafId = 0;
@@ -603,11 +862,29 @@ export function MayaLivingAvatar({
       .then((loaded) => {
         if (cancelled) return;
         assets = loaded;
-        scratch = document.createElement("canvas");
-        scratch.width = loaded.track.patch.w;
-        scratch.height = loaded.track.patch.h;
-        scratchCtx = scratch.getContext("2d");
-        stageEl.dataset.lipsyncMode = "musetalk-viseme";
+        if (glRenderer && !glRenderer.contextLost) {
+          glRenderer.spriteTex = uploadGlTexture(
+            glRenderer.gl,
+            0,
+            loaded.sprite,
+            glRenderer.gl.RGBA,
+          );
+          glRenderer.flowTex = loaded.flow
+            ? uploadGlTexture(glRenderer.gl, 1, loaded.flow, glRenderer.gl.RGB)
+            : uploadDummyFlowTex(glRenderer.gl);
+          glRenderer.hasFlow = Boolean(loaded.flow && glRenderer.flowTex);
+          stageEl.dataset.lipsyncMode = "studio-flow-viseme";
+          stageEl.dataset.lipsyncRenderer = glRenderer.hasFlow
+            ? "webgl-flow"
+            : "webgl-blend";
+        } else {
+          scratch = document.createElement("canvas");
+          scratch.width = loaded.track.patch.w;
+          scratch.height = loaded.track.patch.h;
+          scratchCtx = scratch.getContext("2d");
+          stageEl.dataset.lipsyncMode = "studio-flow-viseme";
+          stageEl.dataset.lipsyncRenderer = "canvas-2d";
+        }
       })
       .catch(() => {
         if (!cancelled) {
@@ -626,7 +903,7 @@ export function MayaLivingAvatar({
     ];
 
     const renderFrame = (now: number) => {
-      if (cancelled || !ctx) return;
+      if (cancelled) return;
       const dt =
         lastNow === null ? 0.016 : clamp((now - lastNow) / 1000, 0.004, 0.08);
       lastNow = now;
@@ -641,8 +918,14 @@ export function MayaLivingAvatar({
 
       // Always clear unconditionally at the top of each frame so a video stall
       // or readyState drop never leaves a frozen mouth patch painted on screen.
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cssW, cssH);
+      if (glRenderer && !glRenderer.contextLost) {
+        const { gl } = glRenderer;
+        gl.viewport(0, 0, overlayCanvas.width, overlayCanvas.height);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      } else if (ctx2d) {
+        ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx2d.clearRect(0, 0, cssW, cssH);
+      }
 
       const driver = lipSyncDriverRef.current;
       const audioTime = getAudioTimeRef.current?.() ?? null;
@@ -676,7 +959,8 @@ export function MayaLivingAvatar({
         energy = talkingNow ? Math.max(lvl, 0.25) : 0;
         const alphaTarget = talkingNow ? 1 : 0;
         fallbackOverlay +=
-          (alphaTarget - fallbackOverlay) * (1 - Math.exp(-dt * (talkingNow ? 22 : 5)));
+          (alphaTarget - fallbackOverlay) *
+          (1 - Math.exp(-dt * (talkingNow ? 22 : 5)));
         overlayAlpha = fallbackOverlay;
         if (talkingNow) {
           fallbackPhase += dt * (7.5 + energy * 4.5);
@@ -703,19 +987,18 @@ export function MayaLivingAvatar({
         stageEl.dataset.speaking = speakingAttr;
       }
 
-      // 1. Composite tracked MuseTalk 1.5 mouth/jaw patch directly onto Maya's live video
+      // Composite tracked Google AI Studio mouth/jaw patch directly onto Maya's live video
       const idleEl = idleVideoRef.current;
       if (
         assets &&
-        scratch &&
-        scratchCtx &&
         overlayAlpha > 0.005 &&
         idleEl &&
         idleEl.readyState >= 2 &&
         assets.track.frames.length > 0
       ) {
         const { sprite, track } = assets;
-        const { w: pw, h: ph, cols, offsetX, offsetY, drawW, drawH } = track.patch;
+        const { w: pw, h: ph, cols, rows, offsetX, offsetY, drawW, drawH } =
+          track.patch;
         const fCount = track.frames.length;
         const mediaTime =
           presentedMediaTime !== null && Number.isFinite(presentedMediaTime)
@@ -730,10 +1013,25 @@ export function MayaLivingAvatar({
         const frac = fWrapped - f0;
         const t0 = track.frames[f0]!;
         const t1 = track.frames[f1]!;
-        const cx = t0[0] + (t1[0] - t0[0]) * frac;
-        const cy = t0[1] + (t1[1] - t0[1]) * frac;
-        const faceScale = t0[2] + (t1[2] - t0[2]) * frac;
-        const faceAngle = t0[3] + (t1[3] - t0[3]) * frac;
+        const cx = (t0[0] ?? 0) + ((t1[0] ?? 0) - (t0[0] ?? 0)) * frac;
+        const cy = (t0[1] ?? 0) + ((t1[1] ?? 0) - (t0[1] ?? 0)) * frac;
+        const faceScale = (t0[2] ?? 1) + ((t1[2] ?? 1) - (t0[2] ?? 1)) * frac;
+        const faceAngle = (t0[3] ?? 0) + ((t1[3] ?? 0) - (t0[3] ?? 0)) * frac;
+        const rGain = clamp(
+          (t0[4] ?? 1) + ((t1[4] ?? 1) - (t0[4] ?? 1)) * frac,
+          0.9,
+          1.1,
+        );
+        const gGain = clamp(
+          (t0[5] ?? 1) + ((t1[5] ?? 1) - (t0[5] ?? 1)) * frac,
+          0.9,
+          1.1,
+        );
+        const bGain = clamp(
+          (t0[6] ?? 1) + ((t1[6] ?? 1) - (t0[6] ?? 1)) * frac,
+          0.9,
+          1.1,
+        );
 
         // Exact CSS `object-cover object-top` projection from 1280x720 video -> stage box
         const coverScale = Math.max(
@@ -743,32 +1041,55 @@ export function MayaLivingAvatar({
         const originX = (cssW - track.videoWidth * coverScale) * 0.5;
         const originY = 0;
 
-        // Zero-alpha-dip linear RGB morph between primary & secondary MuseTalk visemes
         const pCol = primary % cols;
         const pRow = Math.floor(primary / cols);
-        scratchCtx.clearRect(0, 0, pw, ph);
-        scratchCtx.globalCompositeOperation = "source-over";
-        scratchCtx.globalAlpha = 1;
-        scratchCtx.drawImage(
-          sprite,
-          pCol * pw,
-          pRow * ph,
-          pw,
-          ph,
-          0,
-          0,
-          pw,
-          ph,
-        );
-        if (blend > 0.015 && secondary !== primary) {
-          const sCol = secondary % cols;
-          const sRow = Math.floor(secondary / cols);
-          scratchCtx.globalCompositeOperation = "source-atop";
-          scratchCtx.globalAlpha = blend;
+        const sCol = secondary % cols;
+        const sRow = Math.floor(secondary / cols);
+        const activeBlend = secondary !== primary ? clamp(blend, 0, 1) : 0;
+
+        if (glRenderer && !glRenderer.contextLost && glRenderer.spriteTex) {
+          const { gl, program, locations, quadAttr, quadBuf, spriteTex, flowTex, hasFlow } =
+            glRenderer;
+          gl.useProgram(program);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, spriteTex);
+          gl.uniform1i(locations.uSprite ?? null, 0);
+          if (flowTex) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, flowTex);
+            gl.uniform1i(locations.uFlow ?? null, 1);
+          }
+          gl.uniform1f(locations.uHasFlow ?? null, hasFlow ? 1.0 : 0.0);
+          gl.uniform2f(locations.uStageSize ?? null, cssW, cssH);
+          gl.uniform2f(locations.uOrigin ?? null, originX, originY);
+          gl.uniform1f(locations.uCoverScale ?? null, coverScale);
+          gl.uniform2f(locations.uPivot ?? null, cx, cy);
+          gl.uniform1f(locations.uFaceScale ?? null, faceScale);
+          gl.uniform1f(locations.uFaceAngle ?? null, faceAngle);
+          gl.uniform2f(locations.uOffset ?? null, offsetX, offsetY);
+          gl.uniform2f(locations.uDrawSize ?? null, drawW, drawH);
+          gl.uniform2f(locations.uGrid ?? null, cols, rows);
+          gl.uniform2f(locations.uPatchSize ?? null, pw, ph);
+          gl.uniform1f(locations.uFlowMaxPx ?? null, track.flowMaxPx ?? 14.0);
+          gl.uniform2f(locations.uPrimaryCell ?? null, pCol, pRow);
+          gl.uniform2f(locations.uSecondaryCell ?? null, sCol, sRow);
+          gl.uniform1f(locations.uBlend ?? null, activeBlend);
+          gl.uniform1f(locations.uOverlayAlpha ?? null, overlayAlpha);
+          gl.uniform3f(locations.uColorGain ?? null, rGain, gGain, bGain);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+          gl.enableVertexAttribArray(quadAttr);
+          gl.vertexAttribPointer(quadAttr, 2, gl.FLOAT, false, 0, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+          gl.disableVertexAttribArray(quadAttr);
+        } else if (ctx2d && scratch && scratchCtx) {
+          scratchCtx.clearRect(0, 0, pw, ph);
+          scratchCtx.globalCompositeOperation = "source-over";
+          scratchCtx.globalAlpha = 1;
           scratchCtx.drawImage(
             sprite,
-            sCol * pw,
-            sRow * ph,
+            pCol * pw,
+            pRow * ph,
             pw,
             ph,
             0,
@@ -776,23 +1097,38 @@ export function MayaLivingAvatar({
             pw,
             ph,
           );
-          scratchCtx.globalCompositeOperation = "source-over";
-          scratchCtx.globalAlpha = 1;
-        }
+          if (activeBlend > 0.015) {
+            scratchCtx.globalCompositeOperation = "source-atop";
+            scratchCtx.globalAlpha = activeBlend;
+            scratchCtx.drawImage(
+              sprite,
+              sCol * pw,
+              sRow * ph,
+              pw,
+              ph,
+              0,
+              0,
+              pw,
+              ph,
+            );
+            scratchCtx.globalCompositeOperation = "source-over";
+            scratchCtx.globalAlpha = 1;
+          }
 
-        ctx.save();
-        ctx.globalAlpha = overlayAlpha;
-        ctx.translate(originX + cx * coverScale, originY + cy * coverScale);
-        ctx.rotate(faceAngle);
-        const s = coverScale * faceScale;
-        ctx.drawImage(
-          scratch,
-          offsetX * s,
-          offsetY * s,
-          drawW * s,
-          drawH * s,
-        );
-        ctx.restore();
+          ctx2d.save();
+          ctx2d.globalAlpha = overlayAlpha;
+          ctx2d.translate(originX + cx * coverScale, originY + cy * coverScale);
+          ctx2d.rotate(faceAngle);
+          const s = coverScale * faceScale;
+          ctx2d.drawImage(
+            scratch,
+            offsetX * s,
+            offsetY * s,
+            drawW * s,
+            drawH * s,
+          );
+          ctx2d.restore();
+        }
       }
 
       rafId = window.requestAnimationFrame(renderFrame);
@@ -806,7 +1142,28 @@ export function MayaLivingAvatar({
       if (rvfcId !== null && idleElForRvfc?.cancelVideoFrameCallback) {
         idleElForRvfc.cancelVideoFrameCallback(rvfcId);
       }
-      ctx?.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      if (glRenderer) {
+        overlayCanvas.removeEventListener("webglcontextlost", onContextLost);
+        overlayCanvas.removeEventListener(
+          "webglcontextrestored",
+          onContextRestored,
+        );
+        try {
+          const { gl, program, quadBuf, spriteTex, flowTex } = glRenderer;
+          if (!glRenderer.contextLost) {
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            if (spriteTex) gl.deleteTexture(spriteTex);
+            if (flowTex) gl.deleteTexture(flowTex);
+            gl.deleteBuffer(quadBuf);
+            gl.deleteProgram(program);
+          }
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+        } catch {
+          // Ignore teardown errors on already-lost contexts.
+        }
+      } else if (ctx2d) {
+        ctx2d.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      }
       resizeObserver?.disconnect();
     };
   }, [videoFailed]);
@@ -1151,7 +1508,7 @@ export function MayaLivingAvatar({
       ref={stageRef}
       data-testid="maya-living-avatar"
       data-render-mode={videoFailed ? renderMode : "video"}
-      data-lipsync-mode={videoFailed ? "fallback" : "musetalk-viseme"}
+      data-lipsync-mode={videoFailed ? "fallback" : "studio-flow-viseme"}
       data-viseme="SIL"
       data-speaking={isActivelyTalking ? "true" : "false"}
       className={cn(

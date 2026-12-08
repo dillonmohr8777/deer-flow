@@ -31,7 +31,7 @@ const VISION_MAX_WIDTH = 768;
  * Live Video & Voice Agent stage rendered inside MomoBot Max workspace chat.
  *
  * Features Maya (an always-on, living, breathing human Account Manager with
- * zero-lag MuseTalk-1.5 lip sync) plus optional live camera or screen sharing
+ * zero-lag Google AI Studio optical-flow lip sync) plus optional live camera or screen sharing
  * (1 FPS JPEG vision frames streamed to Gemini 4 Live Proactive Video while
  * active, never recorded).
  */
