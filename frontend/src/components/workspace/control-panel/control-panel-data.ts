@@ -139,7 +139,8 @@ export function buildGuidedIntakePrompt({
   selectedAssets: readonly OwnerAssetId[];
   sprintId: OwnerSprintId;
 }): string {
-  const business = workspaceName?.trim() || "my business";
+  const trimmedName = workspaceName?.trim();
+  const business = trimmedName && trimmedName.length > 0 ? trimmedName : "my business";
   const assetLabels = OWNER_INTAKE_ASSETS.filter((a) =>
     selectedAssets.includes(a.id),
   ).map((a) => a.label);
@@ -418,6 +419,7 @@ export function buildChatPromptHref({
 
 const ONE_TIME_DRAFT_KEY_RE = /^[a-z0-9-]{8,64}$/;
 const ONE_TIME_DRAFT_PREFIX = "momobot.control-panel.draft.";
+const ONE_TIME_DRAFT_TTL_MS = 5 * 60_000;
 
 export function saveOneTimeDraftPrompt(prompt: string): string | undefined {
   const bounded = prompt.trim().slice(0, MAX_PREFILL_PROMPT_CHARS);
@@ -433,7 +435,11 @@ export function saveOneTimeDraftPrompt(prompt: string): string | undefined {
     if (typeof window === "undefined" || !window.sessionStorage) {
       return undefined;
     }
-    window.sessionStorage.setItem(`${ONE_TIME_DRAFT_PREFIX}${key}`, bounded);
+    const payload = JSON.stringify({
+      prompt: bounded,
+      exp: Date.now() + ONE_TIME_DRAFT_TTL_MS,
+    });
+    window.sessionStorage.setItem(`${ONE_TIME_DRAFT_PREFIX}${key}`, payload);
     return key;
   } catch {
     return undefined;
@@ -453,6 +459,22 @@ export function consumeOneTimeDraftPrompt(
     }
     const raw = window.sessionStorage.getItem(storageKey);
     window.sessionStorage.removeItem(storageKey);
+    if (!raw) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { prompt?: unknown; exp?: unknown };
+      if (parsed && typeof parsed === "object" && "prompt" in parsed) {
+        if (typeof parsed.exp === "number" && Date.now() > parsed.exp) {
+          return undefined;
+        }
+        return typeof parsed.prompt === "string"
+          ? parsePrefillPrompt(parsed.prompt)
+          : undefined;
+      }
+    } catch {
+      // Legacy plain-string draft fallback.
+    }
     return parsePrefillPrompt(raw);
   } catch {
     return undefined;

@@ -138,6 +138,7 @@ type PublishingStatusPayload = {
     | "direct_and_buffer"
     | "direct_only"
     | "direct_dry_run"
+    | "direct_unavailable"
     | "buffer_drafts_ready"
     | "not_connected";
   gbp_owner_summary?: string;
@@ -559,7 +560,7 @@ export function ControlPanelBody() {
           pub.buffer.workspace_bound &&
           boundIds.size > 0
             ? pub.buffer.channels.filter((ch) => {
-                if (!boundIds.has(ch.id)) {
+                if (!boundIds.has(ch.id) || ch.is_queue_paused) {
                   return false;
                 }
                 const svc = (ch.service || "")
@@ -575,26 +576,32 @@ export function ControlPanelBody() {
               })
             : [];
         const hasBufferGbp =
-          pub.gbp_effective_mode === "not_connected"
+          pub.gbp_effective_mode === "not_connected" ||
+          pub.gbp_effective_mode === "direct_unavailable"
             ? false
             : pub.gbp_effective_mode === "buffer_drafts_ready" ||
+              pub.gbp_effective_mode === "direct_and_buffer" ||
               bufferGbpChannels.length > 0;
+        const bufferGbpNames = bufferGbpChannels
+          .map((ch) => ch.display_name || ch.name)
+          .join(", ");
+        const ownerSummary = pub.gbp_owner_summary?.trim();
+        const resolvedOwnerSummary =
+          ownerSummary && ownerSummary.length > 0 ? ownerSummary : undefined;
+        const buildBufferGbpConnection = (fallbackDetail: string) => ({
+          ...conn,
+          status: "connected" as const,
+          statusLabel: pub.buffer.dry_run
+            ? "Connected via Buffer (Dry run)"
+            : "Connected via Buffer (Drafts ready)",
+          tone: "active" as const,
+          detail: resolvedOwnerSummary ?? fallbackDetail,
+        });
         if (!g.configured) {
           if (hasBufferGbp) {
-            const names = bufferGbpChannels
-              .map((ch) => ch.display_name || ch.name)
-              .join(", ");
-            return {
-              ...conn,
-              status: "connected" as const,
-              statusLabel: pub.buffer.dry_run
-                ? "Connected via Buffer (Dry run)"
-                : "Connected via Buffer (Drafts ready)",
-              tone: "active" as const,
-              detail:
-                pub.gbp_owner_summary?.trim() ||
-                `Google Business Profile${names ? ` (${names})` : ""} is connected through Buffer for approval-gated drafts. Direct Google OAuth is optional and only needed later for live review replies and insights.`,
-            };
+            return buildBufferGbpConnection(
+              `Google Business Profile${bufferGbpNames ? ` (${bufferGbpNames})` : ""} is connected through Buffer for approval-gated drafts. Direct Google OAuth is optional and only needed later for live review replies and insights.`,
+            );
           }
           return {
             ...conn,
@@ -602,31 +609,32 @@ export function ControlPanelBody() {
             statusLabel: "Not configured",
             tone: "idle" as const,
             detail:
+              resolvedOwnerSummary ??
               "Authorize GBP OAuth credentials (business.manage) or connect a Google Business Profile channel in Buffer to enable approval-gated updates.",
           };
         }
         if (!g.reachable) {
+          if (hasBufferGbp) {
+            return buildBufferGbpConnection(
+              `Google Business Profile${bufferGbpNames ? ` (${bufferGbpNames})` : ""} is connected through Buffer. Direct Google OAuth is currently unreachable.`,
+            );
+          }
           return {
             ...conn,
             status: "not_connected" as const,
             statusLabel: "Unavailable",
             tone: "danger" as const,
-            detail: g.error ?? "Unable to reach Google Business Profile API right now.",
+            detail:
+              g.error ??
+              resolvedOwnerSummary ??
+              "Unable to reach Google Business Profile API right now.",
           };
         }
         if (!g.workspace_bound) {
           if (hasBufferGbp) {
-            return {
-              ...conn,
-              status: "connected" as const,
-              statusLabel: pub.buffer.dry_run
-                ? "Connected via Buffer (Dry run)"
-                : "Connected via Buffer (Drafts ready)",
-              tone: "active" as const,
-              detail:
-                pub.gbp_owner_summary?.trim() ||
-                "Google Business Profile posting is connected through Buffer. Bind a direct Google location later if you also want live review replies and insights.",
-            };
+            return buildBufferGbpConnection(
+              "Google Business Profile posting is connected through Buffer. Bind a direct Google location later if you also want live review replies and insights.",
+            );
           }
           return {
             ...conn,
@@ -637,16 +645,25 @@ export function ControlPanelBody() {
               "Google Business Profile API is authorized. Bind this workspace's location in GBP_WORKSPACE_LOCATIONS.",
           };
         }
+        if (g.dry_run && hasBufferGbp && !pub.buffer.dry_run) {
+          return buildBufferGbpConnection(
+            `Google Business Profile${bufferGbpNames ? ` (${bufferGbpNames})` : ""} is connected through Buffer for approval-gated drafts. Direct Google OAuth is currently in dry-run simulation mode.`,
+          );
+        }
         const locList = g.locations.map((loc) => loc.title).join(", ");
+        const boundDetail =
+          g.locations.length > 0
+            ? `Bound location: ${locList}`
+            : `${g.bound_location_names.length} location(s) bound to this workspace.`;
         return {
           ...conn,
           status: "connected" as const,
           statusLabel: g.dry_run ? "Connected (Dry run)" : "Connected",
           tone: g.dry_run ? ("active" as const) : ("ok" as const),
           detail:
-            g.locations.length > 0
-              ? `Bound location: ${locList}`
-              : `${g.bound_location_names.length} location(s) bound to this workspace.`,
+            hasBufferGbp && resolvedOwnerSummary
+              ? resolvedOwnerSummary
+              : boundDetail,
         };
       }
       return { ...conn, tone: "idle" as const, detail: null as string | null };

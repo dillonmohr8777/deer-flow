@@ -763,8 +763,8 @@ def test_resolve_gbp_effective_status_avoids_buffer_contradiction():
             BufferChannelSummary(
                 id="ch-gbp-1",
                 service="googlebusiness",
-                name="AI Real Philly",
-                display_name="AI Real Philly",
+                name="Example Home Services",
+                display_name="Example Home Services",
             )
         ],
     )
@@ -776,7 +776,7 @@ def test_resolve_gbp_effective_status_avoids_buffer_contradiction():
     )
     mode, summary = _resolve_gbp_effective_status(buffer_gbp, gbp_unconfigured)
     assert mode == "buffer_drafts_ready"
-    assert "AI Real Philly" in summary
+    assert "Example Home Services" in summary
     assert "via Buffer" in summary
 
     gbp_direct = GbpStatusResponse(
@@ -790,12 +790,70 @@ def test_resolve_gbp_effective_status_avoids_buffer_contradiction():
     assert mode_both == "direct_and_buffer"
     assert "directly and through Buffer" in summary_both
 
+    # Direct live + Buffer dry-run must state Buffer is in dry-run simulation mode.
+    buffer_gbp_dry = buffer_gbp.model_copy(update={"dry_run": True})
+    mode_both_dry, summary_both_dry = _resolve_gbp_effective_status(buffer_gbp_dry, gbp_direct)
+    assert mode_both_dry == "direct_and_buffer"
+    assert "dry-run simulation mode" in summary_both_dry
+
+    # Direct bound but unreachable + Buffer GBP live stays buffer_drafts_ready and notes direct unreachability.
+    gbp_unreachable = GbpStatusResponse(
+        configured=True,
+        reachable=False,
+        dry_run=False,
+        workspace_bound=True,
+        bound_location_names=[LOC_ALPHA],
+        error="HTTP 503",
+    )
+    mode_fallback, summary_fallback = _resolve_gbp_effective_status(buffer_gbp, gbp_unreachable)
+    assert mode_fallback == "buffer_drafts_ready"
+    assert "unreachable" in summary_fallback
+
+    # Direct bound but unreachable + no Buffer reports direct_unavailable instead of not_connected.
     buffer_empty = BufferStatusResponse(
         configured=False,
         reachable=False,
         dry_run=True,
         workspace_bound=False,
     )
+    mode_unavail, _ = _resolve_gbp_effective_status(buffer_empty, gbp_unreachable)
+    assert mode_unavail == "direct_unavailable"
+
+    # Paused Buffer GBP queue must not report drafts ready.
+    buffer_paused = buffer_gbp.model_copy(
+        update={
+            "channels": [
+                BufferChannelSummary(
+                    id="ch-gbp-1",
+                    service="googlebusiness",
+                    name="Example Home Services",
+                    display_name="Example Home Services",
+                    is_queue_paused=True,
+                )
+            ]
+        }
+    )
+    mode_paused, summary_paused = _resolve_gbp_effective_status(buffer_paused, gbp_unconfigured)
+    assert mode_paused == "not_connected"
+    assert "paused" in summary_paused
+
+    # Control characters and oversized display names are sanitized and bounded.
+    buffer_noisy = buffer_gbp.model_copy(
+        update={
+            "channels": [
+                BufferChannelSummary(
+                    id="ch-gbp-1",
+                    service="googlebusiness",
+                    name="Example",
+                    display_name="Example\n\x00" + ("X" * 300),
+                )
+            ]
+        }
+    )
+    _, summary_noisy = _resolve_gbp_effective_status(buffer_noisy, gbp_unconfigured)
+    assert "\n" not in summary_noisy and "\x00" not in summary_noisy
+    assert len(summary_noisy) < 350
+
     mode_direct, _ = _resolve_gbp_effective_status(buffer_empty, gbp_direct)
     assert mode_direct == "direct_only"
 

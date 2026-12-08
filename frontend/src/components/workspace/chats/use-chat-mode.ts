@@ -64,6 +64,31 @@ export function useSpecificChatMode() {
   const routePromptKey = inputInitialValue
     ? `${pathname}::${threadIdFromPath}::${inputInitialValue}`
     : undefined;
+  const draftParam = searchParams.get("draft");
+
+  // Strip the one-time ?draft= query param from browser history once consumed
+  // so refresh/back never attempts to replay a stale draft key.
+  useEffect(() => {
+    if (
+      threadIdFromPath !== "new" ||
+      !draftParam ||
+      typeof window === "undefined" ||
+      !window.history?.replaceState
+    ) {
+      return;
+    }
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("draft")) {
+      return;
+    }
+    url.searchParams.delete("draft");
+    const nextSearch = url.searchParams.toString();
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`,
+    );
+  }, [threadIdFromPath, draftParam]);
   const currentValue = promptInputController.textInput.value;
   const handledKeyRef = useRef<string | undefined>(undefined);
   const offeredKeyRef = useRef<string | undefined>(undefined);

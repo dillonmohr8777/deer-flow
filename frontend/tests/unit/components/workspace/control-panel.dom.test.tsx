@@ -666,7 +666,7 @@ describe("Client Control Panel", () => {
             workspace_id: "ws-amp",
             gbp_effective_mode: "buffer_drafts_ready",
             gbp_owner_summary:
-              "Google Business Profile (AI Real Philly) is connected via Buffer for approval-gated drafts.",
+              "Google Business Profile (Example Home Services) is connected via Buffer for approval-gated drafts.",
             browser_control_available: true,
             buffer: {
               configured: true,
@@ -678,8 +678,8 @@ describe("Client Control Panel", () => {
                 {
                   id: "ch-gbp",
                   service: "googlebusiness",
-                  name: "AI Real Philly",
-                  display_name: "AI Real Philly",
+                  name: "Example Home Services",
+                  display_name: "Example Home Services",
                   is_queue_paused: false,
                 },
               ],
@@ -727,6 +727,94 @@ describe("Client Control Panel", () => {
       ).toBeTruthy();
     });
     expect(screen.queryByText("Not configured")).toBeNull();
+  });
+
+  it("still shows GBP as connected via Buffer when direct GBP is configured but unreachable or in dry-run", async () => {
+    for (const gbpState of [
+      {
+        configured: true,
+        reachable: false,
+        dry_run: false,
+        workspace_bound: true,
+        bound_location_names: ["accounts/100001/locations/200002"],
+        locations: [],
+        account_count: 1,
+        error: "Google API returned HTTP 503",
+      },
+      {
+        configured: true,
+        reachable: true,
+        dry_run: true,
+        workspace_bound: true,
+        bound_location_names: ["accounts/100001/locations/200002"],
+        locations: [{ name: "accounts/100001/locations/200002", location_id: "200002", title: "Example Home Services" }],
+        account_count: 1,
+        error: null,
+      },
+    ]) {
+      mockApiFetch.mockImplementation(async (url: string) => {
+        if (url.includes("/api/publishing/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              workspace_id: "ws-amp",
+              gbp_effective_mode: "buffer_drafts_ready",
+              gbp_owner_summary:
+                "Google Business Profile (Example Home Services) is connected via Buffer for approval-gated drafts.",
+              browser_control_available: false,
+              buffer: {
+                configured: true,
+                reachable: true,
+                dry_run: false,
+                workspace_bound: true,
+                bound_channel_ids: ["ch-gbp"],
+                channels: [
+                  {
+                    id: "ch-gbp",
+                    service: "googlebusiness",
+                    name: "Example Home Services",
+                    display_name: "Example Home Services",
+                    is_queue_paused: false,
+                  },
+                ],
+                missing_bound_channel_ids: [],
+                account_channel_count: 1,
+                error: null,
+              },
+              gbp: gbpState,
+            }),
+          };
+        }
+        if (url.includes("/api/client-portal/clients")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], has_more: false }),
+        };
+      });
+
+      const view = renderControlPanel("admin");
+      const reportingTab = screen.getByRole("tab", {
+        name: /Results & Reporting/i,
+      });
+      fireEvent.mouseDown(reportingTab);
+      fireEvent.click(reportingTab);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Connected via Buffer (Drafts ready)"),
+        ).toBeTruthy();
+      });
+      expect(screen.queryByText("Unavailable")).toBeNull();
+      view.unmount();
+    }
   });
 
   it("opens Guided Account Manager intake and passes context via one-time sessionStorage draft without leaking it into the URL", async () => {

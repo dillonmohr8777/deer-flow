@@ -109,6 +109,7 @@ GbpEffectiveMode = Literal[
     "direct_and_buffer",
     "direct_only",
     "direct_dry_run",
+    "direct_unavailable",
     "buffer_drafts_ready",
     "not_connected",
 ]
@@ -128,6 +129,12 @@ def _is_buffer_gbp_channel(channel: BufferChannelSummary) -> bool:
     return service in {"googlebusiness", "googlebusinessprofile", "gbp"}
 
 
+def _sanitize_channel_label(raw: str | None) -> str:
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in (raw or ""))
+    collapsed = " ".join(cleaned.split())
+    return collapsed[:120]
+
+
 def _resolve_gbp_effective_status(
     buffer_state: BufferStatusResponse,
     gbp_state: GbpStatusResponse,
@@ -136,8 +143,9 @@ def _resolve_gbp_effective_status(
     direct_bound = gbp_state.configured and gbp_state.reachable and gbp_state.workspace_bound
     direct_live = direct_bound and not gbp_state.dry_run
     direct_dry_run = direct_bound and gbp_state.dry_run
+    direct_unreachable = gbp_state.configured and gbp_state.workspace_bound and not gbp_state.reachable
     bound_ids = set(buffer_state.bound_channel_ids)
-    buffer_gbp_channels = (
+    all_buffer_gbp_channels = (
         [
             ch
             for ch in buffer_state.channels
@@ -146,9 +154,15 @@ def _resolve_gbp_effective_status(
         if (buffer_state.configured and buffer_state.reachable and buffer_state.workspace_bound and bound_ids)
         else []
     )
+    buffer_gbp_channels = [ch for ch in all_buffer_gbp_channels if not ch.is_queue_paused]
     buffer_ready = len(buffer_gbp_channels) > 0
 
     if direct_live and buffer_ready:
+        if buffer_state.dry_run:
+            return (
+                "direct_and_buffer",
+                "Google Business Profile is connected directly for live posts, reviews, and insights. Buffer is currently in dry-run simulation mode.",
+            )
         return (
             "direct_and_buffer",
             "Google Business Profile is connected directly and through Buffer for approval-gated posts, review replies, and insights.",
@@ -159,21 +173,37 @@ def _resolve_gbp_effective_status(
             "Google Business Profile is connected directly for approval-gated posts, reviews, and insights.",
         )
     if buffer_ready:
-        names = ", ".join(ch.display_name or ch.name for ch in buffer_gbp_channels)
-        mode_note = "dry-run drafts" if buffer_state.dry_run else "approval-gated drafts"
-        extra = (
-            " Direct Google OAuth is currently in dry-run simulation mode."
-            if direct_dry_run
-            else " Direct Google OAuth is optional and only needed later for live review replies and insights."
+        names = ", ".join(
+            label
+            for ch in buffer_gbp_channels
+            if (label := _sanitize_channel_label(ch.display_name or ch.name))
         )
+        name_part = f" ({names})" if names else ""
+        mode_note = "dry-run drafts" if buffer_state.dry_run else "approval-gated drafts"
+        if direct_dry_run:
+            extra = " Direct Google OAuth is currently in dry-run simulation mode."
+        elif direct_unreachable:
+            extra = " Direct Google OAuth is currently unreachable, so posting continues through Buffer."
+        else:
+            extra = " Direct Google OAuth is optional and only needed later for live review replies and insights."
         return (
             "buffer_drafts_ready",
-            f"Google Business Profile ({names}) is connected via Buffer for {mode_note}.{extra}",
+            f"Google Business Profile{name_part} is connected via Buffer for {mode_note}.{extra}",
         )
     if direct_dry_run:
         return (
             "direct_dry_run",
             "Google Business Profile direct connection is bound in dry-run simulation mode. Turn off dry-run when ready for live posts and review replies.",
+        )
+    if direct_unreachable:
+        return (
+            "direct_unavailable",
+            "Google Business Profile direct connection is bound, but the Google API could not be reached. Re-check OAuth credentials or connect a GBP channel in Buffer.",
+        )
+    if all_buffer_gbp_channels:
+        return (
+            "not_connected",
+            "Google Business Profile is linked in Buffer, but its Buffer queue is currently paused. Unpause the queue in Buffer or authorize direct Google Business Profile OAuth.",
         )
     return (
         "not_connected",
