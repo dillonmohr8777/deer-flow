@@ -572,12 +572,26 @@ def test_deferred_cleanup_batch_stop_auth_disabled_and_batch_org_projection(tmp_
         with executor_module._background_tasks_lock:
             executor_module._background_tasks["exec-default-owner"] = res_default
         try:
+            monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
             monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "")
             assert executor_module.get_background_task_result("exec-default-owner") is None
+            # Non-canonical truthy values must stay fail-closed (matches gateway auth_disabled.py == "1").
             monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "true")
+            assert executor_module.get_background_task_result("exec-default-owner") is None
+            monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "yes")
+            assert executor_module.get_background_task_result("exec-default-owner") is None
+            # Production guard must keep DEFAULT_USER_ID fail-closed even when DEER_FLOW_AUTH_DISABLED=1.
+            monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
+            monkeypatch.setenv("DEER_FLOW_ENV", "production")
+            assert executor_module.get_background_task_result("exec-default-owner") is None
+            # Canonical non-production DEER_FLOW_AUTH_DISABLED=1 allows single-tenant DEFAULT_USER_ID.
+            monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
             assert executor_module.get_background_task_result("exec-default-owner") is res_default
         finally:
             monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "")
+            monkeypatch.delenv("DEER_FLOW_ENV", raising=False)
+            monkeypatch.delenv("ENVIRONMENT", raising=False)
             with executor_module._background_tasks_lock:
                 executor_module._background_tasks.pop("exec-default-owner", None)
 

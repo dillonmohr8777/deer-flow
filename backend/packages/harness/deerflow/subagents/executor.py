@@ -1534,11 +1534,7 @@ class SubagentExecutor:
         current_storage = get_storage_context()
         desired_uid = (self.user_id or "").strip() or (current_storage.storage_user_id if current_storage is not None else None)
         desired_org = self.organization_id if self.organization_id is not None else (current_storage.organization_id if current_storage is not None else None)
-        if desired_uid and (
-            current_storage is None
-            or current_storage.storage_user_id != desired_uid
-            or current_storage.organization_id != desired_org
-        ):
+        if desired_uid and (current_storage is None or current_storage.storage_user_id != desired_uid or current_storage.organization_id != desired_org):
             storage_token = set_storage_context(
                 WorkspaceStorageContext(
                     actor_user_id=(current_storage.actor_user_id if current_storage is not None else desired_uid),
@@ -2111,7 +2107,9 @@ def _cancel_owned_execution(execution_id: str) -> None:
 
 
 def _is_auth_disabled() -> bool:
-    return os.environ.get("DEER_FLOW_AUTH_DISABLED", "").strip().lower() in {"1", "true", "yes"}
+    from deerflow.runtime.user_context import is_auth_disabled_env
+
+    return is_auth_disabled_env()
 
 
 def _context_caller_owner() -> str | None:
