@@ -320,7 +320,10 @@ def _open_pinned_outputs_dir(base_root: Path, target_dir: Path) -> int:
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
-                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = next_fd
@@ -385,11 +388,11 @@ def _resolve_pinned_outputs_dir(runtime: Runtime) -> tuple[Path, int] | None:
     if not isinstance(thread_id, str) or not thread_id.strip():
         return None
     paths = get_paths()
-    base_root = paths.base_dir.resolve()
-    raw_expected = paths.sandbox_outputs_dir(thread_id.strip(), user_id=user_id)
     try:
+        base_root = paths.base_dir.resolve()
+        raw_expected = paths.sandbox_outputs_dir(thread_id.strip(), user_id=user_id)
         rel_expected = raw_expected.relative_to(paths.base_dir)
-    except ValueError:
+    except (OSError, ValueError):
         return None
     expected = base_root / rel_expected
 

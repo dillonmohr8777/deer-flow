@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import threading
-import weakref
 from typing import Any
 
 from langchain.chat_models import BaseChatModel
@@ -35,8 +34,17 @@ _ALLOWED_MODEL_OVERRIDE_KEYS: frozenset[str] = frozenset(
 # the main FastAPI event loop and ``SubagentExecutor``'s isolated event loop — causing
 # ``RuntimeError: <asyncio.locks.Event ...> is bound to a different event loop`` whenever
 # a subagent reuses an idle keep-alive socket opened by the main loop.
+# Keyed by ``id(loop)`` inside a locked plain dict rather than ``WeakKeyDictionary`` so
+# non-weakref-able loop implementations (such as uvloop) work safely and GC finalizers
+# never mutate the cache outside ``_LOOP_ASYNC_CLIENT_LOCK``.
 _LOOP_ASYNC_CLIENT_LOCK = threading.Lock()
-_LOOP_ASYNC_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[Any, ...], Any]]" = weakref.WeakKeyDictionary()
+_LOOP_ASYNC_CLIENTS: dict[int, tuple[asyncio.AbstractEventLoop, dict[tuple[Any, ...], Any]]] = {}
+
+
+def _prune_closed_loops_locked() -> None:
+    stale = [lid for lid, (loop_ref, _) in _LOOP_ASYNC_CLIENTS.items() if loop_ref.is_closed()]
+    for lid in stale:
+        _LOOP_ASYNC_CLIENTS.pop(lid, None)
 
 
 def _apply_loop_isolated_async_httpx_client(model_class: type, model_settings_from_config: dict, kwargs: dict) -> None:
@@ -62,19 +70,22 @@ def _apply_loop_isolated_async_httpx_client(model_class: type, model_settings_fr
     timeout = kwargs.get("timeout", kwargs.get("request_timeout", model_settings_from_config.get("timeout", model_settings_from_config.get("request_timeout"))))
     raw_sock_opts = kwargs.get("http_socket_options", model_settings_from_config.get("http_socket_options"))
     socket_options = tuple(tuple(opt) for opt in raw_sock_opts) if raw_sock_opts else ()
+    cache_key = (base_url, timeout, socket_options)
     try:
-        hash(timeout)
-        timeout_key: Any = timeout
+        hash(cache_key)
     except TypeError:
-        # Unhashable httpx.Timeout already bypasses langchain_openai's global lru_cache.
+        # Unhashable httpx.Timeout / options already bypass langchain_openai's global lru_cache.
         return
 
-    cache_key = (base_url, timeout_key, socket_options)
+    loop_id = id(running_loop)
     with _LOOP_ASYNC_CLIENT_LOCK:
-        per_loop = _LOOP_ASYNC_CLIENTS.get(running_loop)
-        if per_loop is None:
-            per_loop = {}
-            _LOOP_ASYNC_CLIENTS[running_loop] = per_loop
+        _prune_closed_loops_locked()
+        entry = _LOOP_ASYNC_CLIENTS.get(loop_id)
+        if entry is None or entry[0] is not running_loop:
+            per_loop: dict[tuple[Any, ...], Any] = {}
+            _LOOP_ASYNC_CLIENTS[loop_id] = (running_loop, per_loop)
+        else:
+            per_loop = entry[1]
         client = per_loop.get(cache_key)
         if client is None or getattr(client, "is_closed", False):
             client = _build_async_httpx_client(base_url, timeout, socket_options)
@@ -91,9 +102,11 @@ async def aclose_loop_async_httpx_clients(loop: asyncio.AbstractEventLoop | None
         except RuntimeError:
             return 0
     with _LOOP_ASYNC_CLIENT_LOCK:
-        per_loop = _LOOP_ASYNC_CLIENTS.pop(target_loop, None)
-    if not per_loop:
+        entry = _LOOP_ASYNC_CLIENTS.pop(id(target_loop), None)
+        _prune_closed_loops_locked()
+    if entry is None or entry[0] is not target_loop or not entry[1]:
         return 0
+    per_loop = entry[1]
     closed = 0
     for client in per_loop.values():
         if getattr(client, "is_closed", False):

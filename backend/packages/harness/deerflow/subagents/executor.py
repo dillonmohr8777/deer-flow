@@ -620,12 +620,17 @@ def _shutdown_isolated_subagent_loop() -> None:
         return
 
     if loop.is_running():
-        try:
-            from deerflow.models.factory import aclose_loop_async_httpx_clients
+        if thread is not threading.current_thread():
+            close_future: Future[int] | None = None
+            try:
+                from deerflow.models.factory import aclose_loop_async_httpx_clients
 
-            asyncio.run_coroutine_threadsafe(aclose_loop_async_httpx_clients(loop), loop).result(timeout=2)
-        except Exception:
-            logger.debug("Ignoring loop-scoped httpx client teardown error during subagent loop shutdown", exc_info=True)
+                close_future = asyncio.run_coroutine_threadsafe(aclose_loop_async_httpx_clients(loop), loop)
+                close_future.result(timeout=2)
+            except Exception:
+                if close_future is not None and not close_future.done():
+                    close_future.cancel()
+                logger.debug("Ignoring loop-scoped httpx client teardown error during subagent loop shutdown", exc_info=True)
         loop.call_soon_threadsafe(loop.stop)
 
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -808,6 +813,7 @@ class SubagentExecutor:
         thread_id: str | None = None,
         trace_id: str | None = None,
         user_id: str | None = None,
+        organization_id: str | None = None,
         user_role: str | None = None,
         oauth_provider: str | None = None,
         oauth_id: str | None = None,
@@ -908,6 +914,7 @@ class SubagentExecutor:
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
         self.user_id = user_id
+        self.organization_id = organization_id if organization_id is not None else _context_caller_org()
         # Guardrail attribution propagated from the parent runtime context.
         self.user_role = user_role
         self.oauth_provider = oauth_provider
@@ -1521,6 +1528,25 @@ class SubagentExecutor:
                 return None
             return _harvest_bash_executions(final_state)
 
+        from deerflow.runtime.user_context import WorkspaceStorageContext, get_storage_context, reset_storage_context, set_storage_context
+
+        storage_token = None
+        current_storage = get_storage_context()
+        desired_uid = (self.user_id or "").strip() or (current_storage.storage_user_id if current_storage is not None else None)
+        desired_org = self.organization_id if self.organization_id is not None else (current_storage.organization_id if current_storage is not None else None)
+        if desired_uid and (
+            current_storage is None
+            or current_storage.storage_user_id != desired_uid
+            or current_storage.organization_id != desired_org
+        ):
+            storage_token = set_storage_context(
+                WorkspaceStorageContext(
+                    actor_user_id=(current_storage.actor_user_id if current_storage is not None else desired_uid),
+                    storage_user_id=desired_uid,
+                    organization_id=desired_org,
+                    role=(current_storage.role if current_storage is not None else None),
+                )
+            )
         try:
             if task_info is not None and task_store is not None:
                 await notify_task_start(
@@ -1602,6 +1628,8 @@ class SubagentExecutor:
             # audit). user_id reuses the resolved tracing id; on every
             # authenticated/IM path this equals the parent context value.
             context["user_id"] = self.user_id
+            if self.organization_id is not None:
+                context["organization_id"] = self.organization_id
             context["user_role"] = self.user_role
             context["oauth_provider"] = self.oauth_provider
             context["oauth_id"] = self.oauth_id
@@ -1878,6 +1906,8 @@ class SubagentExecutor:
                 await await_drained(drain_actual_cleanup())
             else:
                 await drain_actual_cleanup()
+            if storage_token is not None:
+                reset_storage_context(storage_token)
 
         return result
 
@@ -1962,12 +1992,16 @@ class SubagentExecutor:
         execution_id = str(uuid.uuid4())
 
         # Create initial pending result
-        effective_owner = self.user_id.strip() if isinstance(self.user_id, str) and self.user_id.strip() and self.user_id.strip() != DEFAULT_USER_ID else _context_caller_owner()
+        cleaned_uid = self.user_id.strip() if isinstance(self.user_id, str) and self.user_id.strip() else None
+        if cleaned_uid and (cleaned_uid != DEFAULT_USER_ID or _is_auth_disabled()):
+            effective_owner: str | None = cleaned_uid
+        else:
+            effective_owner = _context_caller_owner()
         result = SubagentResult(
             task_id=execution_id,
             external_task_id=task_id,
             owner_user_id=effective_owner,
-            owner_organization_id=_context_caller_org(),
+            owner_organization_id=self.organization_id,
             owner_thread_id=self.thread_id,
             trace_id=self.trace_id,
             status=SubagentStatus.PENDING,
@@ -2076,6 +2110,10 @@ def _cancel_owned_execution(execution_id: str) -> None:
         logger.info("Requested owned-child cancellation for background execution %s", execution_id)
 
 
+def _is_auth_disabled() -> bool:
+    return os.environ.get("DEER_FLOW_AUTH_DISABLED", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _context_caller_owner() -> str | None:
     """Return the server-bound authenticated user ID from user_context, or None if unbound."""
     try:
@@ -2084,9 +2122,11 @@ def _context_caller_owner() -> str | None:
         ctx_uid = get_effective_user_id()
     except Exception:
         return None
-    if isinstance(ctx_uid, str) and ctx_uid.strip() and ctx_uid != DEFAULT_USER_ID:
-        return ctx_uid.strip()
-    return None
+    if isinstance(ctx_uid, str) and ctx_uid.strip():
+        cleaned = ctx_uid.strip()
+        if cleaned != DEFAULT_USER_ID or _is_auth_disabled():
+            return cleaned
+    return DEFAULT_USER_ID if _is_auth_disabled() else None
 
 
 def _context_caller_org() -> str | None:
@@ -2103,12 +2143,12 @@ def _context_caller_org() -> str | None:
 
 
 def _owner_matches(result: SubagentResult, *, owner_user_id: str | None = None, owner_thread_id: str | None = None) -> bool:
-    """Strict fail-closed ownership enforcement on background task registry entries (Daybreak DB-001/DB-002).
+    """Strict fail-closed ownership enforcement on background task registry entries.
 
     Requires a server-bound authenticated user ID and matching active organization ID in
     ``user_context``; caller-supplied ``owner_user_id`` may only narrow/match that verified
-    identity and can never authorize access without it. Unowned or ``DEFAULT_USER_ID`` entries
-    are never exposed.
+    identity and can never authorize access without it. Unowned entries are never exposed,
+    and ``DEFAULT_USER_ID`` is permitted only in single-tenant auth-disabled mode.
     """
     ctx_uid = _context_caller_owner()
     if ctx_uid is None:
@@ -2117,7 +2157,9 @@ def _owner_matches(result: SubagentResult, *, owner_user_id: str | None = None, 
         return False
 
     entry_uid = result.owner_user_id.strip() if isinstance(result.owner_user_id, str) and result.owner_user_id.strip() else None
-    if entry_uid is None or entry_uid == DEFAULT_USER_ID or entry_uid != ctx_uid:
+    if entry_uid is None or entry_uid != ctx_uid:
+        return False
+    if entry_uid == DEFAULT_USER_ID and not _is_auth_disabled():
         return False
 
     ctx_org = _context_caller_org()

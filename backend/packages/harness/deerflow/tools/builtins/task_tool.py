@@ -367,14 +367,15 @@ async def _deferred_cleanup_subagent_task(
     max_polls: int,
     *,
     report_loop: asyncio.AbstractEventLoop | None = None,
+    storage_context: Any | None = None,
 ) -> None:
     """Keep polling an interrupted subagent until it can be safely removed.
 
-    Only the resolved usage recorder is retained (plus ids and the captured
-    report loop) — never the whole ``runtime``: the strongly-referenced
-    cleanup task lives for up to the full poll budget, and through
-    ``runtime`` it would pin the parent run's journal and event store for
-    that entire window.
+    Only the resolved usage recorder is retained (plus ids, the captured
+    storage context, and the captured report loop) — never the whole
+    ``runtime``: the strongly-referenced cleanup task lives for up to the full
+    poll budget, and through ``runtime`` it would pin the parent run's journal
+    and event store for that entire window.
 
     On a terminal result, schedule the subagent's FINAL usage report (deltas
     since the unwind snapshot included) onto the parent run's loop BEFORE
@@ -385,27 +386,34 @@ async def _deferred_cleanup_subagent_task(
     cooperative cancellation was already requested, and a broken status
     object must not leak the entry forever.
     """
+    from deerflow.runtime.user_context import reset_storage_context, set_storage_context
+
+    storage_token = set_storage_context(storage_context) if storage_context is not None else None
     cleanup_poll_count = 0
-    while True:
-        result = _peek_subagent_result(execution_id, trace_id=trace_id)
-        if result is None:
-            return
-        if result is _STATUS_UNREADABLE:
-            if cleanup_poll_count >= max_polls:
-                logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id}: status stayed unreadable after {cleanup_poll_count} polls, force-removing")
-                force_cleanup_background_task(execution_id)
+    try:
+        while True:
+            result = _peek_subagent_result(execution_id, trace_id=trace_id)
+            if result is None:
                 return
-        elif _is_subagent_terminal(result):
-            # Never-raise by contract: delivery problems (closed parent loop)
-            # are logged inside and must not block the registry removal.
-            _deliver_final_usage_report(usage_recorder, result, report_loop, execution_id=execution_id)
-            cleanup_background_task(execution_id)
-            return
-        if cleanup_poll_count >= max_polls:
-            logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id} timed out after {cleanup_poll_count} polls")
-            return
-        await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
-        cleanup_poll_count += 1
+            if result is _STATUS_UNREADABLE:
+                if cleanup_poll_count >= max_polls:
+                    logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id}: status stayed unreadable after {cleanup_poll_count} polls, force-removing")
+                    force_cleanup_background_task(execution_id)
+                    return
+            elif _is_subagent_terminal(result):
+                # Never-raise by contract: delivery problems (closed parent loop)
+                # are logged inside and must not block the registry removal.
+                _deliver_final_usage_report(usage_recorder, result, report_loop, execution_id=execution_id)
+                cleanup_background_task(execution_id)
+                return
+            if cleanup_poll_count >= max_polls:
+                logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id} timed out after {cleanup_poll_count} polls")
+                return
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
+            cleanup_poll_count += 1
+    finally:
+        if storage_token is not None:
+            reset_storage_context(storage_token)
 
 
 def _log_cleanup_failure(cleanup_task: asyncio.Task[None] | concurrent.futures.Future, *, trace_id: str, execution_id: str) -> None:
@@ -479,8 +487,18 @@ def _schedule_deferred_subagent_cleanup(
         report_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
         report_loop = None
+    from deerflow.runtime.user_context import get_storage_context
+
     usage_recorder = _find_usage_recorder(runtime)
-    coro = _deferred_cleanup_subagent_task(usage_recorder, execution_id, trace_id, max_polls, report_loop=report_loop)
+    storage_context = get_storage_context()
+    coro = _deferred_cleanup_subagent_task(
+        usage_recorder,
+        execution_id,
+        trace_id,
+        max_polls,
+        report_loop=report_loop,
+        storage_context=storage_context,
+    )
     try:
         cleanup_handle = run_on_isolated_subagent_loop(coro)
     except Exception:
@@ -990,13 +1008,32 @@ async def task_tool(
         executor_kwargs["execution_capacity"] = explicit_capacity
     executor = SubagentExecutor(**executor_kwargs)
 
+    from deerflow.runtime.user_context import WorkspaceStorageContext, get_storage_context, reset_storage_context, resolve_organization_id, set_storage_context
+
     # Keep the provider tool-call ID for stream/message correlation, but use a
     # server-generated execution ID for process-wide background task control.
+    # Bind storage context when running outside gateway middleware (SDK / scheduled runs)
+    # so polling, cleanup, and deferred cleanup see the same owner principal as execute_async.
+    local_storage_token = None
+    if get_storage_context() is None and isinstance(user_id, str) and user_id.strip():
+        cleaned_uid = user_id.strip()
+        local_storage_token = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=cleaned_uid,
+                storage_user_id=cleaned_uid,
+                organization_id=resolve_organization_id(),
+            )
+        )
     owned_children = parent_context.get(OWNED_CHILDREN_CONTEXT_KEY) if isinstance(parent_context, dict) else None
-    if isinstance(owned_children, OwnedRunChildren):
-        execution_id = executor.execute_async(prompt, task_id=tool_call_id, owned_children=owned_children)
-    else:
-        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    try:
+        if isinstance(owned_children, OwnedRunChildren):
+            execution_id = executor.execute_async(prompt, task_id=tool_call_id, owned_children=owned_children)
+        else:
+            execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    except Exception:
+        if local_storage_token is not None:
+            reset_storage_context(local_storage_token)
+        raise
 
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
@@ -1283,3 +1320,5 @@ async def task_tool(
     finally:
         if middleware_recorder is not None:
             await middleware_recorder.aclose()
+        if local_storage_token is not None:
+            reset_storage_context(local_storage_token)

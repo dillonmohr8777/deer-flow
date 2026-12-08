@@ -150,13 +150,49 @@ def test_aclose_loop_async_httpx_clients_closes_and_evicts(monkeypatch):
         settings = {"base_url": "https://openrouter.ai/api/v1"}
         factory_module._apply_loop_isolated_async_httpx_client(ChatOpenAI, settings, {})
         assert len(created) == 1
-        assert loop in factory_module._LOOP_ASYNC_CLIENTS
+        assert id(loop) in factory_module._LOOP_ASYNC_CLIENTS
         closed_count = await factory_module.aclose_loop_async_httpx_clients(loop)
         assert closed_count == 1
         assert created[0].is_closed is True
-        assert loop not in factory_module._LOOP_ASYNC_CLIENTS
+        assert id(loop) not in factory_module._LOOP_ASYNC_CLIENTS
 
     asyncio.run(_exercise())
+
+
+def test_loop_isolated_async_httpx_client_works_with_non_weakref_loop(monkeypatch):
+    """Non-weakref-able loop objects (like uvloop.Loop) must cache and close cleanly without TypeError."""
+    import langchain_openai.chat_models._client_utils as client_utils
+
+    class _NonWeakrefLoop:
+        __slots__ = ("_closed",)
+
+        def __init__(self):
+            self._closed = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    class _FakeClient:
+        def __init__(self):
+            self.is_closed = False
+
+        async def aclose(self):
+            self.is_closed = True
+
+    fake_loop = _NonWeakrefLoop()
+    fake_client = _FakeClient()
+    monkeypatch.setattr(factory_module.asyncio, "get_running_loop", lambda: fake_loop)
+    monkeypatch.setattr(client_utils, "_build_async_httpx_client", lambda *a, **kw: fake_client)
+
+    settings = {"base_url": "https://openrouter.ai/api/v1"}
+    factory_module._apply_loop_isolated_async_httpx_client(ChatOpenAI, settings, {})
+    assert settings["http_async_client"] is fake_client
+    assert id(fake_loop) in factory_module._LOOP_ASYNC_CLIENTS
+
+    closed = asyncio.run(factory_module.aclose_loop_async_httpx_clients(fake_loop))  # type: ignore[arg-type]
+    assert closed == 1
+    assert fake_client.is_closed is True
+    assert id(fake_loop) not in factory_module._LOOP_ASYNC_CLIENTS
 
 
 def test_image_gen_default_model_quota_fail_closed_and_symlink_defense(tmp_path, monkeypatch):
@@ -442,3 +478,172 @@ def test_subagent_registry_owner_scoping_and_bash_error_status():
     finally:
         if saved_executor is not None:
             sys.modules["deerflow.subagents.executor"] = saved_executor
+
+
+@pytest.mark.no_auto_user
+def test_deferred_cleanup_batch_stop_auth_disabled_and_batch_org_projection(tmp_path, monkeypatch):
+    """Regression for Pool B F1 (deferred cleanup & batch stop), F2 (auth-disabled default owner), F3 (SQL org projection), and F9 (bad thread_id)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    import deerflow.persistence.models  # noqa: F401
+    from deerflow.persistence.base import Base
+    from deerflow.persistence.subagent_batches.sql import SubagentBatchRepository
+    from deerflow.runtime.user_context import WorkspaceStorageContext, reset_storage_context, set_storage_context
+
+    saved_modules = {
+        name: sys.modules.pop(name, None)
+        for name in (
+            "deerflow.subagents.executor",
+            "deerflow.subagents.batch_service",
+            "deerflow.tools.builtins.task_tool",
+        )
+    }
+    try:
+        executor_module = importlib.import_module("deerflow.subagents.executor")
+        SubagentBatchService = importlib.import_module("deerflow.subagents.batch_service").SubagentBatchService
+        task_tool_module = importlib.import_module("deerflow.tools.builtins.task_tool")
+
+        # F1a: deferred cleanup running with NO ambient context cleans up using its captured storage_context.
+        res_deferred = executor_module.SubagentResult(
+            task_id="exec-deferred-clean",
+            trace_id="t-def",
+            status=executor_module.SubagentStatus.COMPLETED,
+            owner_user_id="user-def",
+            owner_organization_id="org-def",
+            result="done",
+        )
+        with executor_module._background_tasks_lock:
+            executor_module._background_tasks["exec-deferred-clean"] = res_deferred
+        try:
+            captured_ctx = WorkspaceStorageContext(actor_user_id="user-def", storage_user_id="user-def", organization_id="org-def")
+            asyncio.run(
+                task_tool_module._deferred_cleanup_subagent_task(
+                    None,
+                    "exec-deferred-clean",
+                    "t-def",
+                    1,
+                    storage_context=captured_ctx,
+                )
+            )
+            with executor_module._background_tasks_lock:
+                assert "exec-deferred-clean" not in executor_module._background_tasks
+        finally:
+            with executor_module._background_tasks_lock:
+                executor_module._background_tasks.pop("exec-deferred-clean", None)
+
+        # F1b: SubagentBatchService.stop() cancels tracked executions even with no ambient request context.
+        res_stop = executor_module.SubagentResult(
+            task_id="exec-batch-stop",
+            trace_id="t-stop",
+            status=executor_module.SubagentStatus.RUNNING,
+            owner_user_id="user-batch",
+            owner_organization_id="org-batch",
+        )
+        with executor_module._background_tasks_lock:
+            executor_module._background_tasks["exec-batch-stop"] = res_stop
+        try:
+            svc = SubagentBatchService(
+                repository=SimpleNamespace(),
+                config=SimpleNamespace(poll_interval_seconds=1.0),
+                runtime_config=SimpleNamespace(max_running=1),
+            )
+            svc._execution_ids["item-1"] = "exec-batch-stop"
+            svc._execution_contexts["exec-batch-stop"] = WorkspaceStorageContext(
+                actor_user_id="user-batch",
+                storage_user_id="user-batch",
+                organization_id="org-batch",
+            )
+            asyncio.run(svc.stop())
+            assert res_stop.cancel_event.is_set()
+        finally:
+            with executor_module._background_tasks_lock:
+                executor_module._background_tasks.pop("exec-batch-stop", None)
+
+        # F2: auth-disabled single-tenant mode allows DEFAULT_USER_ID owner to match DEFAULT_USER_ID,
+        # while authenticated mode still rejects DEFAULT_USER_ID.
+        res_default = executor_module.SubagentResult(
+            task_id="exec-default-owner",
+            trace_id="t-default",
+            status=executor_module.SubagentStatus.RUNNING,
+            owner_user_id=executor_module.DEFAULT_USER_ID,
+            owner_organization_id=None,
+        )
+        with executor_module._background_tasks_lock:
+            executor_module._background_tasks["exec-default-owner"] = res_default
+        try:
+            monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "")
+            assert executor_module.get_background_task_result("exec-default-owner") is None
+            monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "true")
+            assert executor_module.get_background_task_result("exec-default-owner") is res_default
+        finally:
+            monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "")
+            with executor_module._background_tasks_lock:
+                executor_module._background_tasks.pop("exec-default-owner", None)
+
+        # F3: real SubagentBatchRepository.claim_items() must include organization_id in item["batch"].
+        async def _exercise_real_repo():
+            from datetime import UTC, datetime
+
+            from deerflow.persistence.organizations.identity import private_organization_id
+            from deerflow.persistence.thread_meta.model import ThreadMetaRow
+
+            expected_org = private_organization_id("u-1")
+            engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/batch-org.db", poolclass=NullPool)
+            try:
+                async with engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.create_all)
+                sf = async_sessionmaker(engine, expire_on_commit=False)
+                async with sf() as session:
+                    session.add(
+                        ThreadMetaRow(
+                            thread_id="thread-1",
+                            user_id="u-1",
+                            organization_id=expected_org,
+                            display_name="Test thread",
+                            created_at=datetime.now(UTC),
+                            updated_at=datetime.now(UTC),
+                        )
+                    )
+                    await session.commit()
+                repo = SubagentBatchRepository(sf)
+                tok = set_storage_context(WorkspaceStorageContext(actor_user_id="u-1", storage_user_id="u-1", organization_id=expected_org))
+                try:
+                    await repo.create_batch(
+                        batch_id="batch-org-test",
+                        user_id="u-1",
+                        thread_id="thread-1",
+                        run_id=None,
+                        tool_call_id=None,
+                        submission_key="sub-key-1",
+                        title="Org test",
+                        subagent_type="general-purpose",
+                        items=[{"key": "k1", "prompt": "do work"}],
+                        max_live_items=4,
+                        max_running_items=2,
+                        max_attempts=1,
+                        execution_spec={"subagent_config": {"name": "general-purpose", "description": "d", "system_prompt": "s"}},
+                    )
+                finally:
+                    reset_storage_context(tok)
+
+                claimed = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-1", lease_seconds=60, limit=1)
+                assert len(claimed) == 1
+                assert claimed[0]["batch"]["organization_id"] == expected_org
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_exercise_real_repo())
+
+        # F9: unsafe thread_id in runtime context returns None cleanly instead of raising ValueError.
+        rt_bad_tid = SimpleNamespace(
+            context={"user_id": "u1", "thread_id": "../escape"},
+            state={"thread_data": {"outputs_path": str(tmp_path)}},
+        )
+        assert _resolve_pinned_outputs_dir(rt_bad_tid) is None
+    finally:
+        for name, mod in saved_modules.items():
+            if mod is not None:
+                sys.modules[name] = mod
+            else:
+                sys.modules.pop(name, None)
