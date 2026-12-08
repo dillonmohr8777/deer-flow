@@ -623,10 +623,10 @@ export function MayaLivingAvatar({
 
     type GlLipRenderer = {
       gl: WebGLRenderingContext;
-      program: WebGLProgram;
+      program: WebGLProgram | null;
       locations: Record<string, WebGLUniformLocation | null>;
       quadAttr: number;
-      quadBuf: WebGLBuffer;
+      quadBuf: WebGLBuffer | null;
       spriteTex: WebGLTexture | null;
       flowTex: WebGLTexture | null;
       hasFlow: boolean;
@@ -724,6 +724,9 @@ export function MayaLivingAvatar({
       img: HTMLImageElement,
       format: number,
     ): WebGLTexture | null => {
+      if (gl.isContextLost() || !img.complete || img.naturalWidth === 0) {
+        return null;
+      }
       const tex = gl.createTexture();
       if (!tex) return null;
       gl.activeTexture(gl.TEXTURE0 + unit);
@@ -767,6 +770,8 @@ export function MayaLivingAvatar({
       ev.preventDefault();
       if (glRenderer) {
         glRenderer.contextLost = true;
+        glRenderer.program = null;
+        glRenderer.quadBuf = null;
         glRenderer.spriteTex = null;
         glRenderer.flowTex = null;
         glRenderer.hasFlow = false;
@@ -869,7 +874,7 @@ export function MayaLivingAvatar({
         if (cancelled) return;
         assets = loaded;
         if (glRenderer) {
-          if (!glRenderer.contextLost) {
+          if (!glRenderer.contextLost && !glRenderer.gl.isContextLost()) {
             glRenderer.spriteTex = uploadGlTexture(
               glRenderer.gl,
               0,
@@ -926,11 +931,14 @@ export function MayaLivingAvatar({
 
       // Always clear unconditionally at the top of each frame so a video stall
       // or readyState drop never leaves a frozen mouth patch painted on screen.
-      if (glRenderer && !glRenderer.contextLost) {
+      const glReady = Boolean(
+        glRenderer && !glRenderer.contextLost && !glRenderer.gl.isContextLost(),
+      );
+      if (glReady && glRenderer) {
         const { gl } = glRenderer;
         gl.viewport(0, 0, overlayCanvas.width, overlayCanvas.height);
         gl.clear(gl.COLOR_BUFFER_BIT);
-      } else if (ctx2d) {
+      } else if (!glRenderer && ctx2d) {
         ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx2d.clearRect(0, 0, cssW, cssH);
       }
@@ -1055,7 +1063,13 @@ export function MayaLivingAvatar({
         const sRow = Math.floor(secondary / cols);
         const activeBlend = secondary !== primary ? clamp(blend, 0, 1) : 0;
 
-        if (glRenderer && !glRenderer.contextLost && glRenderer.spriteTex) {
+        if (
+          glReady &&
+          glRenderer &&
+          glRenderer.program &&
+          glRenderer.quadBuf &&
+          glRenderer.spriteTex
+        ) {
           const { gl, program, locations, quadAttr, quadBuf, spriteTex, flowTex, hasFlow } =
             glRenderer;
           gl.useProgram(program);
@@ -1162,8 +1176,8 @@ export function MayaLivingAvatar({
             gl.clear(gl.COLOR_BUFFER_BIT);
             if (spriteTex) gl.deleteTexture(spriteTex);
             if (flowTex) gl.deleteTexture(flowTex);
-            gl.deleteBuffer(quadBuf);
-            gl.deleteProgram(program);
+            if (quadBuf) gl.deleteBuffer(quadBuf);
+            if (program) gl.deleteProgram(program);
           }
         } catch {
           // Ignore teardown errors on already-lost contexts.
