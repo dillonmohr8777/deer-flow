@@ -2,12 +2,17 @@
 
 import { useQuery } from "@tanstack/react-query";
 import {
+  CheckCircle2Icon,
+  ExternalLinkIcon,
+  GlobeIcon,
   Maximize2Icon,
   MicIcon,
   MicOffIcon,
   Minimize2Icon,
   PhoneOffIcon,
+  RefreshCwIcon,
   SendIcon,
+  ShieldCheckIcon,
   SparklesIcon,
   XIcon,
 } from "lucide-react";
@@ -35,12 +40,69 @@ export type WorkspaceVoiceAccountIntro = {
 
 export type WorkspaceVoiceStatus = {
   enabled: boolean;
+  auto_start?: boolean;
   workspace_id?: string;
   workspace_name?: string;
   persona_name?: string;
   voice?: string;
   consent?: string;
+  google_apis_ready?: Record<string, boolean>;
   account_intro?: WorkspaceVoiceAccountIntro;
+};
+
+export type WorkspaceVoiceGoogleToolkit = {
+  toolkit: string;
+  label: string;
+  description: string;
+  connected: boolean;
+  connectable: boolean;
+  reason?: string | null;
+};
+
+export type WorkspaceVoiceGoogleAudit = {
+  ok: boolean;
+  url: string;
+  strategy: string;
+  scores: Record<string, number>;
+  vitals: Record<string, string>;
+  noindex_detected?: boolean;
+  safe_browsing?: { available?: boolean; safe?: boolean; matches_count?: number };
+  note?: string;
+  checked_at?: string;
+};
+
+export type WorkspaceVoiceDnsCheck = {
+  ok: boolean;
+  domain: string;
+  dns_changed: boolean;
+  dns_provider: string;
+  google_workspace_mx: boolean;
+  mx_records: string[];
+  ns_records: string[];
+  a_records: string[];
+  spf_present: boolean;
+  dmarc_present: boolean;
+  checked_at?: string;
+};
+
+export type WorkspaceVoiceYouTubeCheck = {
+  ok: boolean;
+  handle: string;
+  found: boolean;
+  status: string;
+  title?: string;
+  subscribers?: string;
+  videos?: string;
+  views?: string;
+  checked_at?: string;
+};
+
+export type WorkspaceVoicePendingGoogleConnect = {
+  toolkit: string;
+  label: string;
+  reason: string;
+  already_connected?: boolean;
+  created_at: string;
 };
 
 export type WorkspaceVoiceProject = {
@@ -111,6 +173,12 @@ export type WorkspaceVoiceState = {
   approvals: WorkspaceVoiceApproval[];
   buffer_connected: boolean;
   buffer_drafts: WorkspaceVoiceBufferDraft[];
+  google_oauth_toolkits?: WorkspaceVoiceGoogleToolkit[];
+  google_apis_ready?: Record<string, boolean>;
+  google_audit?: WorkspaceVoiceGoogleAudit | null;
+  dns_check?: WorkspaceVoiceDnsCheck | null;
+  youtube_check?: WorkspaceVoiceYouTubeCheck | null;
+  pending_google_connects?: WorkspaceVoicePendingGoogleConnect[];
   answers: WorkspaceVoiceAnswer[];
   weekly_preview: WorkspaceVoiceWeeklyPreview | null;
   handoffs: WorkspaceVoiceHandoff[];
@@ -126,8 +194,78 @@ export type VoiceChatEntry = {
 };
 
 export type WorkspaceVoiceDisplayMode = "center" | "mini";
-type DrawerTab = "setup" | "transcript" | "kickoff" | "buffer" | "workspace";
+type DrawerTab =
+  | "setup"
+  | "google"
+  | "transcript"
+  | "kickoff"
+  | "buffer"
+  | "workspace";
 type ConnectionPhase = "idle" | "connecting" | "live" | "declined" | "error";
+
+const DEFAULT_GOOGLE_TOOLKITS: readonly WorkspaceVoiceGoogleToolkit[] = [
+  {
+    toolkit: "gmail",
+    label: "Gmail",
+    description: "Business email inbox, triage, and draft replies",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "googlecalendar",
+    label: "Google Calendar",
+    description: "Workshops, client meetings, and calendar checks",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "googledrive",
+    label: "Google Drive",
+    description: "Brand kits, logos, and shared campaign folders",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "googlesheets",
+    label: "Google Sheets",
+    description: "Lead trackers, KPI sheets, and rosters",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "googledocs",
+    label: "Google Docs",
+    description: "Launch briefs, proposals, and recap notes",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "google_analytics",
+    label: "Google Analytics 4",
+    description: "Website visitors, conversions, and traffic sources",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "google_search_console",
+    label: "Google Search Console",
+    description: "Google search clicks, indexing, and local queries",
+    connected: false,
+    connectable: false,
+  },
+  {
+    toolkit: "googleads",
+    label: "Google Ads",
+    description: "Search ad campaigns, spend, and conversion tracking",
+    connected: false,
+    connectable: false,
+  },
+];
+
+const GOOGLE_TOOLKIT_META = new Map(
+  DEFAULT_GOOGLE_TOOLKITS.map((item) => [item.toolkit, item]),
+);
+const MAX_BUFFERED_AUDIO_CHUNKS = 48;
 
 function buildDefaultClientSteps(
   accountIntro?: WorkspaceVoiceAccountIntro,
@@ -265,7 +403,7 @@ const EMPTY_STATE: WorkspaceVoiceState = {
   pending_setup_actions: [],
 };
 
-export function workspaceVoiceWsURL(): string {
+export function workspaceVoiceWsURL(autoGreet = true): string {
   const base = getBackendBaseURL();
   const origin =
     base && base.length > 0
@@ -274,7 +412,9 @@ export function workspaceVoiceWsURL(): string {
         ? window.location.origin
         : "";
   const wsOrigin = origin.replace(/^http/i, "ws");
-  return `${wsOrigin}/api/workspace-voice/live`;
+  return autoGreet
+    ? `${wsOrigin}/api/workspace-voice/live`
+    : `${wsOrigin}/api/workspace-voice/live?auto_greet=0`;
 }
 
 export function useWorkspaceVoiceStatus(enabled: boolean) {
@@ -435,6 +575,7 @@ export function WorkspaceVoiceTrigger({
 export function WorkspaceVoiceDrawer({
   open,
   mode = "center",
+  autoStart = true,
   workspaceName,
   accountIntro,
   onModeChange,
@@ -445,6 +586,7 @@ export function WorkspaceVoiceDrawer({
 }: {
   open: boolean;
   mode?: WorkspaceVoiceDisplayMode;
+  autoStart?: boolean;
   workspaceName: string;
   accountIntro?: WorkspaceVoiceAccountIntro;
   onModeChange?: (next: WorkspaceVoiceDisplayMode) => void;
@@ -458,6 +600,7 @@ export function WorkspaceVoiceDrawer({
   const [muted, setMuted] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [latestCaption, setLatestCaption] = useState("");
   const [activeTab, setActiveTab] = useState<DrawerTab>("setup");
   const [textInput, setTextInput] = useState("");
@@ -468,15 +611,32 @@ export function WorkspaceVoiceDrawer({
   });
   const [entries, setEntries] = useState<VoiceChatEntry[]>([]);
   const [micWarning, setMicWarning] = useState<string | null>(null);
+  const [liveGoogleToolkits, setLiveGoogleToolkits] = useState<
+    WorkspaceVoiceGoogleToolkit[] | null
+  >(null);
+  const [connectingToolkit, setConnectingToolkit] = useState<string | null>(
+    null,
+  );
+  const [googleConnectError, setGoogleConnectError] = useState<string | null>(
+    null,
+  );
+  const [pendingOpenUrl, setPendingOpenUrl] = useState<{
+    label: string;
+    url: string;
+  } | null>(null);
+  const [refreshingGoogle, setRefreshingGoogle] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const mutedRef = useRef(false);
+  const userStoppedRef = useRef(false);
+  const autoStartedForOpenRef = useRef(false);
   const consentDeclinedRef = useRef(false);
   const createdLiveBufferDraftRef = useRef(false);
   const queuedPromptRef = useRef<string | null>(null);
   const priorPersonLinesRef = useRef(0);
   const pendingInputRef = useRef("");
   const pendingOutputRef = useRef("");
+  const pendingAudioChunksRef = useRef<string[]>([]);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micNodeRef = useRef<ScriptProcessorNode | null>(null);
@@ -512,6 +672,7 @@ export function WorkspaceVoiceDrawer({
   }, [phase, onLiveChange]);
 
   const stopPlaybackNodes = useCallback(() => {
+    pendingAudioChunksRef.current = [];
     for (const src of activeSourcesRef.current) {
       try {
         src.stop();
@@ -531,6 +692,7 @@ export function WorkspaceVoiceDrawer({
     if (mountedRef.current) {
       setSpeaking(false);
       setAudioLevel(0);
+      setAudioBlocked(false);
     }
   }, []);
 
@@ -655,14 +817,73 @@ export function WorkspaceVoiceDrawer({
     [applyConsentWithdrawal],
   );
 
-  const schedulePcm24kAudio = useCallback((b64: string) => {
+  const playDecodedPcm24kAudio = useCallback(
+    (ctx: AudioContext, b64: string) => {
+      const bytes = decodeBase64(b64);
+      const sampleCount = Math.floor(bytes.byteLength / 2);
+      if (sampleCount <= 0) return;
+
+      const view = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        sampleCount * 2,
+      );
+      const buffer = ctx.createBuffer(1, sampleCount, 24_000);
+      const channel = buffer.getChannelData(0);
+      let peak = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        const val = view.getInt16(i * 2, true) / 32768;
+        channel[i] = val;
+        const abs = Math.abs(val);
+        if (abs > peak) peak = abs;
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      if (playAnalyserRef.current) {
+        source.connect(playAnalyserRef.current);
+      } else {
+        source.connect(ctx.destination);
+      }
+      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+      // Feed exact PCM samples + scheduled speaker timestamp into the 0 ms lip-sync driver
+      lipSyncDriverRef.current?.pushAudioBuffer(channel, 24_000, startAt);
+      source.start(startAt);
+      nextPlayTimeRef.current = startAt + buffer.duration;
+      activeSourcesRef.current.add(source);
+
+      if (mountedRef.current) {
+        setSpeaking(true);
+        if (peak > 0.02) {
+          setAudioLevel((prev) => Math.max(prev, Math.min(1, peak * 1.1)));
+        }
+      }
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0 && mountedRef.current) {
+          if (speakingTimerRef.current !== null) {
+            window.clearTimeout(speakingTimerRef.current);
+          }
+          speakingTimerRef.current = window.setTimeout(() => {
+            if (activeSourcesRef.current.size === 0 && mountedRef.current) {
+              setSpeaking(false);
+              setAudioLevel(0);
+            }
+          }, 180);
+        }
+      };
+    },
+    [],
+  );
+
+  const ensurePlaybackContext = useCallback((): AudioContext | null => {
     const AudioCtx =
       typeof window !== "undefined"
         ? (window.AudioContext ??
           (window as unknown as { webkitAudioContext?: typeof AudioContext })
             .webkitAudioContext)
         : undefined;
-    if (!AudioCtx) return;
+    if (!AudioCtx) return null;
 
     if (!playCtxRef.current) {
       const ctx = new AudioCtx({ sampleRate: 24_000 });
@@ -696,60 +917,211 @@ export function WorkspaceVoiceDrawer({
       };
       meterRafRef.current = requestAnimationFrame(tick);
     }
+    return playCtxRef.current;
+  }, []);
 
-    const ctx = playCtxRef.current;
-    if (ctx.state === "suspended") {
-      void ctx.resume().catch(() => undefined);
-    }
-    const bytes = decodeBase64(b64);
-    const sampleCount = Math.floor(bytes.byteLength / 2);
-    if (sampleCount <= 0) return;
-
-    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
-    const buffer = ctx.createBuffer(1, sampleCount, 24_000);
-    const channel = buffer.getChannelData(0);
-    let peak = 0;
-    for (let i = 0; i < sampleCount; i++) {
-      const val = view.getInt16(i * 2, true) / 32768;
-      channel[i] = val;
-      const abs = Math.abs(val);
-      if (abs > peak) peak = abs;
-    }
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    if (playAnalyserRef.current) {
-      source.connect(playAnalyserRef.current);
-    } else {
-      source.connect(ctx.destination);
-    }
-    const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
-    // Feed exact PCM samples + scheduled speaker timestamp into the 0 ms lip-sync driver
-    lipSyncDriverRef.current?.pushAudioBuffer(channel, 24_000, startAt);
-    source.start(startAt);
-    nextPlayTimeRef.current = startAt + buffer.duration;
-    activeSourcesRef.current.add(source);
-
-    if (mountedRef.current) {
-      setSpeaking(true);
-      if (peak > 0.02) {
-        setAudioLevel((prev) => Math.max(prev, Math.min(1, peak * 1.1)));
+  const drainBufferedAudio = useCallback(
+    (ctx: AudioContext) => {
+      if (ctx.state !== "running") return;
+      const queued = pendingAudioChunksRef.current;
+      if (queued.length === 0) return;
+      pendingAudioChunksRef.current = [];
+      nextPlayTimeRef.current = Math.max(
+        ctx.currentTime + 0.01,
+        nextPlayTimeRef.current,
+      );
+      for (const chunk of queued) {
+        playDecodedPcm24kAudio(ctx, chunk);
       }
-    }
-    source.onended = () => {
-      activeSourcesRef.current.delete(source);
-      if (activeSourcesRef.current.size === 0 && mountedRef.current) {
-        if (speakingTimerRef.current !== null) {
-          window.clearTimeout(speakingTimerRef.current);
-        }
-        speakingTimerRef.current = window.setTimeout(() => {
-          if (activeSourcesRef.current.size === 0 && mountedRef.current) {
-            setSpeaking(false);
-            setAudioLevel(0);
+      if (mountedRef.current) {
+        setAudioBlocked(false);
+      }
+    },
+    [playDecodedPcm24kAudio],
+  );
+
+  const unlockAudio = useCallback(() => {
+    const ctx = ensurePlaybackContext();
+    if (ctx?.state === "suspended") {
+      void ctx
+        .resume()
+        .then(() => {
+          if (mountedRef.current && playCtxRef.current === ctx) {
+            drainBufferedAudio(ctx);
+            setAudioBlocked(false);
           }
-        }, 180);
+        })
+        .catch(() => undefined);
+    } else if (ctx?.state === "running") {
+      drainBufferedAudio(ctx);
+      if (mountedRef.current) {
+        setAudioBlocked(false);
       }
+    }
+    if (micCtxRef.current?.state === "suspended") {
+      void micCtxRef.current.resume().catch(() => undefined);
+    }
+  }, [drainBufferedAudio, ensurePlaybackContext]);
+
+  const schedulePcm24kAudio = useCallback(
+    (b64: string) => {
+      const ctx = ensurePlaybackContext();
+      if (!ctx) return;
+
+      if (ctx.state === "suspended") {
+        // Buffer opening greeting chunks cleanly so nothing is lost while browser unlocks audio.
+        if (pendingAudioChunksRef.current.length < MAX_BUFFERED_AUDIO_CHUNKS) {
+          pendingAudioChunksRef.current.push(b64);
+        }
+        void ctx
+          .resume()
+          .then(() => {
+            if (
+              mountedRef.current &&
+              playCtxRef.current === ctx &&
+              ctx.state === "running"
+            ) {
+              drainBufferedAudio(ctx);
+            } else if (mountedRef.current && ctx.state === "suspended") {
+              setAudioBlocked(true);
+            }
+          })
+          .catch(() => {
+            if (mountedRef.current) setAudioBlocked(true);
+          });
+        if (ctx.state === "suspended" && mountedRef.current) {
+          setAudioBlocked(true);
+        }
+        return;
+      }
+
+      if (pendingAudioChunksRef.current.length > 0) {
+        drainBufferedAudio(ctx);
+      }
+      playDecodedPcm24kAudio(ctx, b64);
+    },
+    [drainBufferedAudio, ensurePlaybackContext, playDecodedPcm24kAudio],
+  );
+
+  useEffect(() => {
+    if (!audioBlocked || typeof document === "undefined") return;
+    const onUserGesture = () => unlockAudio();
+    document.addEventListener("pointerdown", onUserGesture, { capture: true });
+    document.addEventListener("keydown", onUserGesture, { capture: true });
+    document.addEventListener("touchstart", onUserGesture, { capture: true });
+    return () => {
+      document.removeEventListener("pointerdown", onUserGesture, {
+        capture: true,
+      });
+      document.removeEventListener("keydown", onUserGesture, { capture: true });
+      document.removeEventListener("touchstart", onUserGesture, {
+        capture: true,
+      });
     };
+  }, [audioBlocked, unlockAudio]);
+
+  const refreshGoogleIntegrations = useCallback(async (syncSocket = false) => {
+    if (typeof window === "undefined") return;
+    setRefreshingGoogle(true);
+    try {
+      const resp = await fetch(
+        `${getBackendBaseURL()}/api/integrations/status`,
+        { cache: "no-store" },
+      );
+      if (!resp.ok) return;
+      const body = (await resp.json()) as {
+        toolkits?: {
+          toolkit: string;
+          connected: boolean;
+          connectable: boolean;
+          reason?: string | null;
+        }[];
+      };
+      const raw = Array.isArray(body.toolkits) ? body.toolkits : [];
+      const bySlug = new Map(raw.map((row) => [row.toolkit, row]));
+      const merged: WorkspaceVoiceGoogleToolkit[] = DEFAULT_GOOGLE_TOOLKITS.map(
+        (meta) => {
+          const live = bySlug.get(meta.toolkit);
+          return {
+            ...meta,
+            connected: Boolean(live?.connected),
+            connectable: Boolean(live?.connectable),
+            reason: live?.reason ?? null,
+          };
+        },
+      );
+      if (mountedRef.current) {
+        setLiveGoogleToolkits(merged);
+      }
+      if (syncSocket && wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "refresh_state" }));
+      }
+    } catch {
+      // Fall back gracefully when integrations status endpoint is unavailable.
+    } finally {
+      if (mountedRef.current) {
+        setRefreshingGoogle(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshGoogleIntegrations(false);
+    const onFocus = () => {
+      void refreshGoogleIntegrations(true);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [open, refreshGoogleIntegrations]);
+
+  const handleConnectGoogleToolkit = useCallback(async (toolkit: string) => {
+    if (!GOOGLE_TOOLKIT_META.has(toolkit)) return;
+    setConnectingToolkit(toolkit);
+    setGoogleConnectError(null);
+    try {
+      const resp = await fetch(
+        `${getBackendBaseURL()}/api/integrations/connect`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toolkit }),
+        },
+      );
+      if (!resp.ok) {
+        const meta = GOOGLE_TOOLKIT_META.get(toolkit);
+        setGoogleConnectError(
+          `Could not start ${meta?.label ?? toolkit} sign-in right now (status ${resp.status}).`,
+        );
+        return;
+      }
+      const data = (await resp.json()) as { handle?: string };
+      if (!data.handle) {
+        setGoogleConnectError("Connection handle was not returned.");
+        return;
+      }
+      const openUrl = `${getBackendBaseURL()}/api/integrations/connect/${encodeURIComponent(data.handle)}/open`;
+      const opened = window.open(openUrl, "_blank", "noopener,noreferrer");
+      if (!opened) {
+        const meta = GOOGLE_TOOLKIT_META.get(toolkit);
+        setPendingOpenUrl({
+          label: meta?.label ?? toolkit,
+          url: openUrl,
+        });
+      } else {
+        setPendingOpenUrl(null);
+      }
+    } catch {
+      setGoogleConnectError(
+        "Could not reach MomoBot Google sign-in right now.",
+      );
+    } finally {
+      if (mountedRef.current) {
+        setConnectingToolkit(null);
+      }
+    }
   }, []);
 
   const startMicCapture = useCallback(async (sock: WebSocket) => {
@@ -813,8 +1185,16 @@ export function WorkspaceVoiceDrawer({
   const startSession = useCallback(
     (initialPrompt?: string) => {
       stopAudioAndSocket();
+      userStoppedRef.current = false;
       consentDeclinedRef.current = false;
       createdLiveBufferDraftRef.current = false;
+      setMuted(false);
+      mutedRef.current = false;
+      // Pre-create & attempt to resume playback AudioContext while any user activation is fresh.
+      const playCtx = ensurePlaybackContext();
+      if (playCtx?.state === "suspended") {
+        void playCtx.resume().catch(() => undefined);
+      }
       const trimmedInit = initialPrompt?.trim();
       queuedPromptRef.current =
         trimmedInit && trimmedInit.length > 0 ? trimmedInit : null;
@@ -825,7 +1205,9 @@ export function WorkspaceVoiceDrawer({
       setMicWarning(null);
       setPhase("connecting");
 
-      const sock = new WebSocket(workspaceVoiceWsURL());
+      // When user explicitly sends a prompt, skip generic auto-greet so Maya answers immediately.
+      const shouldAutoGreet = !queuedPromptRef.current;
+      const sock = new WebSocket(workspaceVoiceWsURL(shouldAutoGreet));
       wsRef.current = sock;
 
       sock.onmessage = (event) => {
@@ -943,6 +1325,7 @@ export function WorkspaceVoiceDrawer({
       };
     },
     [
+      ensurePlaybackContext,
       flushPendingTranscript,
       schedulePcm24kAudio,
       startMicCapture,
@@ -951,12 +1334,39 @@ export function WorkspaceVoiceDrawer({
     ],
   );
 
+  // Automatically start live voice UNMUTED once per open of an allowlisted workspace!
+  useEffect(() => {
+    if (!open) {
+      userStoppedRef.current = false;
+      autoStartedForOpenRef.current = false;
+      return;
+    }
+    if (
+      autoStart &&
+      !autoStartedForOpenRef.current &&
+      phase === "idle" &&
+      !userStoppedRef.current &&
+      !consentDeclinedRef.current &&
+      !wsRef.current
+    ) {
+      autoStartedForOpenRef.current = true;
+      startSession();
+    }
+  }, [autoStart, open, phase, startSession]);
+
   const endSession = useCallback(() => {
+    userStoppedRef.current = true;
     flushPendingTranscript("person");
     flushPendingTranscript("momo");
     stopAudioAndSocket();
     setPhase("idle");
   }, [flushPendingTranscript, stopAudioAndSocket]);
+
+  const handleVideoFrame = useCallback((base64Jpeg: string) => {
+    const sock = wsRef.current;
+    if (sock?.readyState !== WebSocket.OPEN || !base64Jpeg) return;
+    sock.send(JSON.stringify({ type: "video", data: base64Jpeg }));
+  }, []);
 
   const sendLivePrompt = useCallback(
     (rawText: string) => {
@@ -1086,6 +1496,15 @@ export function WorkspaceVoiceDrawer({
     (s) => s.status === "connected" || s.status === "ready",
   ).length;
   const pendingSetupActions = state.pending_setup_actions ?? [];
+  const googleToolkits =
+    liveGoogleToolkits ??
+    (state.google_oauth_toolkits && state.google_oauth_toolkits.length > 0
+      ? state.google_oauth_toolkits
+      : [...DEFAULT_GOOGLE_TOOLKITS]);
+  const googleConnectedCount =
+    googleToolkits.filter((t) => t.connected).length + (bufferReady ? 1 : 0);
+  const googleTotalCount = googleToolkits.length + 1;
+  const pendingGoogleConnects = state.pending_google_connects ?? [];
 
   // Always-on living, breathing mini-person floating presence while chatting!
   if (mode === "mini") {
@@ -1326,12 +1745,16 @@ export function WorkspaceVoiceDrawer({
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             [
-              "Walk me through setup",
-              `Hi Maya, please welcome me to ${resolvedName}, call get_integration_checklist, and walk me step by step in plain English through what is already set up and what we should connect first.`,
+              "Connect Google apps",
+              "Call get_google_stack_status and walk me through which Google accounts I should connect first using the 1-click Connect buttons.",
             ],
             [
-              "Connect my integrations",
-              "Call get_integration_checklist and help me handle our next integration step right here inside MomoBot without publishing or flipping live DNS.",
+              "Audit site speed",
+              "Run run_google_pagespeed_audit on our staged preview website (from our workspace shelf) and tell me the live Google PageSpeed and Safe Browsing results in plain English.",
+            ],
+            [
+              "Check live DNS & email",
+              "Run check_google_workspace_dns on our workspace domain read-only and tell me our live nameservers and Google Workspace email status without changing DNS.",
             ],
             [
               "Buffer GBP drafts",
@@ -1372,6 +1795,10 @@ export function WorkspaceVoiceDrawer({
           lipSyncDriver={lipSyncDriverRef.current}
           getAudioTime={getAudioTime}
           muted={muted}
+          live={phase === "live"}
+          audioBlocked={audioBlocked}
+          onUnlockAudio={unlockAudio}
+          onVideoFrame={handleVideoFrame}
           latestCaption={latestCaption}
           answerCount={state.answers.length}
         />
@@ -1381,6 +1808,10 @@ export function WorkspaceVoiceDrawer({
             {(
               [
                 ["setup", `Setup (${readyStepCount}/${visibleSteps.length})`],
+                [
+                  "google",
+                  `Google (${googleConnectedCount}/${googleTotalCount})`,
+                ],
                 ["transcript", `Transcript (${entries.length})`],
                 ["kickoff", `Kickoff (${state.answers.length})`],
                 ["buffer", `Buffer GBP (${state.buffer_drafts.length})`],
@@ -1390,6 +1821,7 @@ export function WorkspaceVoiceDrawer({
               <button
                 key={tabId}
                 type="button"
+                data-testid={`workspace-voice-tab-${tabId}`}
                 onClick={() => setActiveTab(tabId)}
                 className={cn(
                   "rounded-md px-2 py-1 font-medium transition-colors",
@@ -1406,6 +1838,42 @@ export function WorkspaceVoiceDrawer({
           <div className="max-h-60 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
             {activeTab === "setup" && (
               <>
+                {pendingGoogleConnects.length > 0 && (
+                  <div
+                    data-testid="workspace-voice-pending-google"
+                    className="rounded-lg border border-[#3897CC]/50 bg-[#3897CC]/10 p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-[#155E86] dark:text-[#3897CC]">
+                          Maya suggests: Connect{" "}
+                          {pendingGoogleConnects[0]!.label}
+                        </div>
+                        <div className="text-muted-foreground text-[11px]">
+                          {pendingGoogleConnects[0]!.reason}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={
+                          connectingToolkit ===
+                          pendingGoogleConnects[0]!.toolkit
+                        }
+                        onClick={() =>
+                          void handleConnectGoogleToolkit(
+                            pendingGoogleConnects[0]!.toolkit,
+                          )
+                        }
+                        data-testid="workspace-voice-connect-suggested-google"
+                        className="h-6 shrink-0 gap-1 bg-[#155E86] px-2 text-[11px] text-white hover:bg-[#124e70]"
+                      >
+                        <ExternalLinkIcon className="size-3" />
+                        Connect
+                      </Button>
+                    </div>
+                  </div>
+                )}
                 {pendingSetupActions.length > 0 && (
                   <div
                     data-testid="workspace-voice-pending-setup"
@@ -1495,6 +1963,217 @@ export function WorkspaceVoiceDrawer({
                 })}
               </>
             )}
+
+            {activeTab === "google" && (
+              <div className="space-y-2" data-testid="workspace-voice-google-panel">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    Google Stack ({googleConnectedCount}/{googleTotalCount}{" "}
+                    connected)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={refreshingGoogle}
+                    onClick={() => void refreshGoogleIntegrations(true)}
+                    className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1 text-[11px]"
+                  >
+                    <RefreshCwIcon
+                      className={cn("size-3", refreshingGoogle && "animate-spin")}
+                    />
+                    Refresh
+                  </button>
+                </div>
+
+                {googleConnectError && (
+                  <div
+                    role="alert"
+                    className="bg-destructive/10 text-destructive rounded-lg px-2.5 py-1.5 text-[11px]"
+                  >
+                    {googleConnectError}
+                  </div>
+                )}
+
+                {pendingOpenUrl && (
+                  <div className="rounded-lg border border-[#E27113]/50 bg-[#E27113]/10 px-2.5 py-1.5 text-[11px]">
+                    Browser blocked the popup.{" "}
+                    <a
+                      href={pendingOpenUrl.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setPendingOpenUrl(null)}
+                      className="font-semibold text-[#E27113] underline"
+                    >
+                      Open {pendingOpenUrl.label} sign-in
+                    </a>
+                  </div>
+                )}
+
+                {state.google_audit && (
+                  <div
+                    data-testid="workspace-voice-google-audit"
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span className="inline-flex items-center gap-1">
+                        <ShieldCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                        Google PageSpeed ({state.google_audit.strategy})
+                      </span>
+                      {state.google_audit.safe_browsing?.available && (
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                          {state.google_audit.safe_browsing.safe
+                            ? "Safe Browsing Clean"
+                            : "Review Flagged"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-2 text-[11px]">
+                      {Object.entries(state.google_audit.scores).map(
+                        ([cat, score]) => (
+                          <span
+                            key={cat}
+                            className="bg-background rounded border px-1.5 py-0.5 font-medium"
+                          >
+                            {cat}: <strong>{score}</strong>
+                          </span>
+                        ),
+                      )}
+                    </div>
+                    {state.google_audit.note && (
+                      <p className="text-muted-foreground mt-1 text-[11px]">
+                        {state.google_audit.note}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {state.dns_check && (
+                  <div
+                    data-testid="workspace-voice-dns-check"
+                    className="rounded-lg border border-[#3897CC]/40 bg-[#3897CC]/10 p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span className="inline-flex items-center gap-1">
+                        <GlobeIcon className="size-3.5 text-[#3897CC]" />
+                        DNS: {state.dns_check.domain}
+                      </span>
+                      <span className="text-muted-foreground text-[10px]">
+                        Read-only (0 changes)
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-1.5 text-[11px]">
+                      <span className="bg-background rounded border px-1.5 py-0.5">
+                        Nameservers: <strong>{state.dns_check.dns_provider}</strong>
+                      </span>
+                      <span className="bg-background rounded border px-1.5 py-0.5">
+                        Google Mail MX:{" "}
+                        <strong>
+                          {state.dns_check.google_workspace_mx
+                            ? "Active"
+                            : "Not set"}
+                        </strong>
+                      </span>
+                      <span className="bg-background rounded border px-1.5 py-0.5">
+                        SPF:{" "}
+                        <strong>
+                          {state.dns_check.spf_present ? "Yes" : "No"}
+                        </strong>
+                      </span>
+                      <span className="bg-background rounded border px-1.5 py-0.5">
+                        DMARC:{" "}
+                        <strong>
+                          {state.dns_check.dmarc_present ? "Yes" : "No"}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {state.youtube_check && (
+                  <div className="border-border rounded-lg border p-2 text-[11px]">
+                    <span className="font-semibold">
+                      YouTube {state.youtube_check.handle}:{" "}
+                    </span>
+                    <span>
+                      {state.youtube_check.found
+                        ? `Live (${state.youtube_check.title ?? "Channel"}, ${state.youtube_check.subscribers ?? "0"} subscribers)`
+                        : "Not claimed yet"}
+                    </span>
+                  </div>
+                )}
+
+                {/* Google Business Profile (via Buffer) */}
+                <div
+                  data-testid="google-toolkit-gbp_buffer"
+                  className="border-border flex items-center justify-between gap-2 rounded-lg border p-2"
+                >
+                  <div>
+                    <div className="font-semibold">
+                      Google Business Profile (via Buffer)
+                    </div>
+                    <div className="text-muted-foreground text-[11px]">
+                      {bufferReady
+                        ? `Connected with ${state.buffer_drafts.length} unpublished draft(s) held`
+                        : "Ready to connect via Buffer draft approval queue"}
+                    </div>
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                      bufferReady
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                        : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {bufferReady ? "Connected" : "Pending"}
+                  </span>
+                </div>
+
+                {/* All 8 live MomoBot Google OAuth connectors */}
+                {googleToolkits.map((item) => (
+                  <div
+                    key={item.toolkit}
+                    data-testid={`google-toolkit-${item.toolkit}`}
+                    className="border-border flex items-center justify-between gap-2 rounded-lg border p-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold">{item.label}</div>
+                      <div className="text-muted-foreground truncate text-[11px]">
+                        {item.description}
+                      </div>
+                    </div>
+                    {item.connected ? (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        <CheckCircle2Icon className="size-3" />
+                        Connected
+                      </span>
+                    ) : item.connectable ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={connectingToolkit === item.toolkit}
+                        onClick={() =>
+                          void handleConnectGoogleToolkit(item.toolkit)
+                        }
+                        data-testid={`google-connect-${item.toolkit}`}
+                        className="h-6 shrink-0 gap-1 bg-[#155E86] px-2 text-[11px] text-white hover:bg-[#124e70]"
+                      >
+                        <ExternalLinkIcon className="size-3" />
+                        {connectingToolkit === item.toolkit
+                          ? "Opening..."
+                          : "Connect"}
+                      </Button>
+                    ) : (
+                      <span className="bg-muted text-muted-foreground shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium">
+                        {item.reason === "connect_attempt_held"
+                          ? "Sign-in open"
+                          : "Ready"}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {activeTab === "transcript" && (
               <>
                 {entries.length === 0 ? (
