@@ -446,7 +446,9 @@ def build_plugin(service):
         "enabled": True,
         "tools": tools,
     }
-    supported = {field.name for field in dataclasses.fields(PluginContribution)}
-    if {"authorize", "agent_names"} <= supported:  # the host then offers these tools only inside this workspace, to these assistants
-        plugin.update(authorize=service.authorizes, agent_names=service.assistant_agents)
-    return PluginContribution(**plugin)
+    return PluginContribution(**plugin, authorize=service.authorizes, agent_names=service.assistant_agents)
+
+
+def host_scopes_tools():
+    """True when this host can keep the tools inside the workspace. An older host would offer them to every tenant."""
+    return {"authorize", "agent_names"} <= {field.name for field in dataclasses.fields(PluginContribution)}

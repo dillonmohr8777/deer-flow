@@ -122,3 +122,13 @@ def test_residents_are_saved_listed_found_and_printed_from_chat(desk):
     one = call("resident_tour_sheets", {"resident": "Sam Park", "include_first_name": True})
     assert one["sheet_count"] == 1 and one["sheets"][0]["resident"] == "Sam P." and "Age" in one["sheets"][0]["still_to_confirm"] and one["all_in_one_pdf_path"] is None
     assert "More than one resident" in call("resident_tour_sheets", {"resident": "Margaret Thompson"})["problem"]
+
+
+def test_a_host_that_cannot_scope_tools_gets_the_desk_without_chat_tools(tmp_path, monkeypatch):
+    config = {"data_dir": str(tmp_path), "organization_id": "placement", "allowed_user_ids": ["owner"], "placement_confirmer_user_ids": ["owner"]}
+    monkeypatch.setattr("vhin_placement.host_scopes_tools", lambda: False)  # an image from before PluginContribution.authorize
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        install(registry, config)
+    loaded = registry.build()
+    assert loaded.plugins == () and len(loaded.services) == 1  # routes and service still load; no unscoped tools reach other tenants
