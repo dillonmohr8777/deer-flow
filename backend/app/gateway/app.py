@@ -1474,6 +1474,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Input polishing API is mounted at /api/input-polish
     app.include_router(input_polish.router)
 
+    # Read-only A2A Agent Card discovery at /.well-known/agent.json (404 unless a2a.enabled)
+    from app.gateway.routers import a2a
+
+    app.include_router(a2a.router)
+
     # User-facing IM channel connection API is mounted at /api/channels
     app.include_router(channel_connections.router)
 
