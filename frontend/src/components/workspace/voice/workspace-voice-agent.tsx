@@ -957,7 +957,7 @@ export function WorkspaceVoiceDrawer({
     <section
       aria-label="MomoBot Max Live Voice Agent"
       data-testid="workspace-voice-drawer"
-      className="border-border bg-card/95 mx-auto my-2 w-full max-w-4xl shrink-0 rounded-2xl border px-3.5 py-3.5 shadow-md sm:px-5"
+      className="border-border bg-card/95 mx-auto mt-14 mb-2 w-full max-w-4xl shrink-0 rounded-2xl border px-3.5 py-3.5 shadow-md sm:px-5"
     >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
