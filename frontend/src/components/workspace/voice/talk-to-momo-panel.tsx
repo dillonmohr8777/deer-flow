@@ -8,6 +8,7 @@ import {
   StatusTag,
   WorkingState,
 } from "@/components/workspace/page-body";
+import { MomoVideoStage } from "@/components/workspace/voice/momo-video-stage";
 import type { ConnectOptions, VoiceConnection } from "@/core/voice/connect";
 import {
   buildDraftNote,
@@ -70,6 +71,24 @@ type Phase =
 const MIC_MESSAGE =
   "Momo needs your microphone. Allow microphone access for this site and try again.";
 
+const EXPLICIT_CONSENT_DECLINE_RE =
+  /\b(do not|don't|stop)\s+(transcrib|record|save|consent)\w*|\bi\s+(decline|opt\s*out|do\s+not\s+consent|don't\s+consent)\b/i;
+
+const OPENING_NO_RE =
+  /^\s*(no|nope|nah|no\s+thanks|no\s+thank\s+you|decline|stop)\b[.!?]*\s*$/i;
+
+function isVerbalConsentDecline(
+  line: TranscriptLine,
+  priorPersonLines: number,
+): boolean {
+  if (line.speaker !== "person" || !line.final) return false;
+  const text = line.text.trim();
+  if (!text) return false;
+  if (EXPLICIT_CONSENT_DECLINE_RE.test(text)) return true;
+  // On the person's opening response to Momo's consent notice, a bare "no" or "no thanks" withdraws consent.
+  return priorPersonLines === 0 && OPENING_NO_RE.test(text);
+}
+
 export function TalkToMomoPanel({
   clients,
   workspace,
@@ -90,6 +109,8 @@ export function TalkToMomoPanel({
   const [muted, setMuted] = useState(false);
   const [lines, setLines] = useState<TranscriptLine[]>([]);
   const [answerCount, setAnswerCount] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [agentSpeaking, setAgentSpeaking] = useState(false);
 
   const connection = useRef<VoiceConnection | null>(null);
   const finishing = useRef(false);
@@ -233,6 +254,8 @@ export function TalkToMomoPanel({
     setLines([]);
     setAnswerCount(0);
     setMuted(false);
+    setAudioLevel(0);
+    setAgentSpeaking(false);
     finishing.current = false;
     discarding.current = false;
     handoffFiled.current = false;
@@ -292,8 +315,26 @@ export function TalkToMomoPanel({
       opened = await deps.connect(session, {
         handlers,
         onTranscript: (line) => {
+          const priorPersonLines = transcript
+            .list()
+            .filter((item) => item.speaker === "person" && item.id !== line.id)
+            .length;
+          if (isVerbalConsentDecline(line, priorPersonLines)) {
+            declinedByPerson.current = true;
+            discarding.current = true;
+            if (live.current) {
+              live.current.consented = false;
+              live.current.declined = true;
+            }
+          }
           transcript.upsert(line);
           setLines(transcript.list());
+        },
+        onAudioLevel: (level) => {
+          if (mounted.current) setAudioLevel(level);
+        },
+        onAgentSpeaking: (speaking) => {
+          if (mounted.current) setAgentSpeaking(speaking);
         },
         onDisconnected: () => void finish(),
       });
@@ -363,7 +404,7 @@ export function TalkToMomoPanel({
             Talk to Momo
           </h2>
           <p className="text-muted-foreground text-sm">
-            Answer kickoff questions out loud with Momo, an AI assistant.
+            Answer kickoff questions live with the Momo Video &amp; Voice Agent.
           </p>
         </div>
         {phase.name === "live" && <StatusTag tone="active">Live</StatusTag>}
@@ -493,6 +534,14 @@ export function TalkToMomoPanel({
 
       {phase.name === "live" && (
         <div className="mt-3 flex flex-col gap-3">
+          <MomoVideoStage
+            clientName={selectedClient?.name ?? ""}
+            speaking={agentSpeaking}
+            audioLevel={audioLevel}
+            muted={muted}
+            latestCaption={lines[lines.length - 1]?.text}
+            answerCount={answerCount}
+          />
           <p className="bg-muted rounded p-3 text-sm">
             {phase.session.consent}
           </p>

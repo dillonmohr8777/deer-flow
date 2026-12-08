@@ -506,4 +506,82 @@ describe("TalkToMomoPanel", () => {
     ).toBeTruthy();
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it("renders the live Momo Video Agent stage, reacts to agent speech, and toggles local-only camera preview", async () => {
+    const stopTrack = rs.fn();
+    const fakeStream = Object.assign(new MediaStream(), {
+      getTracks: () => [{ stop: stopTrack }],
+    }) as unknown as MediaStream;
+    const getUserMedia = rs.fn(async () => fakeStream);
+    const originalMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    try {
+      const { deps, options } = fakeDeps();
+      await startCall(deps);
+
+      const stage = screen.getByTestId("momo-video-stage");
+      expect(stage.getAttribute("data-speaking")).toBe("false");
+
+      act(() => {
+        options().onAudioLevel?.(0.75);
+        options().onAgentSpeaking?.(true);
+        options().onTranscript({
+          id: "s-cap",
+          speaker: "momo",
+          text: "Let us walk through your kickoff goals.",
+          final: true,
+        });
+      });
+      expect(stage.getAttribute("data-speaking")).toBe("true");
+      expect(screen.getByTestId("momo-video-caption").textContent).toContain(
+        "Let us walk through your kickoff goals.",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Camera on" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("momo-local-camera")).toBeTruthy(),
+      );
+      expect(getUserMedia).toHaveBeenCalledWith({ video: true, audio: false });
+
+      fireEvent.click(screen.getByRole("button", { name: "End call" }));
+      await waitFor(() => expect(stopTrack).toHaveBeenCalled());
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
+  });
+
+  it("latches verbal consent withdrawal deterministically in the browser even without a model end_call", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+
+    act(() => {
+      options().onTranscript({
+        id: "s-decline",
+        speaker: "person",
+        text: "Please do not transcribe this call.",
+        final: true,
+      });
+    });
+
+    // Late handoff must be refused once verbal decline has latched.
+    const handoff = await options().handlers["momo.request_human"]({
+      reason: "late request",
+    });
+    expect(handoff.ok).toBe(false);
+
+    // Even if the model never calls end_call and the room simply closes, nothing is saved.
+    act(() => options().onDisconnected());
+    expect(
+      await screen.findByText(
+        "You chose not to continue, so nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
 });

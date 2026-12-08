@@ -28,6 +28,8 @@ export type ConnectOptions = {
   handlers: ReturnType<typeof createToolHandlers>;
   onTranscript: (line: TranscriptLine) => void;
   onDisconnected: () => void;
+  onAudioLevel?: (level: number) => void;
+  onAgentSpeaking?: (speaking: boolean) => void;
 };
 
 export class MicrophoneError extends Error {
@@ -83,16 +85,75 @@ export async function connectVoiceRoom(
     })();
   });
 
+  let stopMeter: (() => void) | null = null;
+  const clearMeter = () => {
+    stopMeter?.();
+    stopMeter = null;
+    options.onAudioLevel?.(0);
+    options.onAgentSpeaking?.(false);
+  };
+
+  const startAudioMeter = (track: RemoteTrack) => {
+    clearMeter();
+    if (!options.onAudioLevel && !options.onAgentSpeaking) return;
+    const mediaTrack = track.mediaStreamTrack;
+    if (
+      !mediaTrack ||
+      typeof window === "undefined" ||
+      typeof AudioContext === "undefined" ||
+      typeof MediaStream === "undefined"
+    ) {
+      return;
+    }
+    try {
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(new MediaStream([mediaTrack]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const samples = new Uint8Array(analyser.frequencyBinCount);
+      let rafId = 0;
+      let stopped = false;
+
+      const tick = () => {
+        if (stopped) return;
+        analyser.getByteTimeDomainData(samples);
+        let sumSq = 0;
+        for (const sample of samples) {
+          const normalized = (sample - 128) / 128;
+          sumSq += normalized * normalized;
+        }
+        const rms = Math.sqrt(sumSq / samples.length);
+        const level = Math.min(1, rms * 4.5);
+        options.onAudioLevel?.(level);
+        options.onAgentSpeaking?.(level > 0.06);
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+      stopMeter = () => {
+        stopped = true;
+        window.cancelAnimationFrame(rafId);
+        source.disconnect();
+        void ctx.close().catch(() => undefined);
+      };
+    } catch {
+      // Meter is purely visual; never break live audio if AudioContext fails.
+    }
+  };
+
   room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
     if (track.kind !== Track.Kind.Audio) return;
     const element = track.attach();
     element.hidden = true;
     document.body.appendChild(element);
+    startAudioMeter(track);
   });
   room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+    if (track.kind === Track.Kind.Audio) clearMeter();
     track.detach().forEach((element) => element.remove());
   });
   room.on(RoomEvent.Disconnected, () => {
+    clearMeter();
     room.remoteParticipants.forEach((participant) =>
       participant.audioTrackPublications.forEach((publication) =>
         publication.track?.detach().forEach((element) => element.remove()),
