@@ -269,6 +269,19 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     expect(onModeChange).toHaveBeenCalledWith("center");
   });
 
+  it("clears the absolute h-12 chat header in center-stage mode so Start live voice is unobstructed", () => {
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        mode="center"
+        workspaceName="Synthetic Sandbox"
+        onClose={() => undefined}
+      />,
+    );
+    const drawer = screen.getByTestId("workspace-voice-drawer");
+    expect(drawer.className).toContain("mt-14");
+  });
+
   it("formats a plain-English workspace chat brief without em dashes", () => {
     const brief = buildWorkspaceVoiceChatBrief(
       "Synthetic Workspace",
