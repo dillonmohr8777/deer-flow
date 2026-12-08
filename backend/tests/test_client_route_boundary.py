@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
 os.environ.setdefault("AUTH_JWT_SECRET", "test-secret-key-client-route-boundary-min-32")
@@ -259,10 +260,31 @@ def test_a_trailing_slash_and_the_method_case_do_not_change_the_answer():
 def _registered_calls():
     from app.gateway.app import create_app
 
+    all_methods = ("DELETE", "GET", "PATCH", "POST", "PUT")
     for route in create_app().routes:
         if isinstance(route, APIRoute):
             for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
                 yield route, method
+        elif isinstance(route, Route):
+            methods = sorted((route.methods or set(all_methods)) - {"HEAD", "OPTIONS"})
+            for method in methods:
+                yield route, method
+        elif isinstance(route, Mount):
+            for method in all_methods:
+                yield route, method
+
+
+def test_raw_starlette_mcp_route_is_covered_and_denied_to_clients():
+    from app.gateway.auth.pat import is_pat_allowed_route
+
+    calls = {(method, _concrete(route.path)) for route, method in _registered_calls()}
+    for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        assert (method, "/api/momo-mcp") in calls, f"/api/momo-mcp missing for {method}"
+        assert not is_client_allowed_route(method, "/api/momo-mcp")
+    for method in ("GET", "POST", "DELETE"):
+        assert is_pat_allowed_route(method, "/api/momo-mcp")
+    for method in ("PUT", "PATCH"):
+        assert not is_pat_allowed_route(method, "/api/momo-mcp")
 
 
 def _concrete(template: str) -> str:

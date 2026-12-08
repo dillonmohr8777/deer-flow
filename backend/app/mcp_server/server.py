@@ -171,14 +171,20 @@ async def visible_clients(session, identity: Identity, *, client_id: str | None 
     additionally admits the ``contributor`` assignment role. A user holding a
     ``client_contact`` assignment, or the client system role, gets nothing.
     """
+    from app.gateway.no_phi import configured_no_phi_slugs, operator_config, organization_is_no_phi
     from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
     from deerflow.persistence.organizations.model import OrganizationMemberRow, OrganizationRow
 
     if identity.system_role == CLIENT_ROLE:
         return []
+    if await organization_is_no_phi(identity.organization_id):
+        return []
+    slugs = configured_no_phi_slugs(operator_config())
     org = await session.get(OrganizationRow, identity.organization_id)
     member = await session.get(OrganizationMemberRow, (identity.organization_id, identity.user_id))
     if org is None or org.status != "active" or member is None or member.status != "active" or member.role not in _STAFF_ORG_ROLES:
+        return []
+    if bool(org.no_phi) or str(org.slug or "").strip().lower() in slugs:
         return []
     contact = await session.scalar(
         select(ClientAssignmentRow.client_id)
@@ -203,13 +209,34 @@ async def visible_clients(session, identity: Identity, *, client_id: str | None 
         agency = await session.get(OrganizationRow, bound.organization_id)
     if agency is None or agency.status != "active" or agency.customer_client_id is not None:
         return []
+    if bool(agency.no_phi) or str(agency.slug or "").strip().lower() in slugs:
+        return []
+    if agency.id != identity.organization_id and await organization_is_no_phi(agency.id):
+        return []
 
-    query = select(ClientRow).where(ClientRow.organization_id == agency.id, ClientRow.status == "active")
+    query = select(ClientRow).where(ClientRow.organization_id == agency.id, ClientRow.status == "active", ClientRow.no_phi.is_(False))
     if only_client is not None:
         query = query.where(ClientRow.id == only_client)
     if client_id is not None:
         query = query.where(ClientRow.id == client_id)
     rows = (await session.scalars(query.order_by(ClientRow.display_name, ClientRow.id))).all()
+    if rows:
+        candidate_ids = [row.id for row in rows]
+        customer_orgs = (
+            await session.execute(
+                select(OrganizationRow.customer_client_id, OrganizationRow.no_phi, OrganizationRow.slug).where(
+                    OrganizationRow.customer_client_id.in_(candidate_ids),
+                    OrganizationRow.status == "active",
+                )
+            )
+        ).all()
+        flagged_clients = {
+            cid
+            for cid, org_no_phi, slug in customer_orgs
+            if cid is not None and (bool(org_no_phi) or str(slug or "").strip().lower() in slugs)
+        }
+        if flagged_clients:
+            rows = [row for row in rows if row.id not in flagged_clients]
 
     if member.role in _ADMIN_ORG_ROLES:
         return [VisibleClient(row.id, row.display_name, row.status, member.role) for row in rows]
@@ -411,9 +438,19 @@ def build_momo_mcp() -> FastMCP:
 
             factory = _session_factory()
             async with factory() as session:
-                workspace_id = await session.scalar(select(OrganizationRow.id).where(OrganizationRow.customer_client_id == client.id, OrganizationRow.status == "active").order_by(OrganizationRow.created_at, OrganizationRow.id).limit(1))
-            if workspace_id is None:
+                workspace_ids = (
+                    await session.scalars(
+                        select(OrganizationRow.id)
+                        .where(OrganizationRow.customer_client_id == client.id, OrganizationRow.status == "active")
+                        .order_by(OrganizationRow.created_at, OrganizationRow.id)
+                        .limit(2)
+                    )
+                ).all()
+            if not workspace_ids:
                 return {"client_id": client.id, "client_name": client.display_name, "available": False, "message": "No report workspace is set up for this client yet."}
+            if len(workspace_ids) > 1:
+                return {"client_id": client.id, "client_name": client.display_name, "available": False, "message": "Multiple report workspaces are bound to this client; resolve the binding conflict before reading reports."}
+            workspace_id = workspace_ids[0]
             summary = await ReportsRepository(factory).get_summary(workspace_id, period=period)
             summary.pop("workspace_id", None)
             return {"client_id": client.id, "client_name": client.display_name, "available": True, "source": "stored report data, no live fetch", **summary}

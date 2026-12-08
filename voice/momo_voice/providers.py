@@ -39,6 +39,8 @@ def ensure_provider_allowed(config: VoiceWorkerConfig, meta: SessionMeta) -> Non
     gateway's ``voice.allow_openai_for_clients`` is true (carried in the signed
     token metadata). Staff conversations are not restricted.
     """
+    if meta.no_phi:
+        raise ProviderNotAllowed("Voice conversations are not allowed for no-PHI clients or workspaces")
     if config.provider == "openai" and meta.audience == "client" and not meta.allow_openai_for_clients:
         raise ProviderNotAllowed("OpenAI Realtime is not allowed for client conversations (voice.allow_openai_for_clients is false)")
 

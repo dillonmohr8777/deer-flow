@@ -162,3 +162,22 @@ async def test_staff_and_gemini_are_not_affected_by_the_client_rule():
     bad = FakeRequest("{}")
     await worker.screen_request(bad, VoiceWorkerConfig())
     assert bad.outcome == "rejected"
+
+
+async def test_no_phi_metadata_is_refused_in_worker_before_any_model_exists():
+    for bad_value in ("true", 1, None, [False]):
+        with pytest.raises(ValueError):
+            parse_metadata(json.dumps({**VALID, "no_phi": bad_value}))
+    assert parse_metadata(json.dumps({**VALID, "no_phi": False})).no_phi is False
+    assert parse_metadata(json.dumps({**VALID, "no_phi": True})).no_phi is True
+
+    for config in (VoiceWorkerConfig(provider="gemini"), OPENAI):
+        for audience in ("client", "staff"):
+            flagged = json.dumps({**VALID, "audience": audience, "no_phi": True, "allow_openai_for_clients": True})
+            models = []
+            with pytest.raises(ProviderNotAllowed):
+                await worker.run_conversation(FakeCtx(flagged), config, model_factory=lambda cfg: models.append(cfg), session_factory=FakeSession)
+            assert models == []
+            request = FakeRequest(flagged)
+            await worker.screen_request(request, config)
+            assert request.outcome == "rejected"

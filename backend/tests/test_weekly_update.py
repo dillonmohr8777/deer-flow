@@ -578,3 +578,11 @@ async def test_polish_is_skipped_for_no_phi_clients(org_world, engagements, monk
         assert "Everything is on track" in body["note"]
     else:
         assert len(model.calls) == 1 and body["polished"] is True
+
+
+def test_weekless_promise_fails_closed_as_held():
+    snap = _snap()
+    snap["promises"].append({"id": "p-no-week", "text": "Unscheduled commitment", "week": None, "source": "scope", "status": "open"})
+    draft = build_weekly_update(snap, 1, None)
+    assert draft.held is True
+    assert any(item.promise_id == "p-no-week" and item.status == MISSING_EVIDENCE for item in draft.promise_check)
