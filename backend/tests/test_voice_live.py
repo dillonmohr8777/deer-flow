@@ -526,3 +526,46 @@ def test_ws_live_bridge_enforces_no_phi_buffer_verification_and_draft_guard(seed
     assert [d["id"] for d in final_state["buffer_drafts"]] == ["draft-99", "draft-1"]
     assert any(e["type"] == "output_transcript" and "Draft staged" in e["text"] for e in events)
     assert any(e["type"] == "audio" and e["data"] == "AAAA" for e in events)
+
+
+def test_integration_concierge_checklist_and_step_updates():
+    import asyncio
+
+    state = voice_live.WorkspaceVoiceSessionState(
+        workspace_id="org-demo",
+        workspace_name="Synthetic Workspace Pt 2",
+        projects=[{"id": "p1", "name": "Launch Hub", "documents": [{"id": "d1", "name": "kit.md"}]}],
+        bound_buffer_channels=["chan-gbp-1"],
+        buffer_drafts=[{"id": "dr1", "status": "draft", "text": "Draft 1", "created_at": "now"}],
+    )
+    checklist = asyncio.run(state.run_tool("get_integration_checklist", {}))
+    assert checklist["ok"] is True
+    assert checklist["total_steps"] == 6
+    by_id = {s["id"]: s for s in checklist["steps"]}
+    assert by_id["brand_profile"]["status"] == "ready"
+    assert by_id["google_business_profile"]["status"] == "connected"
+    assert by_id["domain_hosting"]["status"] == "held_for_approval"
+
+    upd = asyncio.run(
+        state.run_tool(
+            "update_integration_step",
+            {
+                "step_id": "business_email",
+                "status": "in_progress",
+                "owner_note": "Owner signing into Google Workspace",
+                "send_to_momobot": True,
+            },
+        )
+    )
+    assert upd["ok"] is True
+    assert upd["queued_for_momobot"] is True
+    assert upd["auto_published"] is False
+    assert upd["dns_changed"] is False
+    snap = state.snapshot()
+    assert len(snap["pending_setup_actions"]) == 1
+    assert snap["pending_setup_actions"][0]["step_id"] == "business_email"
+
+    bad_status = asyncio.run(state.run_tool("update_integration_step", {"step_id": "business_email", "status": "deployed_live"}))
+    assert bad_status["ok"] is False
+    bad_step = asyncio.run(state.run_tool("update_integration_step", {"step_id": "unknown_step", "status": "ready"}))
+    assert bad_step["ok"] is False

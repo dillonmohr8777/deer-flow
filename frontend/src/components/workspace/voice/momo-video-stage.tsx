@@ -120,9 +120,15 @@ export function MomoVideoStage({
     0,
     Math.min(1, Number.isFinite(audioLevel) ? audioLevel : 0),
   );
-  const bars = [0.45, 0.8, 1.0, 0.72, 0.5].map((weight) =>
-    speaking ? Math.max(6, Math.round(6 + clampedLevel * weight * 20)) : 5,
-  );
+  const bars = [
+    0.32, 0.55, 0.78, 0.94, 0.68, 1.0, 0.84, 0.62, 0.92, 0.74, 0.88, 0.58, 0.42,
+    0.3,
+  ].map((weight, idx) => ({
+    height: speaking
+      ? Math.max(5, Math.round(5 + clampedLevel * weight * 20))
+      : 4,
+    accent: idx % 4 === 1 || idx === 5,
+  }));
 
   return (
     <div
@@ -192,13 +198,14 @@ export function MomoVideoStage({
               className="flex h-6 shrink-0 items-center gap-1 rounded-full bg-[#0E1417]/85 px-2.5 py-1"
               aria-hidden="true"
             >
-              {bars.map((height, idx) => (
+              {bars.map((bar, idx) => (
                 <span
                   key={idx}
                   className="w-1 rounded-full transition-[height] duration-75 motion-reduce:transition-none"
                   style={{
-                    height: `${height}px`,
-                    backgroundColor: speaking ? "#E27113" : "#3897CC",
+                    height: `${bar.height}px`,
+                    backgroundColor:
+                      speaking && bar.accent ? "#E27113" : "#3897CC",
                   }}
                 />
               ))}

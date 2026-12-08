@@ -282,6 +282,43 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     expect(drawer.className).toContain("mt-14");
   });
 
+  it("renders real moving Maya idle and speaking videos plus interactive 6-step setup concierge", () => {
+    const onSendToChat = rs.fn();
+    const onModeChange = rs.fn();
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        mode="center"
+        workspaceName="Synthetic Sandbox Pt 2"
+        accountIntro={{
+          project_count: 1,
+          project_names: [],
+          document_count: 12,
+          pending_approvals_count: 2,
+          buffer_connected: true,
+          integration_steps_total: 6,
+          integration_steps_ready: 3,
+        }}
+        onSendToChat={onSendToChat}
+        onModeChange={onModeChange}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByTestId("maya-video-idle")).toBeTruthy();
+    expect(screen.getByTestId("maya-video-speaking")).toBeTruthy();
+    expect(screen.getByTestId("integration-step-brand_profile")).toBeTruthy();
+    expect(screen.getByTestId("integration-step-business_email")).toBeTruthy();
+    expect(screen.getByTestId("integration-step-domain_hosting")).toBeTruthy();
+    expect(
+      screen.getByTestId("integration-step-google_business_profile"),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("integration-step-run-business_email"));
+    expect(onSendToChat).toHaveBeenCalledTimes(1);
+    expect(onSendToChat.mock.calls[0]?.[0]).toContain("Business Email");
+    expect(onModeChange).toHaveBeenCalledWith("mini");
+  });
+
   it("formats a plain-English workspace chat brief without em dashes", () => {
     const brief = buildWorkspaceVoiceChatBrief(
       "Synthetic Workspace",
