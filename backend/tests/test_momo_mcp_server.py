@@ -439,3 +439,80 @@ def test_current_week_uses_the_plan_week_containing_today():
     assert _current_week(snapshot, _date(2025, 12, 1)) == 1
     assert _current_week({"week_plan": [], "work_log": [{"week": 4}]}, _date(2026, 1, 1)) == 4
     assert _current_week({}, _date(2026, 1, 1)) == 1
+
+
+def test_no_phi_clients_and_workspaces_are_excluded_from_momo_mcp(env, monkeypatch):
+    from sqlalchemy import update
+
+    # Flag client-a as no_phi directly on ClientRow.
+    async def flag_client_a():
+        async with env.sf() as session:
+            await session.execute(update(ClientRow).where(ClientRow.id == "client-a").values(no_phi=True))
+            await session.commit()
+
+    asyncio.run(flag_client_a())
+
+    # Neither owner nor assigned AM sees client-a in list_my_clients or any per-client tool.
+    err, listed = call(env, "owner", "list_my_clients")
+    assert not err
+    assert {c["client_id"] for c in listed["clients"]} == {"client-b", "client-c"}
+
+    for tool_name, kwargs in [
+        ("get_client_report_summary", {"client_id": "client-a"}),
+        ("get_client_work_plan", {"client_id": "client-a"}),
+        ("get_engagement_snapshot", {"client_id": "client-a"}),
+        ("preview_weekly_update", {"client_id": "client-a"}),
+    ]:
+        for who in ("am-one", "owner", "owner-customer-ws"):
+            is_err, msg = call(env, who, tool_name, **kwargs)
+            assert is_err and UNAVAILABLE in msg, (tool_name, who, msg)
+
+    # A bound customer workspace flagged no_phi also excludes its client even when ClientRow.no_phi is False.
+    async def flag_customer_ws_and_unflag_row():
+        async with env.sf() as session:
+            await session.execute(update(ClientRow).where(ClientRow.id == "client-a").values(no_phi=False))
+            await session.execute(update(OrganizationRow).where(OrganizationRow.id == CUSTOMER_WS_A).values(no_phi=True))
+            await session.commit()
+
+    asyncio.run(flag_customer_ws_and_unflag_row())
+    err, listed_after = call(env, "owner", "list_my_clients")
+    assert not err
+    assert "client-a" not in {c["client_id"] for c in listed_after["clients"]}
+    is_err, msg = call(env, "am-one", "get_client_work_plan", client_id="client-a")
+    assert is_err and UNAVAILABLE in msg
+
+    # Flagging the agency workspace itself hides every client.
+    async def flag_agency():
+        async with env.sf() as session:
+            await session.execute(update(OrganizationRow).where(OrganizationRow.id == AGENCY).values(no_phi=True))
+            await session.commit()
+
+    asyncio.run(flag_agency())
+    err, empty = call(env, "owner", "list_my_clients")
+    assert not err and empty["clients"] == []
+
+
+def test_dual_bound_report_workspaces_refuse_instead_of_picking_oldest(env):
+    now = datetime.now(UTC)
+
+    async def bind_second_ws():
+        async with env.sf() as session:
+            session.add(
+                OrganizationRow(
+                    id="org-customer-alpha-2",
+                    slug="org-customer-alpha-2",
+                    name="Alpha workspace 2",
+                    status="active",
+                    storage_user_id="storage-org-customer-alpha-2",
+                    customer_client_id="client-a",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(bind_second_ws())
+    is_err, payload = call(env, "owner", "get_client_report_summary", client_id="client-a")
+    assert not is_err
+    assert payload["available"] is False
+    assert "Multiple report workspaces" in payload["message"]

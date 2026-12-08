@@ -230,10 +230,14 @@ def _promise_check(snapshot: dict, week: int, work_log: list[dict], titles: dict
     checks: list[PromiseCheckItem] = []
     for promise in _list(snapshot.get("promises")):
         due = _int(promise.get("week"))
-        if due is None or due > week:
+        promise_id = promise.get("id") if isinstance(promise.get("id"), str) else ""
+        base = {"promise_id": promise_id, "text": _text(promise.get("text")), "source": str(promise.get("source") or ""), "clause_ref": _text(promise.get("clause_ref")) or None}
+        if due is None:
+            checks.append(PromiseCheckItem(**base, status=MISSING_EVIDENCE, evidence=None, reason="Promise is missing a due week; set a due week before sending."))
+            continue
+        if due > week:
             continue
         overdue = due < week
-        promise_id = promise.get("id") if isinstance(promise.get("id"), str) else ""
         deliverables = linked.get(promise_id, set())
         # Evidence counts in the promise's own window; an overdue promise may also be proven by later catch-up work.
         entries = [e for e in work_log if e.get("deliverable_id") in deliverables and (_counts_for(e, cadences.get(e.get("deliverable_id"), "once"), due) or (overdue and due < (_int(e.get("week")) or 0) <= week))]
@@ -242,7 +246,6 @@ def _promise_check(snapshot: dict, week: int, work_log: list[dict], titles: dict
         blocked = [e for e in entries if e.get("state") == "blocked" and _int(e.get("week")) == week]
         own = _text(promise.get("evidence")) or None
         status = promise.get("status")
-        base = {"promise_id": promise_id, "text": _text(promise.get("text")), "source": str(promise.get("source") or ""), "clause_ref": _text(promise.get("clause_ref")) or None}
         prefix = f"Overdue (due week {due}): " if overdue else ""
         if overdue and (own or shipped) and status not in {"at_risk", "missed"}:
             continue  # An earlier promise that has since been proven is closed; nothing to hold.

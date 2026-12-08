@@ -85,6 +85,7 @@ async def test_client_contact_gets_token_for_own_client_only(org_world, livekit_
         "audience": "client",
         "user_identity": body["identity"],
         "allow_openai_for_clients": False,
+        "no_phi": False,
     }
     # No account id and no gateway credential travel to LiveKit.
     assert USER_B not in body["token"] and USER_B not in json.dumps(claims)
@@ -213,3 +214,31 @@ async def test_the_panel_notice_uses_the_same_words_as_the_gateway_and_the_worke
     persona = (root / "voice/momo_voice/persona.py").read_text(encoding="utf-8")
     assert voice.CONSENT_LINE in panel_words
     assert voice.CONSENT_LINE in persona
+
+
+async def test_no_phi_client_or_workspace_cannot_mint_voice_token(org_world, livekit_env):  # noqa: F811
+    from sqlalchemy import update
+
+    from deerflow.persistence.clients.model import ClientRow
+    from deerflow.persistence.organizations.model import OrganizationRow
+
+    await _seed(org_world)
+    async with org_world() as session:
+        await session.execute(update(ClientRow).where(ClientRow.id == "client-a").values(no_phi=True))
+        await session.commit()
+
+    async with _http(_app(org_world, ENABLED)) as client:
+        flagged_staff = await client.post(URL, headers=auth_headers(USER_A, ORG_S), json={"client_id": "client-a"})
+        flagged_client = await client.post(URL, headers=auth_headers(USER_B, ORG_S), json={"client_id": "client-a"})
+        unflagged = await client.post(URL, headers=auth_headers(USER_C, ORG_S), json={"client_id": "client-b"})
+    assert flagged_staff.status_code == 404
+    assert flagged_client.status_code == 404
+    assert unflagged.status_code == 200
+
+    # Flagging the workspace itself also blocks every client in it.
+    async with org_world() as session:
+        await session.execute(update(OrganizationRow).where(OrganizationRow.id == ORG_S).values(no_phi=True))
+        await session.commit()
+    async with _http(_app(org_world, ENABLED)) as client:
+        ws_flagged = await client.post(URL, headers=auth_headers(USER_C, ORG_S), json={"client_id": "client-b"})
+    assert ws_flagged.status_code == 404

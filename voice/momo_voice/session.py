@@ -22,6 +22,9 @@ class SessionMeta:
     # Copied from the gateway's ``voice.allow_openai_for_clients``. Missing or
     # not a real boolean means False, so an old or odd token never opens OpenAI.
     allow_openai_for_clients: bool = False
+    # Set by the gateway no-PHI check. A True value (or non-boolean value) is
+    # refused before any realtime model connection is opened.
+    no_phi: bool = False
 
 
 def parse_metadata(raw: str | None) -> SessionMeta:
@@ -44,4 +47,7 @@ def parse_metadata(raw: str | None) -> SessionMeta:
     name = data.get("client_name")
     name = name.strip()[:MAX_CLIENT_NAME] if isinstance(name, str) else ""
     allow_openai = data.get("allow_openai_for_clients") is True
-    return SessionMeta(client_name=name, audience=audience, allow_openai_for_clients=allow_openai, **fields)
+    raw_no_phi = data.get("no_phi", False)
+    if not isinstance(raw_no_phi, bool):
+        raise ValueError("metadata no_phi is invalid")
+    return SessionMeta(client_name=name, audience=audience, allow_openai_for_clients=allow_openai, no_phi=raw_no_phi, **fields)

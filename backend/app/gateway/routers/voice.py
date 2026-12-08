@@ -36,9 +36,13 @@ from typing import Any
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
 
 from app.gateway.deps import get_config, record_audit_event
+from app.gateway.no_phi import configured_no_phi_slugs, organization_is_no_phi
 from app.gateway.routers import client_portal
+from deerflow.persistence.clients.model import ClientRow
+from deerflow.persistence.organizations.model import OrganizationRow
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +163,38 @@ async def voice_status(response: Response, config=Depends(get_config)) -> dict:
     return {"enabled": voice_settings(config).enabled}
 
 
+async def _voice_client_is_no_phi(org: str, client_id: str, config: Any) -> bool:
+    """Fail-closed no-PHI check for voice sessions: workspace, client row, or bound customer workspace."""
+    if await organization_is_no_phi(org, config):
+        return True
+    slugs = configured_no_phi_slugs(config)
+    async with client_portal._sf()() as session:
+        org_row = (
+            await session.execute(
+                select(OrganizationRow.slug, OrganizationRow.no_phi, ClientRow.no_phi)
+                .outerjoin(ClientRow, ClientRow.id == OrganizationRow.customer_client_id)
+                .where(OrganizationRow.id == org)
+            )
+        ).first()
+        if org_row is None:
+            return True
+        org_slug, org_flag, bound_client_flag = org_row
+        if bool(org_flag) or bool(bound_client_flag) or str(org_slug or "").strip().lower() in slugs:
+            return True
+        client_flag = await session.scalar(select(ClientRow.no_phi).where(ClientRow.id == client_id))
+        if client_flag is None or bool(client_flag):
+            return True
+        bound_orgs = (
+            await session.execute(
+                select(OrganizationRow.no_phi, OrganizationRow.slug).where(
+                    OrganizationRow.customer_client_id == client_id,
+                    OrganizationRow.status == "active",
+                )
+            )
+        ).all()
+    return any(bool(bound_flag) or str(slug or "").strip().lower() in slugs for bound_flag, slug in bound_orgs)
+
+
 @router.post("/session")
 async def create_voice_session(body: VoiceSessionBody, request: Request, response: Response, config=Depends(get_config)) -> dict:
     response.headers["Cache-Control"] = "no-store"
@@ -170,6 +206,8 @@ async def create_voice_session(body: VoiceSessionBody, request: Request, respons
     actor, org, admin, external = await client_portal._identity(request)
     clients = await client_portal._client_ids(actor, org, admin, external)
     if body.client_id not in clients:
+        raise HTTPException(404, "Client not found")
+    if await _voice_client_is_no_phi(org, body.client_id, config):
         raise HTTPException(404, "Client not found")
     api_key = os.environ.get(settings.api_key_env, "")
     api_secret = os.environ.get(settings.api_secret_env, "")
@@ -193,6 +231,7 @@ async def create_voice_session(body: VoiceSessionBody, request: Request, respons
         "audience": audience,
         "user_identity": identity,
         "allow_openai_for_clients": settings.allow_openai_for_clients,
+        "no_phi": False,
     }
     issued = int(time.time())
     token = mint_join_token(api_key=api_key, api_secret=api_secret, identity=identity, room=room, ttl_seconds=settings.token_ttl_seconds, agent_name=settings.agent_name, metadata=metadata, now=issued)
