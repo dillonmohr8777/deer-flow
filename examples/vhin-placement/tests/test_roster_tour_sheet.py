@@ -205,7 +205,7 @@ def test_tour_sheet_fails_closed_on_contacts_blanks_and_other_workspaces(tmp_pat
             source_ref="synthetic:stpete",
             email="sp@example.test",
             phone="+1 (813) 555-0189",
-            location="123 Oak St., St. Petersburg, FL",
+            location="Oak St East, St. Petersburg, FL",
         )
         st_pete_row = post(client, "/referrals", st_pete_data).json()
         st_pete_page = client.get(f"/api/vhin/referrals/{st_pete_row['id']}/tour-sheet")
