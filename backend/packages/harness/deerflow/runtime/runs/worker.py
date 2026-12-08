@@ -92,6 +92,7 @@ from deerflow.runtime.user_context import (
     AUTHENTICATED_CONTEXT_MARKER,
     AUTHENTICATED_CONTEXT_MARKER_KEY,
     PRIVATE_MCP_SESSION_CONTEXT_KEY,
+    PRIVATE_MCP_SESSION_MARKER,
     WORKSPACE_IDENTITY_CONTEXT_KEYS,
     get_current_user,
     get_effective_user_id,
@@ -602,6 +603,8 @@ def _build_runtime_context(
                 value = caller_context.get(key)
                 if value is not None:
                     runtime_ctx[key] = value
+            if caller_context.get(PRIVATE_MCP_SESSION_CONTEXT_KEY) is PRIVATE_MCP_SESSION_MARKER:
+                runtime_ctx[PRIVATE_MCP_SESSION_CONTEXT_KEY] = PRIVATE_MCP_SESSION_MARKER
             if STAFF_MEMORY_SCOPE_KEY in caller_context:
                 scope = caller_context[STAFF_MEMORY_SCOPE_KEY]
                 # An authenticated host denial must not downgrade to legacy memory.
@@ -670,6 +673,8 @@ def _pin_authenticated_identity_context(config: dict, runtime_context: dict[str,
         value = caller_context.get(key)
         if value is not None:
             runtime_context[key] = value
+    if caller_context.get(PRIVATE_MCP_SESSION_CONTEXT_KEY) is PRIVATE_MCP_SESSION_MARKER:
+        runtime_context[PRIVATE_MCP_SESSION_CONTEXT_KEY] = PRIVATE_MCP_SESSION_MARKER
     # Keep the capability alive through agent assembly so
     # ``resolve_config_user_id`` can distinguish these storage fields from a
     # standalone caller's context.  It is removed immediately after assembly,
@@ -718,6 +723,7 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
         configurable.pop(MOMENTUM_SDK_CONTEXT_KEY, None)
         configurable.pop(WSL_DIAGNOSTICS_CONTEXT_KEY, None)
         configurable.pop(OWNED_CHILDREN_CONTEXT_KEY, None)
+        configurable.pop(PRIVATE_MCP_SESSION_CONTEXT_KEY, None)
         configurable.pop(STAFF_MEMORY_SCOPE_KEY, None)
     existing_context = config.get("context")
     if isinstance(existing_context, dict):

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
 os.environ.setdefault("AUTH_JWT_SECRET", "test-secret-key-client-route-boundary-min-32")
@@ -28,6 +29,8 @@ CLIENT_REACHABLE_ROUTES = [
     "DELETE /api/threads/{thread_id}/uploads/{filename}",
     "GET /api/workspaces",
     "GET /api/client-portal/clients",
+    "GET /api/client-reports/{client_id}/summary",
+    "GET /api/voice/session",
     "GET /api/client-portal/threads",
     "GET /api/client-portal/threads/{thread_id}",
     "GET /api/client-portal/threads/{thread_id}/messages/{message_id}/attachments/{name}",
@@ -93,6 +96,7 @@ CLIENT_REACHABLE_ROUTES = [
     "POST /api/v1/auth/mfa/disable",
     "POST /api/v1/auth/mfa/enroll/confirm",
     "POST /api/v1/auth/mfa/enroll/start",
+    "POST /api/voice/session",
     "PUT /api/threads/{thread_id}/goal",
     "PUT /api/threads/{thread_id}/runs/{run_id}/feedback",
 ]
@@ -174,6 +178,15 @@ INTERNAL_CALLS = [
     ("POST", "/api/input-polish"),
     ("GET", "/api/assistants/x"),
     ("GET", "/api/knowledge/retrieval-catalog/datasets"),
+    ("GET", "/api/reports/summary"),
+    ("GET", "/api/reports/leads"),
+    ("GET", "/api/reports/connectors"),
+    ("POST", "/api/reports/connectors/google_ads/bind"),
+    ("GET", "/api/client-reports/x"),
+    ("GET", "/api/client-reports/x/summary/leads"),
+    ("POST", "/api/client-reports/x/summary"),
+    ("GET", "/api/engagements/x"),
+    ("GET", "/api/weekly-updates/x/preview"),
 ]
 
 
@@ -181,6 +194,30 @@ INTERNAL_CALLS = [
 def test_the_chat_routes_a_client_needs_are_allowed(entry):
     method, template = entry.split(" ", 1)
     assert is_client_allowed_route(method, _concrete(template))
+
+
+def test_a_client_reaches_the_voice_session_route_and_no_other_voice_path():
+    assert is_client_allowed_route("GET", "/api/voice/session")
+    assert is_client_allowed_route("POST", "/api/voice/session")
+    assert is_client_allowed_route("POST", "/api/voice/session/")
+    for method in ("PUT", "PATCH", "DELETE"):
+        assert not is_client_allowed_route(method, "/api/voice/session")
+    for path in (
+        "/api/voice",
+        "/api/voice/",
+        "/api/voice/sessions",
+        "/api/voice/session/x",
+        "/api/voice/session/x/token",
+        "/api/voice/token",
+        "/api/voice/transcripts",
+        "/api/voice/admin",
+        "/api/voice/session/../admin",
+    ):
+        for method in ("GET", "POST"):
+            assert not is_client_allowed_route(method, path), (method, path)
+    # The allowlist admits nothing new that is registered under /api/voice.
+    voice_reachable = sorted(f"{method} {route.path}" for route, method in _registered_calls() if route.path.startswith("/api/voice") and is_client_allowed_route(method, _concrete(route.path)))
+    assert voice_reachable == ["GET /api/voice/session", "POST /api/voice/session"]
 
 
 def test_the_agents_api_admits_reading_one_agent_but_never_the_name_probe_or_management():
@@ -223,10 +260,31 @@ def test_a_trailing_slash_and_the_method_case_do_not_change_the_answer():
 def _registered_calls():
     from app.gateway.app import create_app
 
+    all_methods = ("DELETE", "GET", "PATCH", "POST", "PUT")
     for route in create_app().routes:
         if isinstance(route, APIRoute):
             for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
                 yield route, method
+        elif isinstance(route, Route):
+            methods = sorted((route.methods or set(all_methods)) - {"HEAD", "OPTIONS"})
+            for method in methods:
+                yield route, method
+        elif isinstance(route, Mount):
+            for method in all_methods:
+                yield route, method
+
+
+def test_raw_starlette_mcp_route_is_covered_and_denied_to_clients():
+    from app.gateway.auth.pat import is_pat_allowed_route
+
+    calls = {(method, _concrete(route.path)) for route, method in _registered_calls()}
+    for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        assert (method, "/api/momo-mcp") in calls, f"/api/momo-mcp missing for {method}"
+        assert not is_client_allowed_route(method, "/api/momo-mcp")
+    for method in ("GET", "POST", "DELETE"):
+        assert is_pat_allowed_route(method, "/api/momo-mcp")
+    for method in ("PUT", "PATCH"):
+        assert not is_pat_allowed_route(method, "/api/momo-mcp")
 
 
 def _concrete(template: str) -> str:

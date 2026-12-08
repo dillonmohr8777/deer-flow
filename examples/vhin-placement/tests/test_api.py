@@ -19,10 +19,16 @@ from vhin_placement.store import Store, put, records
 BASE = datetime(2026, 10, 20, 20, tzinfo=UTC)
 
 
-def build_test_app(data_dir, user_id="owner", organization_id="vhin", auth_source="session", principal=True, csrf=False):
+def build_test_app(data_dir, user_id="owner", organization_id="vhin", auth_source="session", principal=True, csrf=False, service_config=None):
     """Test-only host adapter; never install this identity stub in a real Gateway."""
     service = Service(
-        {"data_dir": str(data_dir), "organization_id": "vhin", "allowed_user_ids": ["owner", "coordinator"], "placement_confirmer_user_ids": ["owner"]}
+        {
+            "data_dir": str(data_dir),
+            "organization_id": "vhin",
+            "allowed_user_ids": ["owner", "coordinator"],
+            "placement_confirmer_user_ids": ["owner"],
+            **(service_config or {}),
+        }
     )
     asyncio.run(service.start(None))
     app = FastAPI()

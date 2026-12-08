@@ -224,6 +224,9 @@ def _append_client_work_plan_tools_if_bound(tools: list, cfg: dict) -> None:
         from deerflow.tools.builtins.client_work_plan import read_client_work_plan, update_client_work_plan
 
         _append_named_tools_without_conflicts(tools, [read_client_work_plan, update_client_work_plan], kind="Client work plan")
+        from deerflow.tools.builtins.engagement_tools import check_plan_against_contract, propose_kickoff_questions, read_engagement_snapshot, record_kickoff_notes
+
+        _append_named_tools_without_conflicts(tools, [read_engagement_snapshot, propose_kickoff_questions, record_kickoff_notes, check_plan_against_contract], kind="Client engagement")
 
 
 def _get_runtime_config(config: RunnableConfig) -> dict:
@@ -1034,7 +1037,17 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
     from deerflow.tools.client_work_plan_access import CLIENT_WORK_PLAN_TOOL_NAMES, matching_client_work_plan_access
 
     if tool_names is not None and matching_client_work_plan_access(cfg) is not None:
-        tool_names = [*tool_names, *CLIENT_WORK_PLAN_TOOL_NAMES]
+        from deerflow.tools.engagement_access import ENGAGEMENT_TOOL_NAMES
+
+        tool_names = [*tool_names, *CLIENT_WORK_PLAN_TOOL_NAMES, *ENGAGEMENT_TOOL_NAMES]
+    if tool_names is not None and not is_bootstrap and not cfg.get("is_subagent") and not cfg.get("channel_name"):
+        # A workspace-scoped plugin (see PluginContribution.authorize) accepted this exact organization
+        # and person and names this agent, so its tools pass the agent's allowlist. Every other agent's
+        # ceiling stands, and channel, subagent and bootstrap runs get none.
+        from deerflow.extensions import get_agent_build_extensions, resolve_run_extensions
+        from deerflow.extensions.plugin_tools import scoped_plugin_tool_names
+
+        tool_names = [*tool_names, *scoped_plugin_tool_names(resolve_run_extensions(cfg) or get_agent_build_extensions(), cfg, agent_name)]
     public_news_channel = cfg.get("public_news_channel") is True
     if public_news_channel:
         if is_bootstrap or agent_name != "ai-tech-news" or agent_config is None:

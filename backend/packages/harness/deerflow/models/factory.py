@@ -1,4 +1,7 @@
+import asyncio
 import logging
+import threading
+from typing import Any
 
 from langchain.chat_models import BaseChatModel
 from langchain_openai.chat_models.base import BaseChatOpenAI
@@ -9,6 +12,113 @@ from deerflow.reflection import resolve_class
 from deerflow.tracing import build_tracing_callbacks
 
 logger = logging.getLogger(__name__)
+
+# Explicit sampling-parameter allowlist for per-caller ``model_overrides`` (Daybreak DB-001).
+# Prevents untrusted/caller overrides from replacing provider endpoints, credentials,
+# headers, HTTP clients, callbacks, or rate limiters.
+_ALLOWED_MODEL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "temperature",
+        "max_tokens",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "stop",
+    }
+)
+
+# Loop-scoped async httpx client cache for OpenAI-compatible models.
+# ``langchain_openai``'s default ``_cached_async_httpx_client`` uses a process-global
+# ``@lru_cache``, which shares one ``httpx2``/``httpcore2`` connection pool across both
+# the main FastAPI event loop and ``SubagentExecutor``'s isolated event loop — causing
+# ``RuntimeError: <asyncio.locks.Event ...> is bound to a different event loop`` whenever
+# a subagent reuses an idle keep-alive socket opened by the main loop.
+# Keyed by ``id(loop)`` inside a locked plain dict rather than ``WeakKeyDictionary`` so
+# non-weakref-able loop implementations (such as uvloop) work safely and GC finalizers
+# never mutate the cache outside ``_LOOP_ASYNC_CLIENT_LOCK``.
+_LOOP_ASYNC_CLIENT_LOCK = threading.Lock()
+_LOOP_ASYNC_CLIENTS: dict[int, tuple[asyncio.AbstractEventLoop, dict[tuple[Any, ...], Any]]] = {}
+
+
+def _prune_closed_loops_locked() -> None:
+    stale = [lid for lid, (loop_ref, _) in _LOOP_ASYNC_CLIENTS.items() if loop_ref.is_closed()]
+    for lid in stale:
+        _LOOP_ASYNC_CLIENTS.pop(lid, None)
+
+
+def _apply_loop_isolated_async_httpx_client(model_class: type, model_settings_from_config: dict, kwargs: dict) -> None:
+    """Pin OpenAI-compatible async HTTP pools to the current running event loop."""
+    if not issubclass(model_class, BaseChatOpenAI):
+        return
+    if model_settings_from_config.get("http_async_client") is not None or kwargs.get("http_async_client") is not None:
+        return
+    if model_settings_from_config.get("openai_proxy") or kwargs.get("openai_proxy"):
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if running_loop.is_closed():
+        return
+    try:
+        from langchain_openai.chat_models._client_utils import _build_async_httpx_client
+    except Exception:
+        return
+
+    base_url = kwargs.get("base_url") or kwargs.get("openai_api_base") or model_settings_from_config.get("base_url") or model_settings_from_config.get("openai_api_base")
+    timeout = kwargs.get("timeout", kwargs.get("request_timeout", model_settings_from_config.get("timeout", model_settings_from_config.get("request_timeout"))))
+    raw_sock_opts = kwargs.get("http_socket_options", model_settings_from_config.get("http_socket_options"))
+    socket_options = tuple(tuple(opt) for opt in raw_sock_opts) if raw_sock_opts else ()
+    cache_key = (base_url, timeout, socket_options)
+    try:
+        hash(cache_key)
+    except TypeError:
+        # Unhashable httpx.Timeout / options already bypass langchain_openai's global lru_cache.
+        return
+
+    loop_id = id(running_loop)
+    with _LOOP_ASYNC_CLIENT_LOCK:
+        _prune_closed_loops_locked()
+        entry = _LOOP_ASYNC_CLIENTS.get(loop_id)
+        if entry is None or entry[0] is not running_loop:
+            per_loop: dict[tuple[Any, ...], Any] = {}
+            _LOOP_ASYNC_CLIENTS[loop_id] = (running_loop, per_loop)
+        else:
+            per_loop = entry[1]
+        client = per_loop.get(cache_key)
+        if client is None or getattr(client, "is_closed", False):
+            client = _build_async_httpx_client(base_url, timeout, socket_options)
+            per_loop[cache_key] = client
+    model_settings_from_config["http_async_client"] = client
+
+
+async def aclose_loop_async_httpx_clients(loop: asyncio.AbstractEventLoop | None = None) -> int:
+    """Close and evict all cached async httpx clients bound to *loop* (or the running loop)."""
+    target_loop = loop
+    if target_loop is None:
+        try:
+            target_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+    with _LOOP_ASYNC_CLIENT_LOCK:
+        entry = _LOOP_ASYNC_CLIENTS.pop(id(target_loop), None)
+        _prune_closed_loops_locked()
+    if entry is None or entry[0] is not target_loop or not entry[1]:
+        return 0
+    per_loop = entry[1]
+    closed = 0
+    for client in per_loop.values():
+        if getattr(client, "is_closed", False):
+            continue
+        aclose = getattr(client, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+                closed += 1
+            except Exception:
+                logger.debug("Failed closing loop-scoped async httpx client during teardown", exc_info=True)
+    return closed
 
 
 def _deep_merge_dicts(base: dict | None, override: dict) -> dict:
@@ -238,6 +348,9 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # dropping max_tokens, thinking disable-paths) still governs the merged
     # value exactly as it would a profile-native one.
     if model_overrides:
+        disallowed = [key for key in model_overrides if key not in _ALLOWED_MODEL_OVERRIDE_KEYS]
+        if disallowed:
+            raise ValueError(f"Unsupported model_overrides key(s): {', '.join(sorted(disallowed))}")
         model_settings_from_config.update({key: value for key, value in model_overrides.items() if value is not None})
     # The per-request reasoning effort layers the same way. The regular lead-agent
     # build forwards the key even when None (neither the request nor the custom
@@ -290,6 +403,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # heuristics (stream_usage default below / stream_chunk_timeout) see the canonical endpoint key.
     _normalize_openai_base_url(model_class, model_settings_from_config)
     _apply_stream_chunk_timeout_default(model_class, model_settings_from_config)
+    _apply_loop_isolated_async_httpx_client(model_class, model_settings_from_config, kwargs)
 
     # For Codex Responses API models: map thinking mode to reasoning_effort
     if is_codex_model:

@@ -107,8 +107,37 @@ def test_curriculum_is_well_formed():
     assert len(momobot["lessons"]) == 6
     assert momobot["lessons"][0]["id"] == "momobot-01-meet-momo"
     assert all(lesson["video_slot"] is None for lesson in momobot["lessons"])
-    assert len(ACADEMY_VIDEO_STEMS) == 17
-    assert {"00-platform-tour", "staff-quick-start-20261104", "14-week-by-week", "15-month-by-month"} <= ACADEMY_VIDEO_STEMS
+    existing_stems = {
+        "00-platform-tour",
+        "staff-quick-start-20261104",
+        "01-ai-at-work",
+        "02-momo-handoff",
+        "03-terminal-work-stack",
+        "04-account-client-success",
+        "05-sales-outbound",
+        "06-360-operations",
+        "07-editing-design",
+        "08-web-development",
+        "09-seo-local-ai",
+        "10-paid-media",
+        "11-content-social",
+        "12-leadership-ops",
+        "13-crm-automation-admin",
+        "14-week-by-week",
+        "15-month-by-month",
+    }
+    new_stems = [
+        "16-video-stack",
+        "17-momo-ads",
+        "18-footage-to-cut",
+        "19-lessons-in-my-voice",
+        "20-video-qa-release",
+    ]
+    assert ACADEMY_VIDEO_STEMS == existing_stems.union(new_stems)
+    video_production = next(track for track in TRACKS if track["id"] == "work-video-production")
+    assert [(lesson["id"], lesson["video_slot"]) for lesson in video_production["lessons"]] == [
+        (f"work-{stem}", stem) for stem in new_stems
+    ]
     roles = next(track for track in TRACKS if track["id"] == "work-roles")
     assert len(roles["lessons"]) == 10
     assert TRACKS[0]["id"] == "work-foundations"

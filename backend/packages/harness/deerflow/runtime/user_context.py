@@ -34,6 +34,7 @@ a background task must *not* see the foreground user, wrap it with
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -450,3 +451,21 @@ def resolve_user_id(
         # rather than ripple a type change through every caller.
         return str(user.id)
     return value
+
+
+_AUTH_DISABLED_ENV_VAR: Final[str] = "DEER_FLOW_AUTH_DISABLED"
+_PRODUCTION_ENV_VARS: Final[tuple[str, ...]] = ("DEER_FLOW_ENV", "ENVIRONMENT")
+_PRODUCTION_ENV_VALUES: Final[frozenset[str]] = frozenset({"prod", "production"})
+
+
+def is_explicit_production_environment() -> bool:
+    return any(os.environ.get(name, "").strip().lower() in _PRODUCTION_ENV_VALUES for name in _PRODUCTION_ENV_VARS)
+
+
+def is_auth_disabled_requested() -> bool:
+    return os.environ.get(_AUTH_DISABLED_ENV_VAR) == "1"
+
+
+def is_auth_disabled_env() -> bool:
+    """Single source of truth for auth-disabled mode across gateway and harness."""
+    return is_auth_disabled_requested() and not is_explicit_production_environment()

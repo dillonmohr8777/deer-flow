@@ -43,6 +43,15 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         (_GET, rf"^/api/models(/{_ID})?$"),
         (_GET, r"^/api/momobot-brand/(kit|about|assets/.+)$"),
         (_GET, r"^/api/suggestions/config$"),
+        # The client's own report summary: consolidated numbers and plain
+        # highlights, no lead names or account refs. The router answers 404
+        # unless the active workspace is the caller's customer workspace bound
+        # to exactly this client. The staff /api/reports/* surface stays closed.
+        (_GET, rf"^/api/client-reports/{_ID}/summary$"),
+        # Talk to Momo: GET says only whether voice is on, POST mints a join
+        # token. The router answers 404 unless voice is enabled and the caller
+        # can see the client in the portal roster, and rate limits minting.
+        (frozenset({"GET", "POST"}), r"^/api/voice/session$"),
         # The agents API, read-only. The router narrows it to MomoBot Max plus
         # the agents of the client's own dedicated workspace (``momobot_max.py``);
         # ``check`` is a management probe and stays closed.
@@ -60,6 +69,9 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         # No wildcard subtree: future send/book/operator routes remain closed.
         (_GET, r"^/api/vhin/(state|recommendations|regulations)$"),
         (_GET, rf"^/api/vhin/referrals/{_ID}$"),
+        (_GET, rf"^/api/vhin/referrals/{_ID}/tour-sheet(\.pdf)?$"),
+        (_GET, r"^/api/vhin/tour-sheets(\.pdf)?$"),
+        (frozenset({"PATCH"}), rf"^/api/vhin/communities/{_ID}$"),
         (_GET, rf"^/api/vhin/tour-plans/{_ID}/calendar\.ics$"),
         (_GET, r"^/api/vhin/regulations/[A-Za-z]{2}/(search|unit)$"),
         (_GET, r"^/api/vhin/dashboard(/(index\.html|app\.js|style\.css))?$"),

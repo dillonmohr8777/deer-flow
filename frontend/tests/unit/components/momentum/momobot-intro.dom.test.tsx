@@ -1,11 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import LoginPage from "@/app/(auth)/login/page";
 import { useIntroMotion } from "@/components/momentum/momobot/intro-motion";
@@ -43,77 +37,65 @@ function Intro() {
 }
 
 let play: ReturnType<typeof rs.spyOn>;
-let pause: ReturnType<typeof rs.spyOn>;
-/** Lets the idle loader mount the collage, then flushes decode promises. */
-async function settle(ms: number) {
-  await act(async () => {
-    await rs.advanceTimersByTimeAsync(ms);
-  });
-}
 
 beforeEach(() => {
   play = rs
     .spyOn(HTMLMediaElement.prototype, "play")
     .mockResolvedValue(undefined);
-  pause = rs
-    .spyOn(HTMLMediaElement.prototype, "pause")
-    .mockImplementation(() => undefined);
-  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  // The collage waits for idle; happy-dom may not have requestIdleCallback.
-  Object.defineProperty(window, "requestIdleCallback", {
-    configurable: true,
-    value: undefined,
-  });
+  rs.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(
+    () => undefined,
+  );
 });
 
 afterEach(() => {
   cleanup();
-  rs.useRealTimers();
   rs.restoreAllMocks();
 });
 
 describe("MomoBot intro", () => {
-  it("plays the collage film only after the page settles", async () => {
+  it("renders a still collage background with no looping video or doves", () => {
     mockMedia({ reduce: false });
     const { container } = render(<Intro />);
-    const film = container.querySelector("video")!;
-    expect(film.getAttribute("poster")).toBe(
-      "/momentum/films/momo-collage.webp",
-    );
-    expect(film.getAttribute("preload")).toBe("none");
+    const img = container.querySelector("img");
+    expect(img?.getAttribute("src")).toBe("/momentum/films/momo-collage.webp");
+    expect(container.querySelector("video")).toBeNull();
+    expect(container.querySelector("[data-tone] svg")).toBeNull();
     expect(play).not.toHaveBeenCalled();
-    await settle(250);
-    expect(play).toHaveBeenCalledTimes(1);
   });
 
-  it("pause control holds the film and play resumes it", async () => {
+  it("pause control toggles motion state for foreground motion", () => {
     mockMedia({ reduce: false });
     const { container } = render(<Intro />);
-    await settle(250);
+    expect(
+      container.querySelector("[data-live]")?.getAttribute("data-live"),
+    ).toBe("true");
+
     fireEvent.click(screen.getByRole("button", { name: "Pause motion" }));
-    expect(pause).toHaveBeenCalled();
     expect(
       container.querySelector("[data-live]")?.getAttribute("data-live"),
     ).toBe("false");
 
     fireEvent.click(screen.getByRole("button", { name: "Play motion" }));
-    expect(play).toHaveBeenCalledTimes(2);
+    expect(
+      container.querySelector("[data-live]")?.getAttribute("data-live"),
+    ).toBe("true");
   });
 
-  it("reduced motion shows a still collage and no doves", async () => {
+  it("reduced motion shows the still collage and hides the motion toggle", () => {
     mockMedia({ reduce: true });
     const { container } = render(<Intro />);
-    await settle(250);
-    expect(container.querySelector("video")?.getAttribute("poster")).toBe(
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(
       "/momentum/films/momo-collage.webp",
     );
+    expect(container.querySelector("video")).toBeNull();
     expect(play).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /motion/ })).toBeNull();
     expect(container.querySelector("svg")).toBeNull();
   });
 });
+
 describe("sign in", () => {
-  it("names the product in the heading: Sign in to MomoBot", async () => {
+  it("names the product in the heading: Sign in to MomoBot", () => {
     mockMedia({ reduce: true });
     rs.spyOn(globalThis, "fetch").mockImplementation(
       async () =>
@@ -125,6 +107,5 @@ describe("sign in", () => {
     ).toBeDefined();
     expect(screen.getByText("MomoBot")).toBeDefined();
     expect(screen.getByAltText("Momentum")).toBeDefined();
-    await settle(0);
   });
 });

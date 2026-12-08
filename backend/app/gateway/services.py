@@ -2011,8 +2011,6 @@ async def start_run(
         # Client runs are pinned to MomoBot Max, and every MomoBot Max run gets its
         # config-owned effort and delegation settings, whatever the request said.
         await apply_momobot_max_run_policy(config, user=user, actor_user_id=actor_user_id, app_config=get_app_config(), internal=is_internal_caller)
-        # Health-sector workspaces: every run, whichever agent, carries the no-patient-information guard.
-        await apply_no_phi_policy(config, request=request, app_config=get_app_config())
 
         replay_kind = run_metadata.get("replay_kind")
         target_message_id = run_metadata.get("regenerate_from_message_id")
@@ -2135,6 +2133,8 @@ async def start_run(
             request_context=getattr(body, "context", None),
             momentum_staff=momentum_staff,
         )
+        # Stamp no_phi AFTER inject_authenticated_user_context (which scrubs server-owned keys including NO_PHI_CONTEXT_KEY).
+        await apply_no_phi_policy(config, request=request, app_config=get_app_config())
 
         cost_agent_config = agent_config
         if cost_agent_config is None and scope_runtime_config.get("is_bootstrap") and scope_assistant_id != _DEFAULT_ASSISTANT_ID:

@@ -1,5 +1,5 @@
 /*
- * MomoBot front door: lockup, scrapbook collage backdrop, paper doves and the
+ * MomoBot front door: lockup, still scrapbook collage backdrop and the
  * waving login Momo. Only --paper-* tokens (paper.css), scoped under the
  * [data-treatment="paper"] pages that mount these components.
  */
@@ -40,7 +40,7 @@
   pointer-events: none;
 }
 
-/* The collage film fills the field; the scrim above sets its tone. */
+/* The still collage fills the field; the scrim above sets its tone. */
 .collage {
   position: absolute;
   inset: 0;
@@ -80,73 +80,6 @@
 @media (max-width: 48rem) {
   .backdrop[data-tone="cream"] .scrim {
     background: rgb(242 237 227 / var(--scrim-alpha));
-  }
-}
-
-/* ---- Paper doves ------------------------------------------------------- */
-
-.doves {
-  position: absolute;
-  inset: 0;
-}
-
-.dove {
-  position: absolute;
-  left: 0;
-  width: 3.25rem;
-  height: auto;
-  animation-name: dove-drift;
-  animation-iteration-count: infinite;
-  animation-timing-function: cubic-bezier(0.45, 0.05, 0.55, 0.95);
-  will-change: transform;
-}
-
-@keyframes dove-drift {
-  0% {
-    transform: translate(-10vw, 0) scale(var(--dove-scale));
-  }
-  25% {
-    transform: translate(22vw, -5vh) scale(var(--dove-scale));
-  }
-  50% {
-    transform: translate(50vw, 2vh) scale(var(--dove-scale));
-  }
-  75% {
-    transform: translate(78vw, -4vh) scale(var(--dove-scale));
-  }
-  100% {
-    transform: translate(112vw, 1vh) scale(var(--dove-scale));
-  }
-}
-
-/* Two wing frames, stepped: never tweened. */
-.wingUp,
-.wingDown {
-  animation: wing-flap 620ms steps(1, end) infinite;
-}
-
-.wingDown {
-  animation-delay: -310ms;
-}
-
-@keyframes wing-flap {
-  0% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0;
-  }
-}
-
-.backdrop[data-live="false"] .dove,
-.backdrop[data-live="false"] .wingUp,
-.backdrop[data-live="false"] .wingDown {
-  animation-play-state: paused;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .doves {
-    display: none;
   }
 }
 

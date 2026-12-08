@@ -100,6 +100,7 @@ class SubagentBatchRepository:
         return {
             "id": row.id,
             "user_id": row.user_id,
+            "organization_id": row.organization_id,
             "thread_id": row.thread_id,
             "run_id": row.run_id,
             "max_attempts": row.max_attempts,

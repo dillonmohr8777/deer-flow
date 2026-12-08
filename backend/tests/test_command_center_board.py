@@ -19,8 +19,13 @@ def test_admission_missing_ledger_is_unavailable(tmp_path):
 
 
 def test_admission_reads_used_and_ceiling(tmp_path):
+    import os
+
+    os.chmod(tmp_path, 0o700)
     gate = AdmissionGate(tmp_path)
-    (tmp_path / "holds.json").write_text('{"holds":[]}')
+    holds_file = tmp_path / "holds.json"
+    holds_file.write_text('{"holds":[]}')
+    os.chmod(holds_file, 0o600)
     rid = gate.reserve("openrouter", 2_000_000, "k1")
     gate.settle(rid, 1_500_000)
     tile = mod.admission_tile(tmp_path)
