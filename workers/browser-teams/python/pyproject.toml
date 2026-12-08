@@ -6,3 +6,4 @@ dependencies = ["crewai==1.15.23", "deepagents==0.7.20"]
 
 [tool.uv]
 package = false
+override-dependencies = ["uv>=0.13.4"]
