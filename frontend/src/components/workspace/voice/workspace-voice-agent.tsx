@@ -568,6 +568,9 @@ export function WorkspaceVoiceDrawer({
     if (wsRef.current) {
       const sock = wsRef.current;
       wsRef.current = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
       try {
         sock.close(1000, "Session ended");
       } catch {
@@ -857,12 +860,14 @@ export function WorkspaceVoiceDrawer({
                 text: pendingPrompt,
               },
             ]);
+            lipSyncDriverRef.current?.beginNextTurn();
             sock.send(JSON.stringify({ type: "text", text: pendingPrompt }));
           }
         } else if (
           kind === "input_transcript" &&
           typeof msg.text === "string"
         ) {
+          lipSyncDriverRef.current?.beginNextTurn();
           pendingInputRef.current += msg.text;
           const preview = pendingInputRef.current.trim();
           if (
@@ -982,6 +987,7 @@ export function WorkspaceVoiceDrawer({
           text,
         },
       ]);
+      lipSyncDriverRef.current?.beginNextTurn();
       sock.send(JSON.stringify({ type: "text", text }));
     },
     [applyConsentWithdrawal, startSession],

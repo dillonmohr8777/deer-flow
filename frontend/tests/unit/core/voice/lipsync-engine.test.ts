@@ -101,7 +101,11 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
     expect(suspended.primary).toBe(VISEME_INDEX_BY_ID.SIL);
     expect(suspended.speaking).toBe(false);
 
-    // Turn 2 transcript arrives slightly before Turn 2's first audio chunk at t=12.0
+    // Late trailing Turn 1 transcript arriving after markTurnComplete is dropped
+    driver.pushTranscript("stale trailing text");
+
+    // User initiates Turn 2; Turn 2 transcript arrives slightly before Turn 2 audio at t=12.0
+    driver.beginNextTurn();
     driver.pushTranscript("Five phone");
     driver.pushAudioBuffer(synthTone(720, 0.9, 24_000, 0.45), 24_000, 12.0);
     const t2Visited = new Set<string>();
@@ -109,6 +113,40 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
       t2Visited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
     }
     expect(t2Visited.has("FF")).toBe(true);
+    expect(t2Visited.has("SS")).toBe(false); // stale text did not leak into Turn 2
+  });
+
+  it("shifts future transcript intervals forward across a 0.4 s mid-turn network underrun gap", () => {
+    const driver = new LipSyncDriver();
+    // Chunk 1 plays [1.0, 1.3], but transcript spans further ahead (~0.8 s)
+    driver.pushAudioBuffer(synthTone(720, 0.3, 24_000, 0.45), 24_000, 1.0);
+    driver.pushTranscript("Mama five phone");
+    // 0.4 s network stall -> Chunk 2 resumes at t=1.7 (gap from 1.3 to 1.7)
+    driver.pushAudioBuffer(synthTone(720, 0.7, 24_000, 0.45), 24_000, 1.7);
+
+    // Post-gap audio [1.7, 2.3] should still receive the shifted "five phone" FF visemes
+    const postGapVisited = new Set<string>();
+    for (let t = 1.71; t <= 2.25; t += 0.02) {
+      postGapVisited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
+    }
+    expect(postGapVisited.has("FF")).toBe(true);
+  });
+
+  it("recovers cleanly on a new turn after a mid-turn barge-in reset", () => {
+    const driver = new LipSyncDriver();
+    driver.pushAudioBuffer(synthTone(720, 1.0, 24_000, 0.45), 24_000, 5.0);
+    driver.pushTranscript("See keep free");
+    driver.reset();
+
+    // New turn immediately after barge-in at t=5.4 with "Papa" (PP/AA)
+    driver.pushAudioBuffer(synthTone(720, 0.6, 24_000, 0.45), 24_000, 5.4);
+    driver.pushTranscript("Papa");
+    const visited = new Set<string>();
+    for (let t = 5.41; t <= 5.9; t += 0.02) {
+      visited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
+    }
+    expect(visited.has("PP")).toBe(true);
+    expect(visited.has("SS")).toBe(false);
   });
 
   it("memoizes duplicate sampleAt calls at the same audio timestamp", () => {

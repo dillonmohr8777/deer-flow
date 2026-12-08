@@ -562,6 +562,7 @@ export class LipSyncDriver {
   private phonemes: ScheduledPhoneme[] = [];
   private pendingPreAudioText = "";
   private turnAudioStart: number | null = null;
+  private awaitingNextTurn = false;
   private transcriptCursor = 0;
   private lastAudioEnd = 0;
   private lastSpeechEnd = 0;
@@ -578,6 +579,17 @@ export class LipSyncDriver {
   private silentDuration = 1.0;
 
   /**
+   * Signals that the user initiated a new turn (spoke, sent text, or barged in),
+   * allowing pre-audio transcripts for the upcoming assistant reply while
+   * discarding any stale trailing text from the previous turn.
+   */
+  beginNextTurn(): void {
+    this.awaitingNextTurn = false;
+    this.pendingPreAudioText = "";
+    this.turnAudioStart = null;
+  }
+
+  /**
    * Analyzes an incoming 24 kHz Float32 PCM buffer *ahead* of its AudioContext
    * playback timestamp so rendering has zero lag and 18 ms human anticipation.
    */
@@ -588,14 +600,27 @@ export class LipSyncDriver {
   ): void {
     const stepSamples = Math.max(128, Math.round(sampleRate / 60)); // ~16.67 ms slices
     const duration = samples.length / sampleRate;
-    // Detect start of a fresh speaking turn on the AudioContext timeline
-    const isNewTurn =
+    const prevLastAudioEnd = this.lastAudioEnd;
+    // Detect start of a fresh speaking turn or a mid-turn network underrun gap (>250 ms)
+    const isGapOrNewTurn =
       this.turnAudioStart === null ||
-      startTimeSec > this.lastAudioEnd + 0.25;
-    if (isNewTurn) {
+      startTimeSec > prevLastAudioEnd + 0.25;
+    if (isGapOrNewTurn) {
+      let lastShiftedEnd = startTimeSec;
+      if (prevLastAudioEnd > 0 && startTimeSec > prevLastAudioEnd) {
+        const shift = startTimeSec - prevLastAudioEnd;
+        for (const p of this.phonemes) {
+          if (p.start >= prevLastAudioEnd - 0.005) {
+            p.start += shift;
+            p.end += shift;
+            if (p.end > lastShiftedEnd) lastShiftedEnd = p.end;
+          }
+        }
+      }
       this.turnAudioStart = startTimeSec;
-      this.transcriptCursor = startTimeSec;
+      this.transcriptCursor = Math.max(startTimeSec, lastShiftedEnd);
     }
+    this.awaitingNextTurn = false;
     this.lastAudioEnd = Math.max(this.lastAudioEnd, startTimeSec + duration);
     this.turnCompleteAt = null;
 
@@ -718,6 +743,9 @@ export class LipSyncDriver {
    */
   pushTranscript(textDelta: string): void {
     if (!textDelta.trim()) return;
+    // Drop late trailing transcript chunks arriving after markTurnComplete before
+    // the next turn begins so stale Turn 1 text never lags Turn 2's opening lips.
+    if (this.awaitingNextTurn) return;
     if (this.turnAudioStart === null) {
       this.pendingPreAudioText = this.pendingPreAudioText
         ? `${this.pendingPreAudioText} ${textDelta}`
@@ -733,6 +761,7 @@ export class LipSyncDriver {
       Math.min(endTimeSec, this.lastAudioEnd || endTimeSec),
     );
     this.turnAudioStart = null;
+    this.awaitingNextTurn = true;
     this.pendingPreAudioText = "";
   }
 
@@ -742,6 +771,7 @@ export class LipSyncDriver {
     this.phonemes = [];
     this.pendingPreAudioText = "";
     this.turnAudioStart = null;
+    this.awaitingNextTurn = false;
     this.transcriptCursor = 0;
     this.lastAudioEnd = 0;
     this.lastSpeechEnd = 0;
