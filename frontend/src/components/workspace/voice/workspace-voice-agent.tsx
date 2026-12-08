@@ -295,6 +295,7 @@ export function WorkspaceVoiceDrawer({
   const wsRef = useRef<WebSocket | null>(null);
   const mutedRef = useRef(false);
   const consentDeclinedRef = useRef(false);
+  const createdLiveBufferDraftRef = useRef(false);
   const priorPersonLinesRef = useRef(0);
   const pendingInputRef = useRef("");
   const pendingOutputRef = useRef("");
@@ -392,6 +393,33 @@ export function WorkspaceVoiceDrawer({
     };
   }, [stopAudioAndSocket]);
 
+  useEffect(() => {
+    if (!open) {
+      stopAudioAndSocket();
+      setPhase((prev) => (prev === "declined" ? prev : "idle"));
+    }
+  }, [open, stopAudioAndSocket]);
+
+  const applyConsentWithdrawal = useCallback(() => {
+    consentDeclinedRef.current = true;
+    stopAudioAndSocket();
+    if (mountedRef.current) {
+      setEntries([]);
+      setState((prev) => ({
+        ...prev,
+        answers: [],
+        weekly_preview: null,
+        handoffs: [],
+      }));
+      setLatestCaption(
+        createdLiveBufferDraftRef.current
+          ? "Consent withdrawn. Local notes cleared; any Buffer draft already staged stays unpublished until deleted in Buffer."
+          : "Consent withdrawn. Voice session ended and nothing was kept.",
+      );
+      setPhase("declined");
+    }
+  }, [stopAudioAndSocket]);
+
   const flushPendingTranscript = useCallback(
     (speaker: "person" | "momo") => {
       const ref = speaker === "person" ? pendingInputRef : pendingOutputRef;
@@ -406,20 +434,7 @@ export function WorkspaceVoiceDrawer({
         );
         priorPersonLinesRef.current += 1;
         if (declined) {
-          consentDeclinedRef.current = true;
-          stopAudioAndSocket();
-          if (mountedRef.current) {
-            setEntries([]);
-            setState((prev) => ({
-              ...prev,
-              answers: [],
-              weekly_preview: null,
-            }));
-            setLatestCaption(
-              "Consent withdrawn. Voice session ended and nothing was kept.",
-            );
-            setPhase("declined");
-          }
+          applyConsentWithdrawal();
           return;
         }
       }
@@ -438,7 +453,7 @@ export function WorkspaceVoiceDrawer({
         }
       }
     },
-    [stopAudioAndSocket],
+    [applyConsentWithdrawal],
   );
 
   const schedulePcm24kAudio = useCallback((b64: string) => {
@@ -589,6 +604,7 @@ export function WorkspaceVoiceDrawer({
   const startSession = useCallback(() => {
     stopAudioAndSocket();
     consentDeclinedRef.current = false;
+    createdLiveBufferDraftRef.current = false;
     priorPersonLinesRef.current = 0;
     pendingInputRef.current = "";
     pendingOutputRef.current = "";
@@ -649,6 +665,16 @@ export function WorkspaceVoiceDrawer({
         flushPendingTranscript("person");
         flushPendingTranscript("momo");
       } else if (kind === "tool_event" && typeof msg.name === "string") {
+        const toolResult =
+          msg.result && typeof msg.result === "object"
+            ? (msg.result as Record<string, unknown>)
+            : null;
+        if (
+          msg.name === "stage_buffer_gbp_draft" &&
+          toolResult?.live_buffer === true
+        ) {
+          createdLiveBufferDraftRef.current = true;
+        }
         setEntries((prev) => [
           ...prev,
           {
@@ -709,14 +735,7 @@ export function WorkspaceVoiceDrawer({
       setTextInput("");
 
       if (declined) {
-        consentDeclinedRef.current = true;
-        stopAudioAndSocket();
-        setEntries([]);
-        setState((prev) => ({ ...prev, answers: [], weekly_preview: null }));
-        setLatestCaption(
-          "Consent withdrawn. Voice session ended and nothing was kept.",
-        );
-        setPhase("declined");
+        applyConsentWithdrawal();
         return;
       }
 
@@ -730,13 +749,14 @@ export function WorkspaceVoiceDrawer({
       ]);
       sock.send(JSON.stringify({ type: "text", text }));
     },
-    [stopAudioAndSocket, textInput],
+    [applyConsentWithdrawal, textInput],
   );
 
   const canSendBrief = useMemo(
     () =>
       Boolean(onSendToChat) &&
       !chatBusy &&
+      phase !== "declined" &&
       (entries.length > 0 ||
         state.answers.length > 0 ||
         state.weekly_preview !== null ||
@@ -745,6 +765,7 @@ export function WorkspaceVoiceDrawer({
       chatBusy,
       entries.length,
       onSendToChat,
+      phase,
       state.answers.length,
       state.handoffs.length,
       state.weekly_preview,

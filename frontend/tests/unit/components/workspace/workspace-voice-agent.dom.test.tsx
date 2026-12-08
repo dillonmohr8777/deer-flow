@@ -145,10 +145,10 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     expect(brief).toContain("Buffer GBP drafts staged (unpublished): 1");
   });
 
-  it("immediately withdraws consent, closes socket, and clears state on refusal", async () => {
+  it("closes active socket when drawer open prop toggles false", async () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
 
-    render(
+    const { rerender } = render(
       <WorkspaceVoiceDrawer
         open={true}
         workspaceName="Synthetic Sandbox"
@@ -158,6 +158,65 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
 
     fireEvent.click(screen.getByTestId("workspace-voice-start"));
     const ws = FakeWebSocket.instances[0]!;
+    ws.emitJson({ type: "ready", consent: "Hi, I'm Momo." });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Live",
+      );
+    });
+
+    rerender(
+      <WorkspaceVoiceDrawer
+        open={false}
+        workspaceName="Synthetic Sandbox"
+        onClose={() => undefined}
+      />,
+    );
+    expect(ws.closed).toBe(true);
+  });
+
+  it("withdraws consent, clears handoffs, disables Send brief, and notes prior Buffer drafts", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const onSendToChat = rs.fn();
+
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        workspaceName="Synthetic Sandbox"
+        onClose={() => undefined}
+        onSendToChat={onSendToChat}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("workspace-voice-start"));
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitJson({
+      type: "state_update",
+      state: {
+        workspace_id: "org-1",
+        workspace_name: "Synthetic Sandbox",
+        projects: [],
+        approvals: [],
+        buffer_connected: true,
+        buffer_drafts: [],
+        answers: [],
+        weekly_preview: null,
+        handoffs: [
+          {
+            topic: "Pricing question",
+            reason: "Custom package",
+            status: "Queued",
+            created_at: "08:30:00 UTC",
+          },
+        ],
+      },
+    });
+    ws.emitJson({
+      type: "tool_event",
+      name: "stage_buffer_gbp_draft",
+      result: { ok: true, live_buffer: true, status: "draft" },
+    });
     ws.emitJson({ type: "ready", consent: "Hi, I'm Momo." });
 
     await waitFor(() => {
@@ -177,6 +236,13 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     });
     expect(ws.closed).toBe(true);
     expect(ws.sent).toEqual([]);
+    const sendBtn = screen.getByTestId<HTMLButtonElement>(
+      "workspace-voice-send-to-chat",
+    );
+    expect(sendBtn.disabled).toBe(true);
+    expect(
+      screen.getByText(/any Buffer draft already staged stays unpublished/i),
+    ).toBeTruthy();
   });
 
   it("formats a plain-English workspace chat brief without em dashes", () => {

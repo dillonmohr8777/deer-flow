@@ -584,7 +584,12 @@ export default function ChatPage() {
                   <WorkspaceVoiceTrigger
                     open={voiceOpen}
                     live={voiceLive}
-                    onToggle={() => setVoiceOpen((prev) => !prev)}
+                    onToggle={() =>
+                      setVoiceOpen((prev) => {
+                        if (prev) setVoiceLive(false);
+                        return !prev;
+                      })
+                    }
                   />
                 )}
                 <SidecarTrigger />
@@ -595,11 +600,14 @@ export default function ChatPage() {
               </div>
             </header>
             <main className="flex min-h-0 max-w-full grow flex-col">
-              {workspaceVoiceEnabled && (
+              {workspaceVoiceEnabled && voiceOpen && (
                 <WorkspaceVoiceDrawer
                   open={voiceOpen}
                   workspaceName={workspaceVoiceName}
-                  onClose={() => setVoiceOpen(false)}
+                  onClose={() => {
+                    setVoiceOpen(false);
+                    setVoiceLive(false);
+                  }}
                   onLiveChange={setVoiceLive}
                   chatBusy={thread.isLoading || isUploading}
                   onSendToChat={(summary) => {

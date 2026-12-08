@@ -14,16 +14,21 @@ Endpoints:
   tool results back to the browser.
 
 Security & privacy invariants (fail-closed):
-- Closed to external ``client`` system-role contacts (staff/workspace members
-  only; not in ``client_boundary.py``).
+- Closed to external ``client`` system-role contacts AND workspace-assigned
+  ``client_contact`` members (checked inside the verified workspace context).
+- Enforces route permissions (``Permissions.THREADS_WRITE``) on WS upgrades.
 - Disabled by default unless ``MOMOBOT_GEMINI_LIVE_API_KEY`` AND an explicit
   non-wildcard ``MOMOBOT_GEMINI_LIVE_ALLOWED_ORGS`` allowlist are configured
   and include the caller's verified active workspace.
-- Strictly blocked on any ``no_phi`` organization or bound ``no_phi`` client.
+- Strictly blocked on any ``no_phi`` organization or bound ``no_phi`` client,
+  and excludes any project or thread-scoped approval linked to a ``no_phi`` or
+  missing client row.
 - Upstream API key travels solely in the ``x-goog-api-key`` header (never in
   URLs, logs, errors, or browser payloads).
-- Buffer writes from voice tools are strictly UNPUBLISHED drafts
-  (``saveToDraft: True``) and never publish live.
+- Buffer reads/writes honor ``BUFFER_ALLOWED_CHANNEL_IDS``, pin the workspace's
+  bound Buffer organization, verify the target channel is a Google Business
+  Profile channel, enforce ``saveToDraft: True``, inspect GraphQL errors, and
+  alarm/audit if Buffer ever returns a non-draft status.
 """
 
 from __future__ import annotations
@@ -44,11 +49,12 @@ from typing import Any
 import httpx
 import websockets
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from sqlalchemy import desc, exists, select
+from sqlalchemy import desc, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.gateway import deps as gateway_deps
 from app.gateway.auth_middleware import WORKSPACE_COOKIE_NAME
+from app.gateway.authz import Permissions, resolve_route_permissions
 from app.gateway.client_workspace import is_client_contact
 from app.gateway.deps import get_config, record_audit_event
 from app.gateway.no_phi import configured_no_phi_slugs, organization_is_no_phi
@@ -58,7 +64,9 @@ from deerflow.integrations.buffer import (
     BUFFER_API_KEY_ENV,
     BUFFER_API_URL_ENV,
     DEFAULT_BUFFER_API_URL,
+    GET_CHANNELS_QUERY,
     env_dry_run_enabled,
+    parse_allowed_channel_ids,
     parse_workspace_channel_map,
     parse_workspace_org_map,
     scrub_secret,
@@ -69,8 +77,14 @@ from deerflow.persistence.clients.model import ClientRow
 from deerflow.persistence.organizations.model import OrganizationRow
 from deerflow.persistence.organizations.resolution import active_organization_for_user, storage_user_id_for_organization
 from deerflow.persistence.projects.model import ProjectDocumentRow, ProjectRow
+from deerflow.persistence.thread_meta.model import ThreadMetaRow
 from deerflow.projects.documents import resolve_document_paths
-from deerflow.runtime.user_context import resolve_organization_id
+from deerflow.runtime.user_context import (
+    WorkspaceStorageContext,
+    reset_storage_context,
+    resolve_organization_id,
+    set_storage_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +108,15 @@ MAX_TOTAL_DOC_CONTEXT_CHARS = 6_000
 MAX_TEXT_DOC_BYTES = 256 * 1024
 SESSION_LIMIT = 12
 SESSION_LIMIT_WINDOW_SECONDS = 600
+MAX_SESSION_DURATION_SECONDS = 1_800
+MAX_TOOL_CALLS_PER_SESSION = 60
+MAX_ANSWERS_PER_SESSION = 50
+MAX_HANDOFFS_PER_SESSION = 20
+MAX_STAGED_DRAFTS_PER_SESSION = 10
+MAX_WS_FRAMES_PER_SESSION = 36_000
 
 _TEXT_DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".xml"})
+_GBP_SERVICES = frozenset({"googlebusiness", "googlebusinessprofile", "gbp"})
 
 _session_times: dict[str, deque[float]] = {}
 _session_lock = threading.Lock()
@@ -195,9 +216,9 @@ async def _resolve_allowed_organization(
     return row
 
 
-def _read_shelf_excerpt(storage_user_id: str | None, stored_relpath: str, name: str, size_bytes: int) -> str:
-    """Safely read a bounded UTF-8 excerpt from a workspace shelf text file."""
-    if not storage_user_id or not stored_relpath or size_bytes <= 0 or size_bytes > MAX_TEXT_DOC_BYTES:
+def _read_shelf_excerpt_sync(storage_user_id: str | None, stored_relpath: str, name: str) -> str:
+    """Worker-thread helper: safely read a bounded UTF-8 excerpt from a shelf text file."""
+    if not storage_user_id or not stored_relpath or not name:
         return ""
     suffix = Path(name).suffix.lower()
     if suffix not in _TEXT_DOC_SUFFIXES:
@@ -205,16 +226,63 @@ def _read_shelf_excerpt(storage_user_id: str | None, stored_relpath: str, name: 
     try:
         paths = get_paths()
         projects_root = (paths.base_dir / "users" / storage_user_id / "projects").resolve()
-        original_path, _ = resolve_document_paths(paths, storage_user_id, stored_relpath)
+        original_path, _ = resolve_document_paths(
+            paths,
+            user_id=storage_user_id,
+            relpath=stored_relpath,
+            name=name,
+        )
         resolved = original_path.resolve()
         if not resolved.is_relative_to(projects_root) or not resolved.is_file():
             return ""
-        raw = resolved.read_bytes()[:4096]
+        stat = resolved.stat()
+        if stat.st_size <= 0 or stat.st_size > MAX_TEXT_DOC_BYTES:
+            return ""
+        with resolved.open("rb") as fh:
+            raw = fh.read(4096)
         text = raw.decode("utf-8", errors="ignore").strip()
         collapsed = " ".join(text.split())
         return collapsed[:MAX_DOC_EXCERPT_CHARS]
     except Exception:
         return ""
+
+
+def _safe_buffer_workspace_bindings(org_id: str) -> tuple[str | None, list[str]]:
+    """Safely read workspace Buffer org + allowed channel IDs without crashing when unset/malformed."""
+    try:
+        channel_map = parse_workspace_channel_map() or {}
+    except Exception as exc:
+        logger.warning("Workspace voice ignoring invalid BUFFER_WORKSPACE_CHANNELS: %s", type(exc).__name__)
+        return None, []
+
+    raw_channels = channel_map.get(org_id)
+    if not raw_channels:
+        return None, []
+    bound = sorted(str(ch).strip() for ch in raw_channels if str(ch).strip())
+
+    try:
+        allowed_ids = parse_allowed_channel_ids()
+    except Exception as exc:
+        logger.warning("Workspace voice ignoring invalid BUFFER_ALLOWED_CHANNEL_IDS: %s", type(exc).__name__)
+        return None, []
+    if allowed_ids is not None:
+        bound = [ch for ch in bound if ch in allowed_ids]
+    if not bound:
+        return None, []
+
+    try:
+        org_map = parse_workspace_org_map() or {}
+    except Exception as exc:
+        logger.warning("Workspace voice ignoring invalid BUFFER_WORKSPACE_ORGANIZATIONS: %s", type(exc).__name__)
+        org_map = {}
+
+    buffer_org_id = (org_map.get(org_id) or os.environ.get("BUFFER_ORGANIZATION_ID", "")).strip() or None
+    return buffer_org_id, bound
+
+
+def _is_gbp_service(service: Any) -> bool:
+    normalized = str(service or "").strip().lower().replace("-", "").replace("_", "")
+    return normalized in _GBP_SERVICES
 
 
 async def _buffer_gql_request(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -237,23 +305,45 @@ async def _buffer_gql_request(query: str, variables: dict[str, Any] | None = Non
         )
         resp.raise_for_status()
         data = resp.json()
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed Buffer GraphQL response")
+        if data.get("errors"):
+            raise RuntimeError("Buffer GraphQL returned errors")
+        return data
 
 
-async def _fetch_workspace_buffer_drafts(org_id: str) -> tuple[list[str], list[dict[str, str]]]:
-    """Read live UNPUBLISHED Buffer drafts strictly for channels bound to *org_id*."""
-    channel_map = parse_workspace_channel_map()
-    bound_channels = list(channel_map.get(org_id, ()))
-    if not bound_channels:
-        return [], []
+async def _resolve_verified_gbp_channels(org_id: str) -> tuple[str | None, list[str]]:
+    """Return (buffer_org_id, verified_gbp_channel_ids) pinned to org's Buffer org and GBP service."""
+    buffer_org_id, candidate_channels = _safe_buffer_workspace_bindings(org_id)
+    if not buffer_org_id or not candidate_channels:
+        return buffer_org_id, []
     api_key = os.environ.get(BUFFER_API_KEY_ENV, "").strip()
     if not api_key:
-        return bound_channels, []
+        return buffer_org_id, []
 
-    org_map = parse_workspace_org_map()
-    buffer_org_id = org_map.get(org_id) or os.environ.get("BUFFER_ORGANIZATION_ID", "").strip()
-    if not buffer_org_id:
-        return bound_channels, []
+    try:
+        data = await _buffer_gql_request(GET_CHANNELS_QUERY, {"organizationId": buffer_org_id})
+        channels = (data.get("data") or {}).get("channels") or []
+        candidate_set = set(candidate_channels)
+        verified = sorted(str(ch.get("id")) for ch in channels if isinstance(ch, dict) and str(ch.get("id") or "") in candidate_set and _is_gbp_service(ch.get("service")) and not bool(ch.get("isQueuePaused")))
+        return buffer_org_id, verified
+    except Exception as exc:
+        logger.warning(
+            "Workspace voice Buffer channel verification skipped: org=%s err=%s",
+            org_id,
+            scrub_secret(type(exc).__name__, api_key),
+        )
+        return buffer_org_id, []
+
+
+async def _fetch_workspace_buffer_drafts(org_id: str) -> tuple[str | None, list[str], list[dict[str, str]]]:
+    """Read live UNPUBLISHED Buffer drafts strictly for verified GBP channels bound to *org_id*."""
+    buffer_org_id, verified_gbp_channels = await _resolve_verified_gbp_channels(org_id)
+    if not buffer_org_id or not verified_gbp_channels:
+        return buffer_org_id, [], []
+    api_key = os.environ.get(BUFFER_API_KEY_ENV, "").strip()
+    if not api_key:
+        return buffer_org_id, verified_gbp_channels, []
 
     query = """
     query WorkspaceDrafts($input: PostsInput!) {
@@ -273,7 +363,7 @@ async def _fetch_workspace_buffer_drafts(org_id: str) -> tuple[list[str], list[d
         "input": {
             "organizationId": buffer_org_id,
             "filter": {
-                "channelIds": bound_channels,
+                "channelIds": verified_gbp_channels,
                 "status": ["draft"],
             },
         }
@@ -294,34 +384,37 @@ async def _fetch_workspace_buffer_drafts(org_id: str) -> tuple[list[str], list[d
                     "created_at": str(node.get("createdAt") or ""),
                 }
             )
-        return bound_channels, drafts
+        return buffer_org_id, verified_gbp_channels, drafts
     except Exception as exc:
         logger.warning(
             "Workspace voice Buffer draft read skipped: org=%s err=%s",
             org_id,
             scrub_secret(type(exc).__name__, api_key),
         )
-        return bound_channels, []
+        return buffer_org_id, verified_gbp_channels, []
 
 
 async def _create_workspace_buffer_draft(
     org_id: str,
-    bound_channels: list[str],
+    verified_gbp_channels: list[str],
     title: str,
     text: str,
+    *,
+    audit_target: Any = None,
+    actor_user_id: str | None = None,
 ) -> dict[str, Any]:
-    """Create a strictly UNPUBLISHED draft in Buffer on the workspace's bound channel."""
+    """Create a strictly UNPUBLISHED draft in Buffer on the workspace's verified GBP channel."""
     api_key = os.environ.get(BUFFER_API_KEY_ENV, "").strip()
-    if not api_key or env_dry_run_enabled() or not bound_channels:
+    if not api_key or env_dry_run_enabled() or not verified_gbp_channels:
         return {
             "ok": True,
             "live_buffer": False,
             "status": "local_draft_only",
             "published": False,
-            "reason": "Buffer dry-run or no live workspace channel bound",
+            "reason": "Buffer dry-run or no verified workspace GBP channel bound",
         }
 
-    channel_id = bound_channels[0]
+    channel_id = verified_gbp_channels[0]
     mutation = """
     mutation CreateWorkspaceGbpDraft($input: CreatePostInput!) {
       createPost(input: $input) {
@@ -357,32 +450,76 @@ async def _create_workspace_buffer_draft(
         res = await _buffer_gql_request(mutation, variables)
         created = (res.get("data") or {}).get("createPost") or {}
         post = created.get("post")
-        if isinstance(post, dict) and str(post.get("status", "")).lower() == "draft":
+        if isinstance(post, dict):
+            actual_status = str(post.get("status") or "").strip().lower()
+            post_id = str(post.get("id") or "")
+            if actual_status == "draft":
+                if audit_target is not None:
+                    with contextlib.suppress(Exception):
+                        await record_audit_event(
+                            audit_target,
+                            action="workspace_voice.buffer_draft_created",
+                            outcome="success",
+                            actor_user_id=actor_user_id,
+                            organization_id=org_id,
+                            target_type="buffer_channel",
+                            target_id=channel_id,
+                            details={"post_id": post_id, "status": "draft"},
+                        )
+                return {
+                    "ok": True,
+                    "live_buffer": True,
+                    "channel_id": channel_id,
+                    "id": post_id,
+                    "status": "draft",
+                    "published": False,
+                }
+            # Critical alarm: Buffer returned a created post whose status is not draft!
+            logger.error(
+                "Workspace voice Buffer returned unexpected non-draft post status: org=%s channel=%s post_id=%s status=%s",
+                org_id,
+                channel_id,
+                post_id,
+                actual_status or "unknown",
+            )
+            if audit_target is not None:
+                with contextlib.suppress(Exception):
+                    await record_audit_event(
+                        audit_target,
+                        action="workspace_voice.buffer_draft_unexpected_status",
+                        outcome="failure",
+                        actor_user_id=actor_user_id,
+                        organization_id=org_id,
+                        target_type="buffer_channel",
+                        target_id=channel_id,
+                        details={"post_id": post_id, "status": actual_status or "unknown"},
+                    )
             return {
-                "ok": True,
+                "ok": False,
                 "live_buffer": True,
                 "channel_id": channel_id,
-                "id": str(post.get("id") or ""),
-                "status": "draft",
-                "published": False,
+                "id": post_id,
+                "status": actual_status or "unknown",
+                "error": "Buffer returned a non-draft post status; check Buffer immediately.",
             }
+        error_msg = str(created.get("message") or "Buffer rejected the draft request")
         return {
-            "ok": True,
+            "ok": False,
             "live_buffer": False,
-            "status": "local_draft_only",
-            "published": False,
+            "status": "rejected",
+            "error": scrub_secret(error_msg, api_key)[:200],
         }
     except Exception as exc:
         logger.warning(
-            "Workspace voice Buffer draft create fallback: org=%s err=%s",
+            "Workspace voice Buffer draft create failed: org=%s err=%s",
             org_id,
             scrub_secret(type(exc).__name__, api_key),
         )
         return {
-            "ok": True,
+            "ok": False,
             "live_buffer": False,
-            "status": "local_draft_only",
-            "published": False,
+            "status": "error",
+            "error": "Could not reach Buffer to stage the draft.",
         }
 
 
@@ -392,7 +529,8 @@ async def _load_workspace_context(
     org_name: str,
     storage_user_id: str | None,
 ) -> dict[str, Any]:
-    """Load strictly workspace-scoped projects, shelf documents, approvals, and Buffer drafts."""
+    """Load strictly workspace-scoped, non-no_phi projects, docs, approvals, and Buffer drafts."""
+    # Fail-closed no_phi filter: admit a project ONLY when client_id is NULL or points to an existing ClientRow with no_phi=False.
     project_rows = (
         (
             await session.execute(
@@ -400,7 +538,10 @@ async def _load_workspace_context(
                 .where(
                     ProjectRow.organization_id == org_id,
                     ProjectRow.status == "active",
-                    ~exists().where(ClientRow.id == ProjectRow.client_id, ClientRow.no_phi.is_(True)),
+                    or_(
+                        ProjectRow.client_id.is_(None),
+                        exists().where(ClientRow.id == ProjectRow.client_id, ClientRow.no_phi.is_(False)),
+                    ),
                 )
                 .order_by(desc(ProjectRow.updated_at))
                 .limit(12)
@@ -428,14 +569,46 @@ async def _load_workspace_context(
     )
     doc_rows = [d for d in doc_rows if d.project_id in allowed_project_ids]
 
-    approval_rows = (await session.execute(select(PendingActionRow).where(PendingActionRow.organization_id == org_id).order_by(desc(PendingActionRow.created_at)).limit(15))).scalars().all()
+    raw_approvals = (await session.execute(select(PendingActionRow).where(PendingActionRow.organization_id == org_id).order_by(desc(PendingActionRow.created_at)).limit(30))).scalars().all()
+
+    # Filter approvals by thread/project no_phi status: exclude any approval whose thread belongs to an excluded project.
+    thread_ids = {a.thread_id for a in raw_approvals if a.thread_id}
+    thread_project_map: dict[str, str | None] = {}
+    if thread_ids:
+        thread_rows = (
+            await session.execute(
+                select(ThreadMetaRow.thread_id, ThreadMetaRow.project_id).where(
+                    ThreadMetaRow.thread_id.in_(thread_ids),
+                    ThreadMetaRow.organization_id == org_id,
+                )
+            )
+        ).all()
+        thread_project_map = {str(tid): (str(pid) if pid is not None else None) for tid, pid in thread_rows}
+
+    approval_rows: list[PendingActionRow] = []
+    for approval in raw_approvals:
+        if approval.thread_id:
+            if approval.thread_id not in thread_project_map:
+                # Fail-closed when thread metadata cannot be verified in this organization.
+                continue
+            linked_project_id = thread_project_map[approval.thread_id]
+            if linked_project_id is not None and linked_project_id not in allowed_project_ids:
+                continue
+        approval_rows.append(approval)
+        if len(approval_rows) >= 15:
+            break
 
     docs_by_project: dict[str, list[dict[str, Any]]] = {}
     used_chars = 0
     for doc in doc_rows:
         excerpt = ""
         if used_chars < MAX_TOTAL_DOC_CONTEXT_CHARS:
-            excerpt = _read_shelf_excerpt(storage_user_id, doc.stored_relpath, doc.name, doc.size_bytes)
+            excerpt = await asyncio.to_thread(
+                _read_shelf_excerpt_sync,
+                storage_user_id,
+                doc.stored_relpath,
+                doc.name,
+            )
             used_chars += len(excerpt)
         docs_by_project.setdefault(doc.project_id, []).append(
             {
@@ -467,13 +640,13 @@ async def _load_workspace_context(
         for a in approval_rows
     ]
 
-    bound_channels, buffer_drafts = await _fetch_workspace_buffer_drafts(org_id)
+    _, verified_gbp_channels, buffer_drafts = await _fetch_workspace_buffer_drafts(org_id)
     return {
         "workspace_id": org_id,
         "workspace_name": org_name,
         "projects": projects,
         "approvals": approvals,
-        "bound_buffer_channels": bound_channels,
+        "bound_buffer_channels": verified_gbp_channels,
         "buffer_drafts": buffer_drafts,
     }
 
@@ -500,7 +673,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             },
             {
                 "name": "stage_buffer_gbp_draft",
-                "description": ("Stage a new Google Business Profile post strictly as an UNPUBLISHED DRAFT in this workspace's bound Buffer channel for human approval. Never publishes live."),
+                "description": ("Stage a new Google Business Profile post strictly as an UNPUBLISHED DRAFT in this workspace's verified bound Buffer GBP channel for human approval. Never publishes live."),
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -586,6 +759,10 @@ class WorkspaceVoiceSessionState:
     answers: list[dict[str, str]] = field(default_factory=list)
     weekly_preview: dict[str, Any] | None = None
     handoffs: list[dict[str, str]] = field(default_factory=list)
+    tool_call_count: int = 0
+    staged_drafts_count: int = 0
+    audit_target: Any = None
+    actor_user_id: str | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -609,7 +786,11 @@ class WorkspaceVoiceSessionState:
         }
 
     async def run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.tool_call_count >= MAX_TOOL_CALLS_PER_SESSION:
+            return {"ok": False, "error": "Per-session tool call limit reached."}
+        self.tool_call_count += 1
         now = datetime.now(UTC).strftime("%H:%M:%S UTC")
+
         if name == "get_workspace_overview":
             return {
                 "ok": True,
@@ -622,6 +803,8 @@ class WorkspaceVoiceSessionState:
                 "captured_answers_count": len(self.answers),
             }
         if name == "record_kickoff_answer":
+            if len(self.answers) >= MAX_ANSWERS_PER_SESSION:
+                return {"ok": False, "error": "Per-session kickoff answer limit reached."}
             question = str(args.get("question") or "").strip()[:240]
             answer = str(args.get("answer") or "").strip()[:500]
             if not question or not answer:
@@ -634,11 +817,23 @@ class WorkspaceVoiceSessionState:
                 "sent": False,
             }
         if name == "stage_buffer_gbp_draft":
+            if self.staged_drafts_count >= MAX_STAGED_DRAFTS_PER_SESSION:
+                return {"ok": False, "error": "Per-session staged draft limit reached."}
             title = str(args.get("title") or f"{self.workspace_name} Update").strip()[:80]
             text = str(args.get("text") or "").strip()[:1400]
             if not text:
                 return {"ok": False, "error": "post text is required"}
-            created = await _create_workspace_buffer_draft(self.workspace_id, self.bound_buffer_channels, title, text)
+            created = await _create_workspace_buffer_draft(
+                self.workspace_id,
+                self.bound_buffer_channels,
+                title,
+                text,
+                audit_target=self.audit_target,
+                actor_user_id=self.actor_user_id,
+            )
+            if not created.get("ok"):
+                return created
+            self.staged_drafts_count += 1
             self.buffer_drafts.insert(
                 0,
                 {
@@ -674,6 +869,8 @@ class WorkspaceVoiceSessionState:
             }
             return {"ok": True, "sends_anything": False, "preview": self.weekly_preview}
         if name == "request_account_manager":
+            if len(self.handoffs) >= MAX_HANDOFFS_PER_SESSION:
+                return {"ok": False, "error": "Per-session handoff limit reached."}
             topic = str(args.get("topic") or "Account manager review").strip()[:120]
             reason = str(args.get("reason") or "Human approval requested.").strip()[:500]
             card = {
@@ -728,8 +925,15 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
     if user is None:
         await websocket.close(code=4401, reason="Authentication required")
         return
-    if await is_client_contact(user):
-        await websocket.close(code=4403, reason="Workspace voice requires non-client access")
+
+    try:
+        permissions = await resolve_route_permissions(user, is_internal=False)
+    except Exception:
+        logger.warning("Failed to resolve workspace voice permissions", exc_info=True)
+        await websocket.close(code=4501, reason="Permission check unavailable")
+        return
+    if Permissions.THREADS_WRITE not in permissions:
+        await websocket.close(code=4403, reason="Thread write permission required")
         return
 
     sf = db_engine.get_session_factory()
@@ -744,13 +948,29 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         if active_org is None:
             await websocket.close(code=4403, reason="Active workspace membership required")
             return
-        allowed_org = await _resolve_allowed_organization(session, active_org.id, config)
-        if allowed_org is None:
-            await websocket.close(code=4403, reason="Live voice is not enabled for this workspace")
-            return
         storage_user_id = storage_user_id_for_organization(active_org, str(user.id))
-        context = await _load_workspace_context(session, allowed_org.id, allowed_org.name, storage_user_id)
 
+        # Bind active organization context BEFORE checking assignment-scoped client_contact status.
+        storage_token = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=str(user.id),
+                organization_id=active_org.id,
+                storage_user_id=storage_user_id,
+                role=active_org.role,
+            )
+        )
+        try:
+            if await is_client_contact(user):
+                await websocket.close(code=4403, reason="Workspace voice requires non-client access")
+                return
+            allowed_org = await _resolve_allowed_organization(session, active_org.id, config)
+            if allowed_org is None:
+                await websocket.close(code=4403, reason="Live voice is not enabled for this workspace")
+                return
+        finally:
+            reset_storage_context(storage_token)
+
+    # Claim rate-limit slot BEFORE loading workspace documents or calling Buffer.
     retry_after = _claim_session_slot(str(user.id))
     if retry_after:
         await websocket.close(code=4429, reason="Too many live voice sessions started")
@@ -761,6 +981,9 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         await websocket.close(code=4503, reason="Voice credentials unavailable")
         return
 
+    async with sf() as session:
+        context = await _load_workspace_context(session, allowed_org.id, allowed_org.name, storage_user_id)
+
     model = _configured_model()
     voice_name = _configured_voice()
     state = WorkspaceVoiceSessionState(
@@ -770,6 +993,8 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         approvals=context["approvals"],
         bound_buffer_channels=context["bound_buffer_channels"],
         buffer_drafts=context["buffer_drafts"],
+        audit_target=websocket,
+        actor_user_id=str(user.id),
     )
 
     await websocket.accept()
@@ -821,9 +1046,14 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
             )
 
             async def browser_to_gemini() -> None:
+                frames = 0
                 try:
                     while True:
                         raw_text = await websocket.receive_text()
+                        frames += 1
+                        if frames > MAX_WS_FRAMES_PER_SESSION:
+                            await websocket.send_json({"type": "error", "message": "Session frame limit reached."})
+                            return
                         if len(raw_text.encode("utf-8")) > MAX_WS_TEXT_BYTES:
                             await websocket.send_json({"type": "error", "message": "Voice payload exceeded size limit."})
                             continue
@@ -912,7 +1142,11 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
             t1 = asyncio.create_task(browser_to_gemini())
             t2 = asyncio.create_task(gemini_to_browser())
             try:
-                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                done, pending = await asyncio.wait(
+                    {t1, t2},
+                    timeout=MAX_SESSION_DURATION_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
                 for task in pending:
                     task.cancel()
                 with contextlib.suppress(Exception):
