@@ -693,7 +693,7 @@ export function MayaLivingAvatar({
         depth: false,
         powerPreference: "low-power",
       });
-      if (gl) {
+      if (gl && !gl.isContextLost()) {
         const core = initGlResources(gl);
         if (core) {
           glRenderer = {
@@ -728,6 +728,7 @@ export function MayaLivingAvatar({
       if (!tex) return null;
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -743,6 +744,7 @@ export function MayaLivingAvatar({
       if (!tex) return null;
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -750,13 +752,13 @@ export function MayaLivingAvatar({
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
-        gl.RGB,
+        gl.RGBA,
         1,
         1,
         0,
-        gl.RGB,
+        gl.RGBA,
         gl.UNSIGNED_BYTE,
-        new Uint8Array([128, 128, 128]),
+        new Uint8Array([128, 128, 128, 255]),
       );
       return tex;
     };
@@ -791,6 +793,10 @@ export function MayaLivingAvatar({
             ? uploadGlTexture(glRenderer.gl, 1, assets.flow, glRenderer.gl.RGB)
             : uploadDummyFlowTex(glRenderer.gl);
           glRenderer.hasFlow = Boolean(assets.flow && glRenderer.flowTex);
+          stageEl.dataset.lipsyncMode = "studio-flow-viseme";
+          stageEl.dataset.lipsyncRenderer = glRenderer.hasFlow
+            ? "webgl-flow"
+            : "webgl-blend";
         }
       } catch {
         glRenderer.contextLost = true;
@@ -862,21 +868,23 @@ export function MayaLivingAvatar({
       .then((loaded) => {
         if (cancelled) return;
         assets = loaded;
-        if (glRenderer && !glRenderer.contextLost) {
-          glRenderer.spriteTex = uploadGlTexture(
-            glRenderer.gl,
-            0,
-            loaded.sprite,
-            glRenderer.gl.RGBA,
-          );
-          glRenderer.flowTex = loaded.flow
-            ? uploadGlTexture(glRenderer.gl, 1, loaded.flow, glRenderer.gl.RGB)
-            : uploadDummyFlowTex(glRenderer.gl);
-          glRenderer.hasFlow = Boolean(loaded.flow && glRenderer.flowTex);
-          stageEl.dataset.lipsyncMode = "studio-flow-viseme";
-          stageEl.dataset.lipsyncRenderer = glRenderer.hasFlow
-            ? "webgl-flow"
-            : "webgl-blend";
+        if (glRenderer) {
+          if (!glRenderer.contextLost) {
+            glRenderer.spriteTex = uploadGlTexture(
+              glRenderer.gl,
+              0,
+              loaded.sprite,
+              glRenderer.gl.RGBA,
+            );
+            glRenderer.flowTex = loaded.flow
+              ? uploadGlTexture(glRenderer.gl, 1, loaded.flow, glRenderer.gl.RGB)
+              : uploadDummyFlowTex(glRenderer.gl);
+            glRenderer.hasFlow = Boolean(loaded.flow && glRenderer.flowTex);
+            stageEl.dataset.lipsyncMode = "studio-flow-viseme";
+            stageEl.dataset.lipsyncRenderer = glRenderer.hasFlow
+              ? "webgl-flow"
+              : "webgl-blend";
+          }
         } else {
           scratch = document.createElement("canvas");
           scratch.width = loaded.track.patch.w;
@@ -1150,14 +1158,13 @@ export function MayaLivingAvatar({
         );
         try {
           const { gl, program, quadBuf, spriteTex, flowTex } = glRenderer;
-          if (!glRenderer.contextLost) {
+          if (!glRenderer.contextLost && !gl.isContextLost()) {
             gl.clear(gl.COLOR_BUFFER_BIT);
             if (spriteTex) gl.deleteTexture(spriteTex);
             if (flowTex) gl.deleteTexture(flowTex);
             gl.deleteBuffer(quadBuf);
             gl.deleteProgram(program);
           }
-          gl.getExtension("WEBGL_lose_context")?.loseContext();
         } catch {
           // Ignore teardown errors on already-lost contexts.
         }
