@@ -157,3 +157,62 @@ def test_a_host_that_cannot_scope_tools_gets_the_desk_without_chat_tools(tmp_pat
         install(registry, config)
     loaded = registry.build()
     assert loaded.plugins == () and len(loaded.services) == 1  # routes and service still load; no unscoped tools reach other tenants
+
+
+def test_empty_assistant_agents_registers_no_chat_tools(tmp_path):
+    config = {"data_dir": str(tmp_path), "organization_id": "placement", "allowed_user_ids": ["owner"], "placement_confirmer_user_ids": ["owner"], "assistant_agents": []}
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        install(registry, config)
+    loaded = registry.build()
+    assert loaded.plugins == () and len(loaded.services) == 1
+
+
+def test_save_facility_refuses_identity_mutation_on_contracted_community(tmp_path):
+    from vhin_placement.models import ContractUpdate
+
+    config = {
+        "data_dir": str(tmp_path),
+        "organization_id": "placement",
+        "allowed_user_ids": ["owner"],
+        "placement_confirmer_user_ids": ["owner"],
+        "assistant_agents": ["desk-assistant"],
+    }
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test"):
+        install(registry, config)
+    loaded = registry.build()
+    service = next(item for entry in loaded.services for item in (entry if isinstance(entry, tuple) else (entry,)) if hasattr(item, "authorizes"))
+    asyncio.run(service.start(None))
+    from vhin_placement.api import create_record, set_contract
+    from vhin_placement.store import put
+
+    store = service.store_for("owner")
+    with store.transaction() as conn:
+        rec = put(conn, "community", create_record({"name": "Contracted Oaks", "city": "Tampa", "contract_status": "not_contracted"}))
+        set_contract(conn, rec, ContractUpdate(status="contracted", agreement_ref="Signed Dec 2", human_confirmed=True), "owner")
+    (tool,) = [t for t in build_plugin_tools(loaded, run_context=OWNER) if t.name == plugin_tool_name("vhin", "save_facility")]
+    graph = StateGraph(MessagesState)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    compiled = graph.compile()
+    msg = asyncio.run(
+        compiled.ainvoke(
+            {"messages": [AIMessage(content="", tool_calls=[{"id": "c1", "name": tool.name, "args": {"facility_id": rec["id"], "name": "Swapped Home"}}])]},
+            context=OWNER,
+        )
+    )["messages"][-1]
+    res = json.loads(msg.content)
+    assert res["ok"] is False and "contracted" in res["problem"]
+
+
+def test_services_applies_no_phi_after_inject_authenticated_user_context():
+    import inspect
+
+    from app.gateway import services
+
+    src = inspect.getsource(services.start_run)
+    inject_idx = src.index("inject_authenticated_user_context(")
+    no_phi_idx = src.index("apply_no_phi_policy(")
+    assert no_phi_idx > inject_idx, "apply_no_phi_policy must run AFTER inject_authenticated_user_context so no_phi is not scrubbed"

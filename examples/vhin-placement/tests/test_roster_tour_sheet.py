@@ -201,6 +201,15 @@ def test_tour_sheet_fails_closed_on_contacts_blanks_and_other_workspaces(tmp_pat
         po_row = post(client, "/referrals", po_data).json()
         po_page = client.get(f"/api/vhin/referrals/{po_row['id']}/tour-sheet")
         assert "Box 42" not in po_page.text and "Main Ave" not in po_page.text
+        st_pete_data = referral_data(
+            source_ref="synthetic:stpete",
+            email="sp@example.test",
+            phone="+1 (813) 555-0189",
+            location="123 Oak St., St. Petersburg, FL",
+        )
+        st_pete_row = post(client, "/referrals", st_pete_data).json()
+        st_pete_page = client.get(f"/api/vhin/referrals/{st_pete_row['id']}/tour-sheet")
+        assert "St. Petersburg, FL" in st_pete_page.text and "Oak St" not in st_pete_page.text
         assert client.get("/api/vhin/referrals/missing/tour-sheet").status_code == 404
         assert client.get("/api/vhin/referrals/missing/tour-sheet.pdf").status_code == 404
     for config, expected in (({"organization_id": "unrelated"}, 403), ({"user_id": "unlisted"}, 403), ({"principal": False}, 401)):

@@ -14,7 +14,7 @@ def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
     service = Service(config)
     registry.service(service)
     registry.routers((build_router(service),))
-    # Chat tools, gated to this workspace's listed users and named assistants. A host that cannot
-    # scope them (or has no plugin registry) runs the desk without chat tools rather than expose them.
-    if hasattr(registry, "plugin") and host_scopes_tools():
+    # Chat tools, gated to this workspace's listed users and explicitly named assistants.
+    # A host that cannot scope them or a config with no named assistant_agents runs without chat tools.
+    if hasattr(registry, "plugin") and host_scopes_tools() and service.assistant_agents:
         registry.plugin(build_plugin(service))

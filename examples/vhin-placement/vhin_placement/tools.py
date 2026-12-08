@@ -311,7 +311,17 @@ def build_plugin(service):
                     raise Problem("More than one community has that name and city. Pass facility_id for the one to update.")
                 current = same[0] if same else None
             if current is not None:
-                return community_view(put(connection, "community", {**current, **CommunityPatch(**details).model_dump(mode="json", exclude_unset=True)}))
+                patch_data = CommunityPatch(**details).model_dump(mode="json", exclude_unset=True)
+                if current.get("contract_status") == "contracted":
+                    identity_keys = {"name", "city", "address", "license_number"}
+                    changed_identity = [k for k in identity_keys if k in patch_data and patch_data[k] != current.get(k)]
+                    if changed_identity:
+                        raise Problem(
+                            "Cannot alter identity fields ("
+                            + ", ".join(sorted(changed_identity))
+                            + ") on a contracted community from chat. Update it on the Placement Desk dashboard."
+                        )
+                return community_view(put(connection, "community", {**current, **patch_data}))
             if payload.get("facility_id"):
                 raise Problem("No community has that facility_id.")
             if not payload.get("name") or not payload.get("city"):

@@ -108,13 +108,19 @@ class Service:
     async def stop(self):
         self.ready = False
 
-    def account(self, request: Request, response: Response):
+    async def account(self, request: Request, response: Response):
         principal = resolve_principal(request)
         organization = getattr(request.state, "organization_id", None)
         if principal is None or getattr(request.state, "auth_source", None) != "session" or not isinstance(organization, str) or not organization:
             raise HTTPException(401, "A signed-in MomoBot workspace session is required")
         if principal.is_internal or principal.user_id not in self.allowed_user_ids or organization != self.organization_id:
             raise HTTPException(403, "VHIN is not enabled for this account")
+        try:
+            from app.gateway.no_phi import organization_is_no_phi
+        except ImportError:
+            organization_is_no_phi = None
+        if organization_is_no_phi is not None and await organization_is_no_phi(organization):
+            raise HTTPException(403, "Placement desk is disabled in no-PHI workspaces")
         if not self.ready:
             raise HTTPException(503, "VHIN is not running")
         response.headers["Cache-Control"] = "no-store"
@@ -526,8 +532,23 @@ def build_router(service):
             stopped = payload.event == "stop" or is_suppressed(connection, referral)
             referral.update(contact_status="stopped" if stopped else "paused", version=referral["version"] + 1)
             if stopped:
-                for kind, value in contacts(referral).items():
+                stopped_contacts = set(contacts(referral).items())
+                for kind, value in stopped_contacts:
                     connection.execute("INSERT OR IGNORE INTO suppressed VALUES (?,?)", (kind, value))
+                # Propagate shared-contact opt-outs to linked sibling referrals: persist stopped status,
+                # suppress their drafts, and block their family tour plans so editing a contact later cannot silently resume.
+                for other in records(connection, "referral"):
+                    if other["id"] == referral_id:
+                        continue
+                    if stopped_contacts & set(contacts(other).items()):
+                        if other.get("contact_status") != "stopped":
+                            other.update(contact_status="stopped", version=other["version"] + 1)
+                            put(connection, "referral", other)
+                        block_family_in_plans(connection, other["id"])
+                        for draft in records(connection, "draft"):
+                            if draft["referral_id"] == other["id"] and draft["status"] != "suppressed":
+                                draft["status"] = "suppressed"
+                                put(connection, "draft", draft)
             put(connection, "contact_event", create_record({**payload.model_dump(mode="json"), "referral_id": referral_id}))
             if stopped or payload.event == "decline":
                 block_family_in_plans(connection, referral_id)
@@ -552,7 +573,7 @@ def build_router(service):
 
     @router.post("/communities", status_code=201)
     def create_community(payload: Community, store: Store = account, key: str = retry):
-        if payload.source_url is None:
+        if payload.source_url is None or payload.observed_at is None:
             require_confirmer(service, store, "add an unsourced community record")
         if payload.observed_at is not None:
             try:

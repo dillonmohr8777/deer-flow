@@ -22,10 +22,12 @@ UNKNOWN = "To confirm"
 DEFAULT_FOCUS = "Confirm any outstanding care details with the placement advisor before the tour."
 CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|(?:\+?\d[\s().-]*){7,}")
 STREET_SEGMENT = re.compile(
-    r"(?i)(?:^\s*\d+\s+\S+|#\s*\d+\b|\bp\.?\s*o\.?\s*box\b|\bbox\s+\d+\b|"
-    r"\b(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|court|ct|circle|cir|"
-    r"way|place|pl|terrace|ter|parkway|pkwy|highway|hwy|trail|trl|apt|apartment|suite|ste|unit|building|bldg|lot|floor)\b\.?)"
+    r"(?i)(?:\d|#|\bp\.?\s*o\.?\s*box\b|\bbox\b|"
+    r"\b(?:street|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|court|ct|circle|cir|"
+    r"way|place|pl|terrace|ter|parkway|pkwy|highway|hwy|trail|trl|apt|apartment|suite|ste|unit|building|bldg|lot|floor)\b\.?|"
+    r"(?<!^)\bst\.?(?:\s+(?:n|s|e|w|ne|nw|se|sw))?$)"
 )
+LOCALITY_SEGMENT = re.compile(r"^[A-Za-z][A-Za-z .'/&-]{0,60}$")
 WIDE = ' style="grid-column: 1 / -1;"'
 
 
@@ -36,12 +38,12 @@ def shareable(value):
 
 
 def shareable_area(value):
-    """City or region only: street, unit, and PO-box segments are dropped even without a leading number."""
+    """City or region only: keep only clean locality segments (no digits, street suffixes, units, or PO boxes)."""
     text = " ".join(str(value or "").split())
     if not text or CONTACT.search(text):
         return UNKNOWN
     parts = [part.strip() for part in text.split(",") if part.strip()]
-    safe = [part for part in parts if not STREET_SEGMENT.search(part)]
+    safe = [part for part in parts if LOCALITY_SEGMENT.fullmatch(part) and not STREET_SEGMENT.search(part)]
     return shareable(", ".join(safe))
 
 
