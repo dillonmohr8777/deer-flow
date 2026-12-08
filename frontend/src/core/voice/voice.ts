@@ -346,6 +346,13 @@ export function createToolHandlers(
         : result;
     },
     "momo.record_kickoff_answer": async (payload) => {
+      if (context.isDeclined?.())
+        return {
+          ok: false,
+          status: 403,
+          error:
+            "The person declined, so nothing can be recorded. End the call politely.",
+        };
       const answer = {
         question: text(payload.question, 600),
         answer: text(payload.answer, 4000),

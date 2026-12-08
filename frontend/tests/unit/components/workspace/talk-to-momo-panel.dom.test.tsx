@@ -9,10 +9,14 @@ import {
 } from "@testing-library/react";
 
 import {
+  isVerbalConsentDecline,
   TalkToMomoPanel,
   type VoiceDeps,
 } from "@/components/workspace/voice/talk-to-momo-panel";
-import type { ConnectOptions } from "@/core/voice/connect";
+import {
+  attachRemoteAudioMeter,
+  type ConnectOptions,
+} from "@/core/voice/connect";
 import {
   CONSENT_NOTICE,
   VoiceStartError,
@@ -505,5 +509,311 @@ describe("TalkToMomoPanel", () => {
       ),
     ).toBeTruthy();
     expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the live Momo Video Agent stage, reacts to agent speech, and toggles local-only camera preview", async () => {
+    const stopTrack = rs.fn();
+    const fakeStream = Object.assign(new MediaStream(), {
+      getTracks: () => [{ stop: stopTrack }],
+    }) as unknown as MediaStream;
+    const getUserMedia = rs.fn(async () => fakeStream);
+    const originalMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    try {
+      const { deps, options } = fakeDeps();
+      await startCall(deps);
+
+      const stage = screen.getByTestId("momo-video-stage");
+      expect(stage.getAttribute("data-speaking")).toBe("false");
+
+      act(() => {
+        options().onAudioLevel?.(0.75);
+        options().onAgentSpeaking?.(true);
+        options().onTranscript({
+          id: "s-cap",
+          speaker: "momo",
+          text: "Let us walk through your kickoff goals.",
+          final: true,
+        });
+      });
+      expect(stage.getAttribute("data-speaking")).toBe("true");
+      expect(screen.getByTestId("momo-video-caption").textContent).toContain(
+        "Let us walk through your kickoff goals.",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Camera on" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("momo-local-camera")).toBeTruthy(),
+      );
+      expect(getUserMedia).toHaveBeenCalledWith({ video: true, audio: false });
+
+      fireEvent.click(screen.getByRole("button", { name: "End call" }));
+      await waitFor(() => expect(stopTrack).toHaveBeenCalled());
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
+  });
+
+  it("latches verbal consent withdrawal deterministically in the browser even without a model end_call", async () => {
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+
+    act(() => {
+      options().onTranscript({
+        id: "s-decline",
+        speaker: "person",
+        text: "Please do not transcribe this call.",
+        final: true,
+      });
+    });
+
+    // Late handoff and answer recording must both be refused once verbal decline has latched.
+    const handoff = await options().handlers["momo.request_human"]({
+      reason: "late request",
+    });
+    expect(handoff.ok).toBe(false);
+    expect(handoff.status).toBe(403);
+
+    const answer = await options().handlers["momo.record_kickoff_answer"]({
+      question: "Goal?",
+      answer: "Grow revenue",
+    });
+    expect(answer.ok).toBe(false);
+    expect(answer.status).toBe(403);
+
+    // Call ends immediately with declined message and saves nothing.
+    expect(
+      await screen.findByText(
+        "You chose not to continue, so nothing was saved.",
+      ),
+    ).toBeTruthy();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("matches natural withdrawal phrases including curly apostrophes and opening no without breaking normal speech", async () => {
+    const mustLatch: { text: string; prior: number }[] = [
+      { text: "No, thanks.", prior: 0 },
+      { text: "No, thank you.", prior: 0 },
+      { text: "No.", prior: 0 },
+      { text: "I withdraw my consent", prior: 2 },
+      { text: "I revoke consent.", prior: 1 },
+      { text: "I don\u2019t consent", prior: 1 },
+      { text: "I don't want this recorded.", prior: 1 },
+      { text: "I don't want to be transcribed.", prior: 1 },
+      { text: "Stop the transcription.", prior: 1 },
+      { text: "Do not keep a transcript of this.", prior: 1 },
+      { text: "Delete this conversation.", prior: 1 },
+    ];
+    for (const item of mustLatch) {
+      expect(
+        isVerbalConsentDecline(
+          { id: "id", speaker: "person", text: item.text, final: true },
+          item.prior,
+        ),
+      ).toBe(true);
+    }
+
+    const mustNotLatch: {
+      text: string;
+      prior: number;
+      speaker?: "person" | "momo";
+      final?: boolean;
+    }[] = [
+      { text: "Don't save that date, use Tuesday instead.", prior: 1 },
+      { text: "I decline that meeting time, try Thursday.", prior: 1 },
+      { text: "Do not record the old phone number, it changed.", prior: 1 },
+      { text: "No, thanks.", prior: 1 },
+      { text: "Please do not transcribe this call.", prior: 0, final: false },
+      {
+        text: "I will not record this call.",
+        prior: 0,
+        speaker: "momo",
+        final: true,
+      },
+    ];
+    for (const item of mustNotLatch) {
+      expect(
+        isVerbalConsentDecline(
+          {
+            id: "id",
+            speaker: item.speaker ?? "person",
+            text: item.text,
+            final: item.final ?? true,
+          },
+          item.prior,
+        ),
+      ).toBe(false);
+    }
+
+    // End-to-end check: normal mid-call correction still saves cleanly.
+    const { deps, options } = fakeDeps();
+    await startCall(deps);
+    act(() => {
+      options().onTranscript({
+        id: "s1",
+        speaker: "person",
+        text: "Sounds good, let's get started.",
+        final: true,
+      });
+      options().onTranscript({
+        id: "s2",
+        speaker: "person",
+        text: "Don't save that date, use Tuesday instead.",
+        final: true,
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "End call" }));
+    await screen.findByText(/Saved as a draft/);
+    expect(deps.save).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops local camera tracks on toggle-off, pagehide, and when getUserMedia resolves after unmount", async () => {
+    const stopTrack1 = rs.fn();
+    const stopTrackPageHide = rs.fn();
+    const stopTrack2 = rs.fn();
+    const fakeStream1 = Object.assign(new MediaStream(), {
+      getTracks: () => [{ stop: stopTrack1 }],
+    }) as unknown as MediaStream;
+    const fakeStreamPageHide = Object.assign(new MediaStream(), {
+      getTracks: () => [{ stop: stopTrackPageHide }],
+    }) as unknown as MediaStream;
+    let resolvePending: ((stream: MediaStream) => void) | null = null;
+    const pendingPromise = new Promise<MediaStream>((resolve) => {
+      resolvePending = resolve;
+    });
+    const fakeStream2 = Object.assign(new MediaStream(), {
+      getTracks: () => [{ stop: stopTrack2 }],
+    }) as unknown as MediaStream;
+    const getUserMedia = rs
+      .fn()
+      .mockResolvedValueOnce(fakeStream1)
+      .mockResolvedValueOnce(fakeStreamPageHide)
+      .mockReturnValueOnce(pendingPromise);
+    const originalMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    try {
+      const { deps } = fakeDeps();
+      await startCall(deps);
+
+      // Toggle on, then toggle off -> track stops.
+      fireEvent.click(screen.getByRole("button", { name: "Camera on" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Camera off" })).toBeTruthy(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Camera off" }));
+      expect(stopTrack1).toHaveBeenCalledTimes(1);
+
+      // Toggle on, then pagehide -> track stops.
+      fireEvent.click(screen.getByRole("button", { name: "Camera on" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Camera off" })).toBeTruthy(),
+      );
+      act(() => {
+        window.dispatchEvent(new Event("pagehide"));
+      });
+      await waitFor(() => expect(stopTrackPageHide).toHaveBeenCalledTimes(1));
+
+      // Re-start a live call, click twice synchronously while getUserMedia is pending ->
+      // only one request, and resolving after unmount immediately stops the late stream's tracks.
+      cleanup();
+      const second = fakeDeps();
+      await startCall(second.deps);
+      const btn = screen.getByRole("button", { name: "Camera on" });
+      fireEvent.click(btn);
+      fireEvent.click(btn);
+      expect(getUserMedia).toHaveBeenCalledTimes(3);
+
+      cleanup();
+      await act(async () => {
+        resolvePending?.(fakeStream2);
+        await pendingPromise;
+      });
+      expect(stopTrack2).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: originalMediaDevices,
+      });
+    }
+  });
+
+  it("resumes AudioContext, measures remote speech amplitude, and tears down cleanly in attachRemoteAudioMeter", () => {
+    const resume = rs.fn(async () => undefined);
+    const close = rs.fn(async () => undefined);
+    const disconnect = rs.fn();
+    let sampleValue = 200; // non-zero amplitude away from 128 center
+    const analyser = {
+      fftSize: 0,
+      frequencyBinCount: 16,
+      getByteTimeDomainData: (arr: Uint8Array) => {
+        arr.fill(sampleValue);
+      },
+    };
+    const fakeCtx = {
+      resume,
+      close,
+      createMediaStreamSource: () => ({ connect: rs.fn(), disconnect }),
+      createAnalyser: () => analyser,
+    };
+    const originalAudioContext = globalThis.AudioContext;
+    const originalRaf = window.requestAnimationFrame;
+    const originalCancelRaf = window.cancelAnimationFrame;
+    let rafCallback: FrameRequestCallback | null = null;
+    const cancelRaf = rs.fn();
+    Object.defineProperty(globalThis, "AudioContext", {
+      configurable: true,
+      value: function MockAudioContext() {
+        return fakeCtx;
+      },
+    });
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallback = cb;
+      return 42;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = cancelRaf;
+
+    try {
+      const levels: number[] = [];
+      const speakingStates: boolean[] = [];
+      const stop = attachRemoteAudioMeter({} as MediaStreamTrack, {
+        onAudioLevel: (level) => levels.push(level),
+        onAgentSpeaking: (speaking) => speakingStates.push(speaking),
+      });
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(rafCallback).not.toBeNull();
+
+      // Tick 1: loud audio -> speaking true, level > 0.5
+      rafCallback!(0);
+      expect(speakingStates.at(-1)).toBe(true);
+      expect((levels.at(-1) ?? 0) > 0.5).toBe(true);
+
+      // Tick 2: silence (128 center) -> speaking false, level 0
+      sampleValue = 128;
+      rafCallback!(16);
+      expect(speakingStates.at(-1)).toBe(false);
+      expect(levels.at(-1)).toBe(0);
+
+      // Teardown cleans up rAF, AudioNode, and AudioContext.
+      stop();
+      expect(cancelRaf).toHaveBeenCalledWith(42);
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, "AudioContext", {
+        configurable: true,
+        value: originalAudioContext,
+      });
+      window.requestAnimationFrame = originalRaf;
+      window.cancelAnimationFrame = originalCancelRaf;
+    }
   });
 });
