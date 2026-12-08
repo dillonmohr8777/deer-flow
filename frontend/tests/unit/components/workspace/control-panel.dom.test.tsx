@@ -13,6 +13,7 @@ import type { ReactNode } from "react";
 import { ControlPanelBody } from "@/components/workspace/control-panel/control-panel";
 import {
   buildChatPromptHref,
+  consumeOneTimeDraftPrompt,
   CREATE_SOMETHING_CARDS,
   parsePrefillPrompt,
 } from "@/components/workspace/control-panel/control-panel-data";
@@ -28,8 +29,10 @@ const workspaceState = rs.hoisted(() => ({
   ],
 }));
 
+const mockRouterPush = rs.hoisted(() => rs.fn());
+
 rs.mock("next/navigation", () => ({
-  useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
+  useRouter: () => ({ push: mockRouterPush, replace: rs.fn(), refresh: rs.fn() }),
   usePathname: () => "/workspace/control-panel",
   useSearchParams: () => new URLSearchParams(),
 }));
@@ -149,7 +152,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Client Control Panel", () => {
-  it("renders the AI Marketing Philly workspace header, summary strip, Start Here shortcut, and all 6 Create Something cards", () => {
+  it("renders the AI Marketing Philly workspace header, summary strip, Start Here shortcut, and all 7 Create Something cards", () => {
     renderControlPanel("client");
 
     expect(screen.getByRole("heading", { name: "Control Panel" })).toBeTruthy();
@@ -172,7 +175,7 @@ describe("Client Control Panel", () => {
     }
 
     const startLinks = screen.getAllByRole("link", { name: /Start in Chat/i });
-    expect(startLinks.length).toBe(6);
+    expect(startLinks.length).toBe(7);
     expect(startLinks[0]?.getAttribute("href")).toContain(
       "/workspace/agents/sandbox-agent/chats/new?prompt=",
     );
@@ -651,5 +654,305 @@ describe("Client Control Panel", () => {
     expect(screen.getByText("Fireflies sync unavailable")).toBeTruthy();
     expect(screen.getByText("Fireflies API returned HTTP 503")).toBeTruthy();
     expect(screen.queryByText(/bind workspace/i)).toBeNull();
+  });
+
+  it("shows GBP as connected via Buffer when Buffer holds a googlebusiness channel and direct GBP is not configured", async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/api/publishing/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspace_id: "ws-amp",
+            gbp_effective_mode: "buffer_drafts_ready",
+            gbp_owner_summary:
+              "Google Business Profile (Example Home Services) is connected via Buffer for approval-gated drafts.",
+            browser_control_available: true,
+            buffer: {
+              configured: true,
+              reachable: true,
+              dry_run: false,
+              workspace_bound: true,
+              bound_channel_ids: ["ch-gbp"],
+              channels: [
+                {
+                  id: "ch-gbp",
+                  service: "googlebusiness",
+                  name: "Example Home Services",
+                  display_name: "Example Home Services",
+                  is_queue_paused: false,
+                },
+              ],
+              missing_bound_channel_ids: [],
+              account_channel_count: 1,
+              error: null,
+            },
+            gbp: {
+              configured: false,
+              reachable: false,
+              dry_run: true,
+              workspace_bound: false,
+              bound_location_names: [],
+              locations: [],
+              account_count: null,
+              error: null,
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/client-portal/clients")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], has_more: false }),
+      };
+    });
+
+    renderControlPanel("admin");
+    const reportingTab = screen.getByRole("tab", {
+      name: /Results & Reporting/i,
+    });
+    fireEvent.mouseDown(reportingTab);
+    fireEvent.click(reportingTab);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Connected via Buffer (Drafts ready)"),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText("Not configured")).toBeNull();
+  });
+
+  it("still shows GBP as connected via Buffer when direct GBP is configured but unreachable or in dry-run", async () => {
+    for (const gbpState of [
+      {
+        configured: true,
+        reachable: false,
+        dry_run: false,
+        workspace_bound: true,
+        bound_location_names: ["accounts/100001/locations/200002"],
+        locations: [],
+        account_count: 1,
+        error: "Google API returned HTTP 503",
+      },
+      {
+        configured: true,
+        reachable: true,
+        dry_run: true,
+        workspace_bound: true,
+        bound_location_names: ["accounts/100001/locations/200002"],
+        locations: [{ name: "accounts/100001/locations/200002", location_id: "200002", title: "Example Home Services" }],
+        account_count: 1,
+        error: null,
+      },
+    ]) {
+      mockApiFetch.mockImplementation(async (url: string) => {
+        if (url.includes("/api/publishing/status")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              workspace_id: "ws-amp",
+              gbp_effective_mode: "buffer_drafts_ready",
+              gbp_owner_summary:
+                "Google Business Profile (Example Home Services) is connected via Buffer for approval-gated drafts.",
+              browser_control_available: false,
+              buffer: {
+                configured: true,
+                reachable: true,
+                dry_run: false,
+                workspace_bound: true,
+                bound_channel_ids: ["ch-gbp"],
+                channels: [
+                  {
+                    id: "ch-gbp",
+                    service: "googlebusiness",
+                    name: "Example Home Services",
+                    display_name: "Example Home Services",
+                    is_queue_paused: false,
+                  },
+                ],
+                missing_bound_channel_ids: [],
+                account_channel_count: 1,
+                error: null,
+              },
+              gbp: gbpState,
+            }),
+          };
+        }
+        if (url.includes("/api/client-portal/clients")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ threads: [], has_more: false }),
+        };
+      });
+
+      const view = renderControlPanel("admin");
+      const reportingTab = screen.getByRole("tab", {
+        name: /Results & Reporting/i,
+      });
+      fireEvent.mouseDown(reportingTab);
+      fireEvent.click(reportingTab);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Connected via Buffer (Drafts ready)"),
+        ).toBeTruthy();
+      });
+      expect(screen.queryByText("Unavailable")).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it("opens Guided Account Manager intake and passes context via one-time sessionStorage draft without leaking it into the URL", async () => {
+    mockRouterPush.mockClear();
+    window.sessionStorage.clear();
+    renderControlPanel("admin");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Guided Account Manager/i }),
+    );
+    const panel = screen.getByTestId("guided-am-intake-panel");
+    expect(panel).toBeTruthy();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Domain Name" }));
+    fireEvent.click(
+      within(panel).getByRole("button", {
+        name: /Sprint 2: Website & Domain Launch/i,
+      }),
+    );
+
+    fireEvent.click(
+      within(panel).getByRole("button", {
+        name: /Start Focused Sprint in Chat/i,
+      }),
+    );
+
+    expect(mockRouterPush).toHaveBeenCalledTimes(1);
+    const pushedUrl = String(mockRouterPush.mock.calls[0]?.[0] ?? "");
+    const decodedUrl = decodeURIComponent(pushedUrl);
+    expect(decodedUrl).not.toContain("AI Marketing Philly");
+    expect(decodedUrl).not.toContain("Domain Name");
+    expect(pushedUrl).toMatch(/\?draft=[a-z0-9-]{8,64}$/);
+
+    const draftKey = new URLSearchParams(pushedUrl.split("?")[1] ?? "").get(
+      "draft",
+    );
+    const consumed = consumeOneTimeDraftPrompt(draftKey);
+    expect(consumed).toContain("Domain Name");
+    expect(consumed).toContain("Sprint 2: Website & Domain Launch");
+    expect(consumed).toContain(
+      "Do not jump ahead to GA4, Google Tag Manager, Search Console, or Google Ads yet.",
+    );
+    // One-time read: second read must return undefined
+    expect(consumeOneTimeDraftPrompt(draftKey)).toBeUndefined();
+  });
+
+  it("stops navigation and shows an error when sessionStorage fails during guided intake handoff", () => {
+    mockRouterPush.mockClear();
+    const setItemSpy = rs
+      .spyOn(window.sessionStorage, "setItem")
+      .mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+    try {
+      renderControlPanel("admin");
+      fireEvent.click(
+        screen.getByRole("button", { name: /Guided Account Manager/i }),
+      );
+      const panel = screen.getByTestId("guided-am-intake-panel");
+      fireEvent.click(
+        within(panel).getByRole("button", {
+          name: /Start Focused Sprint in Chat/i,
+        }),
+      );
+      expect(mockRouterPush).not.toHaveBeenCalled();
+      expect(screen.getByTestId("guided-intake-storage-error")).toBeTruthy();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("does not report an unbound Buffer GBP channel as connected when backend says not_connected", async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url.includes("/api/publishing/status")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workspace_id: "ws-amp",
+            gbp_effective_mode: "not_connected",
+            gbp_owner_summary: "Google Business Profile is not connected yet.",
+            browser_control_available: false,
+            buffer: {
+              configured: true,
+              reachable: true,
+              dry_run: false,
+              workspace_bound: true,
+              bound_channel_ids: ["ch-facebook"],
+              channels: [
+                {
+                  id: "ch-gbp",
+                  service: "googlebusiness",
+                  name: "Unbound Brand",
+                  display_name: "Unbound Brand",
+                  is_queue_paused: false,
+                },
+              ],
+              missing_bound_channel_ids: [],
+              account_channel_count: 2,
+              error: null,
+            },
+            gbp: {
+              configured: false,
+              reachable: false,
+              dry_run: true,
+              workspace_bound: false,
+              bound_location_names: [],
+              locations: [],
+              account_count: null,
+              error: null,
+            },
+          }),
+        };
+      }
+      if (url.includes("/api/client-portal/clients")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ workspace_id: "ws-amp", clients: [] }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ threads: [], has_more: false }),
+      };
+    });
+
+    renderControlPanel("admin");
+    const reportingTab = screen.getByRole("tab", {
+      name: /Results & Reporting/i,
+    });
+    fireEvent.mouseDown(reportingTab);
+    fireEvent.click(reportingTab);
+
+    await waitFor(() => {
+      expect(screen.getByText("Not configured")).toBeTruthy();
+    });
+    expect(screen.queryByText(/Connected via Buffer/i)).toBeNull();
   });
 });

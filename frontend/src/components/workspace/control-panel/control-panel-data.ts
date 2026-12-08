@@ -66,7 +66,97 @@ export const CREATE_SOMETHING_CARDS: readonly CreateSomethingCard[] = [
     prompt:
       "Interview me step by step to build my Business Profile. Ask 8 concise questions covering my core services, service area, ideal customers, top differentiators, pricing tier or offer style, brand voice, main competitors, and 90-day growth goal. Then summarize everything into a clean Business Profile document I can reuse.",
   },
+  {
+    id: "watch-momo-check-site",
+    title: "Watch Momo Check My Site",
+    category: "Live Check",
+    outcome:
+      "Inspect your live website and asset status inside this window and return the top 3 concrete fixes.",
+    prompt:
+      "Inspect my business website preview right here inside MomoBot, verify mobile and desktop readability, check for broken links or missing local trust signals, and return the top 3 concrete fixes in plain English. Stay focused strictly on the website and do not jump ahead to analytics or paid ads.",
+  },
 ];
+
+export type OwnerAssetId =
+  | "brand_name"
+  | "business_focus"
+  | "domain"
+  | "email"
+  | "gbp"
+  | "website_draft";
+
+export const OWNER_INTAKE_ASSETS: readonly {
+  id: OwnerAssetId;
+  label: string;
+}[] = [
+  { id: "brand_name", label: "Brand Name" },
+  { id: "business_focus", label: "Business Focus" },
+  { id: "domain", label: "Domain Name" },
+  { id: "email", label: "Business Email" },
+  { id: "gbp", label: "Google Business Profile" },
+  { id: "website_draft", label: "Website Draft" },
+];
+
+export type OwnerSprintId =
+  | "brand_and_logo"
+  | "hosting_and_website"
+  | "email_and_gbp"
+  | "social_and_buffer";
+
+export const OWNER_INTAKE_SPRINTS: readonly {
+  id: OwnerSprintId;
+  label: string;
+  summary: string;
+}[] = [
+  {
+    id: "brand_and_logo",
+    label: "Sprint 1: Brand Assets & Logo",
+    summary: "Lock in your brand kit, logo files, colors, and plain-English story.",
+  },
+  {
+    id: "hosting_and_website",
+    label: "Sprint 2: Website & Domain Launch",
+    summary: "Review your website preview and prepare a zero-email-downtime DNS cutover plan.",
+  },
+  {
+    id: "email_and_gbp",
+    label: "Sprint 3: Email & Google Business Profile",
+    summary: "Verify your business email, check Google Business Profile status, and queue 1 safe draft.",
+  },
+  {
+    id: "social_and_buffer",
+    label: "Sprint 4: Social Profiles & Buffer Queue",
+    summary: "Set up LinkedIn, Instagram, Facebook, and TikTok and stage drafts in Approvals.",
+  },
+];
+
+export function buildGuidedIntakePrompt({
+  workspaceName,
+  selectedAssets,
+  sprintId,
+}: {
+  workspaceName: string | null;
+  selectedAssets: readonly OwnerAssetId[];
+  sprintId: OwnerSprintId;
+}): string {
+  const trimmedName = workspaceName?.trim();
+  const business = trimmedName && trimmedName.length > 0 ? trimmedName : "my business";
+  const assetLabels = OWNER_INTAKE_ASSETS.filter((a) =>
+    selectedAssets.includes(a.id),
+  ).map((a) => a.label);
+  const sprint =
+    OWNER_INTAKE_SPRINTS.find((s) => s.id === sprintId) ??
+    OWNER_INTAKE_SPRINTS[0]!;
+  const haveList =
+    assetLabels.length > 0 ? assetLabels.join(", ") : "just getting started";
+  return [
+    `I am setting up ${business} inside MomoBot.`,
+    `What we already have: ${haveList}.`,
+    `Focus strictly on ${sprint.label} (${sprint.summary}).`,
+    "Respond in plain English with: 1) What is already verified, 2) Any draft queued in Approvals for my click, and 3) The single next step I should take.",
+    "Do not jump ahead to GA4, Google Tag Manager, Search Console, or Google Ads yet.",
+  ].join(" ");
+}
 
 export type RoadmapPhase = {
   id: string;
@@ -325,6 +415,88 @@ export function buildChatPromptHref({
     return basePath;
   }
   return `${basePath}?prompt=${encodeURIComponent(bounded)}`;
+}
+
+const ONE_TIME_DRAFT_KEY_RE = /^[a-z0-9-]{8,64}$/;
+const ONE_TIME_DRAFT_PREFIX = "momobot.control-panel.draft.";
+const ONE_TIME_DRAFT_TTL_MS = 5 * 60_000;
+
+export function saveOneTimeDraftPrompt(prompt: string): string | undefined {
+  const bounded = prompt.trim().slice(0, MAX_PREFILL_PROMPT_CHARS);
+  if (!bounded) {
+    return undefined;
+  }
+  const rawKey =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID().toLowerCase()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  const key = rawKey.replace(/[^a-z0-9-]/g, "").slice(0, 48);
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) {
+      return undefined;
+    }
+    const payload = JSON.stringify({
+      prompt: bounded,
+      exp: Date.now() + ONE_TIME_DRAFT_TTL_MS,
+    });
+    window.sessionStorage.setItem(`${ONE_TIME_DRAFT_PREFIX}${key}`, payload);
+    return key;
+  } catch {
+    return undefined;
+  }
+}
+
+export function consumeOneTimeDraftPrompt(
+  draftKey: string | null,
+): string | undefined {
+  if (!draftKey || !ONE_TIME_DRAFT_KEY_RE.test(draftKey)) {
+    return undefined;
+  }
+  const storageKey = `${ONE_TIME_DRAFT_PREFIX}${draftKey}`;
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) {
+      return undefined;
+    }
+    const raw = window.sessionStorage.getItem(storageKey);
+    window.sessionStorage.removeItem(storageKey);
+    if (!raw) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(raw) as { prompt?: unknown; exp?: unknown };
+      if (parsed && typeof parsed === "object" && "prompt" in parsed) {
+        if (typeof parsed.exp === "number" && Date.now() > parsed.exp) {
+          return undefined;
+        }
+        return typeof parsed.prompt === "string"
+          ? parsePrefillPrompt(parsed.prompt)
+          : undefined;
+      }
+    } catch {
+      // Legacy plain-string draft fallback.
+    }
+    return parsePrefillPrompt(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildOneTimeDraftHref({
+  isClient,
+  agents,
+  agentsLoading = false,
+  draftKey,
+}: {
+  isClient: boolean;
+  agents: readonly { name: string; builtin?: boolean }[];
+  agentsLoading?: boolean;
+  draftKey: string;
+}): string {
+  const basePath =
+    isClient && !agentsLoading
+      ? clientNewChatPath(agents)
+      : "/workspace/chats/new";
+  return `${basePath}?draft=${encodeURIComponent(draftKey)}`;
 }
 
 function checklistStorageKey(scopeKey: string) {
