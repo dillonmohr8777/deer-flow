@@ -1,0 +1,812 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+import { cn } from "@/lib/utils";
+
+const PORTRAIT_URL = "/momentum/voice/maya-account-manager.webp";
+const DEPTH_URL = "/momentum/voice/maya-depth.png";
+
+const COLS = 96;
+const ROWS = 72;
+const ASPECT = 1200 / 896;
+const DISTANCE = 5.8;
+const RELIEF = 0.54;
+const TAU = 2 * Math.PI;
+const DEG = Math.PI / 180;
+
+const TOOTH_EDGE = [
+  323.75, 325, 325.75, 326.75, 327.75, 328.5, 329.25, 329.5, 330.25, 330.75,
+  330.75, 332, 333, 332, 333, 333, 334, 333, 334, 335, 335, 335, 334, 334, 334,
+  334, 334, 334, 333, 332, 332, 331, 330, 331, 330, 328, 328, 326, 326.75,
+  326.5, 325.5, 324.5, 323.5, 322.25, 321.25,
+];
+
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, x));
+}
+
+function smooth(lo: number, hi: number, x: number): number {
+  const k = clamp((x - lo) / (hi - lo), 0, 1);
+  return k * k * (3 - 2 * k);
+}
+
+const SURFACE_GLSL = `
+  const float aspect = ${ASPECT.toFixed(9)};
+  const float cameraDistance = ${DISTANCE.toFixed(2)};
+  const float relief = ${RELIEF.toFixed(3)};
+  const vec2 headCenter = vec2(.560, .285);
+  const vec2 shouldersCenter = vec2(.520, .680);
+  const vec2 mouthCenter = vec2(.5633, .3672);
+  const vec2 upperLipArch = vec2(.5633, .3560);
+  const vec2 lowerLipBottom = vec2(.5633, .3817);
+  const vec2 chinBottom = vec2(.5633, .4219);
+  vec3 onRay(vec2 uv, float z) {
+    vec2 xy = vec2((uv.x - .5) * 2.0 * aspect, 1.0 - 2.0 * uv.y);
+    return vec3(xy * (1.0 - z / cameraDistance), z);
+  }
+  float border(vec2 uv) {
+    vec2 fade = smoothstep(vec2(0.0), vec2(.14, .14), min(uv, 1.0 - uv));
+    return fade.x * fade.y;
+  }
+  float region(vec2 uv, vec2 center, vec2 radii, float inside) {
+    return 1.0 - smoothstep(inside, 1.0, length((uv - center) / radii));
+  }
+  float sculptedDepth(vec2 uv, float measured) {
+    float face = region(uv, vec2(.56, .300), vec2(.097, .143), .64);
+    float z = mix(measured, .76, .57 * face);
+    float room = max(1.0 - smoothstep(.24, .36, uv.x), smoothstep(.705, .80, uv.x));
+    float desk = smoothstep(-.025, .095, uv.y - (1.045 - .277 * uv.x));
+    return mix(z, .116, .91 * room * (1.0 - desk)) * border(uv);
+  }
+  mat2 turn(float angle) {
+    float c = cos(angle), s = sin(angle);
+    return mat2(c, s, -s, c);
+  }
+`;
+
+const MESH_VERTEX = `
+  precision highp float;
+  attribute vec3 aSurface;
+  uniform mat4 uCamera;
+  uniform float uPivotZ;
+  uniform vec4 uPose;
+  uniform vec2 uFace;
+  varying vec2 vUV;
+  varying float vHead;
+  ${SURFACE_GLSL}
+  void main() {
+    vec2 uv = aSurface.xy;
+    vec3 p = onRay(uv, sculptedDepth(uv, aSurface.z) * relief);
+    float head = region(uv, headCenter + vec2(0.0, .014), vec2(.185, .242), .61);
+    float chest = region(uv, shouldersCenter, vec2(.232, .309), .23);
+    float jaw = smoothstep(mouthCenter.y, lowerLipBottom.y + .008, uv.y)
+              * (1.0 - smoothstep(chinBottom.y - .008, chinBottom.y + .042, uv.y))
+              * (1.0 - smoothstep(.027, .086, abs(uv.x - mouthCenter.x)));
+    vec2 cheekUV = vec2(abs(uv.x - mouthCenter.x), uv.y);
+    float cheek = region(cheekUV, vec2(.052, upperLipArch.y - .013), vec2(.036, .040), .12);
+    p.y += uFace.x * (.0046 * cheek - .0115 * jaw);
+    p.z += uFace.x * (.004 * cheek + .006 * jaw);
+    vec3 pivot = onRay(headCenter, uPivotZ);
+    vec3 local = p - pivot;
+    local.yz = turn(uPose.y) * local.yz;
+    local.xz = turn(-uPose.x) * local.xz;
+    local.xy = turn(uPose.z) * local.xy;
+    p = mix(p, pivot + local, head);
+    p.y += uPose.w * (.013 * chest + .0038 * head);
+    p.z += uPose.w * .022 * chest;
+    vHead = head;
+    vUV = uv;
+    gl_Position = uCamera * vec4(p, 1.0);
+  }
+`;
+
+const MESH_FRAGMENT = `
+  precision highp float;
+  uniform sampler2D uPortrait, uDepth, uBite;
+  uniform vec2 uDepthTexel, uFace, uAngles;
+  uniform vec4 uPose;
+  varying vec2 vUV;
+  varying float vHead;
+  ${SURFACE_GLSL}
+  const vec2 eyeRadii = vec2(.0175, .0088);
+  const vec2 mouthRadii = vec2(.032, .015);
+  const vec2 leftEye = vec2(.5258, .2734), rightEye = vec2(.5950, .2690);
+
+  vec3 eyelid(vec3 base, vec2 uv, vec2 eye, float closure) {
+    float x = (uv.x - eye.x) / (1.18 * eyeRadii.x);
+    if (abs(x) > 1.0 || abs(uv.y - eye.y) > .028) return base;
+    float arch = pow(max(0.0, 1.0 - x * x), .72);
+    float seam = eye.y + .0042 - x * .0017;
+    float top = seam - 1.20 * eyeRadii.y * arch;
+    float bottom = seam + .51 * eyeRadii.y * arch;
+    float lift = .0018 * arch * closure;
+    float edge = mix(top, bottom - lift, closure);
+    float band = top - .011 * arch - .002;
+    float soft = .0011;
+    if (uv.y > bottom - lift && uv.y < bottom + .011) {
+      float pull = lift * (1.0 - smoothstep(bottom, bottom + .011, uv.y));
+      base = texture2D(uPortrait, uv + vec2(0.0, pull)).rgb;
+    }
+    float mask = smoothstep(band, band + .0035, uv.y)
+               * (1.0 - smoothstep(edge - soft, edge + soft, uv.y))
+               * smoothstep(0.0, .22, arch);
+    if (mask <= 0.0) return base;
+    float across = clamp((uv.y - band) / (edge - band), 0.0, 1.0);
+    vec2 donor = eye + vec2(x * .013, -.0168 + .003 * x * x - .001 * x + (across - .5) * .003);
+    vec2 spread = vec2(.0038, .0009);
+    vec3 skin = .4 * texture2D(uPortrait, donor).rgb
+              + .3 * texture2D(uPortrait, donor - spread).rgb
+              + .3 * texture2D(uPortrait, donor + spread).rgb;
+    vec2 pores = uv - vec2(0.0, .070);
+    vec3 detail = texture2D(uPortrait, pores).rgb
+                - .5 * (texture2D(uPortrait, pores + vec2(.0026, .0018)).rgb
+                      + texture2D(uPortrait, pores - vec2(.0026, .0018)).rgb);
+    skin *= .91 + .15 * arch * sin(3.14159 * across) - .07 * smoothstep(.72, 1.0, across);
+    skin += .56 * detail;
+    float lash = 1.0 - smoothstep(.0002, .0019, abs(uv.y - edge + .0007));
+    skin = mix(skin, skin * vec3(.30, .23, .22), lash * arch * .88);
+    return mix(base, skin, mask * smoothstep(0.0, .20, closure));
+  }
+
+  vec3 lips(vec3 base, vec2 uv, float jaw) {
+    float x = (uv.x - mouthCenter.x) / (1.19 * mouthRadii.x);
+    if (abs(x) >= 1.0 || uv.y < upperLipArch.y || uv.y > chinBottom.y) return base;
+    float width = 1.0 - smoothstep(.19, 1.0, abs(x));
+    float trace = texture2D(uBite, vec2((1200.0 * uv.x - 629.5) / 90.0, .5)).r;
+    float bite = (316.0 + (255.0 / 8.0) * trace) / 896.0;
+    float peak = smoothstep(.28, .92, jaw);
+    float gap = .34 * mouthRadii.y * peak * width;
+    float lower = 1.0 - smoothstep(lowerLipBottom.y + .003, chinBottom.y, uv.y);
+    if (gap < .00005 || uv.y < bite - .0007) return base;
+    float below = smoothstep(bite - .0007, bite + .0011, uv.y);
+    float lipY = max(bite + .0022, uv.y - gap * lower);
+    vec3 lip = texture2D(uPortrait, vec2(uv.x, lipY)).rgb;
+    float surface = smoothstep(bite + gap - .0006, bite + gap + .0013, uv.y);
+    vec3 tissue = texture2D(uPortrait, vec2(uv.x, bite + .005)).rgb * vec3(.63, .42, .44);
+    vec3 cavity = mix(texture2D(uPortrait, vec2(.529, .361)).rgb, tissue * .52, .68);
+    vec3 warm = mix(cavity, tissue, .82 * smoothstep(.08, 1.0, (uv.y - bite) / max(.0001, gap)));
+    return mix(base, mix(warm, lip, surface), below * smoothstep(0.0, .0013, gap));
+  }
+
+  void main() {
+    float depth = texture2D(uDepth, vUV).r;
+    float subject = smoothstep(.13, .65, depth);
+    vec3 color = texture2D(uPortrait, vUV).rgb;
+    if (uFace.x > .001) color = lips(color, vUV, uFace.x);
+    if (uFace.y > .001) {
+      color = eyelid(color, vUV, leftEye, uFace.y);
+      color = eyelid(color, vUV, rightEye, uFace.y);
+    }
+    vec2 e = 2.0 * uDepthTexel;
+    float dx = texture2D(uDepth, vUV + vec2(e.x, 0.0)).r - texture2D(uDepth, vUV - vec2(e.x, 0.0)).r;
+    float dy = texture2D(uDepth, vUV + vec2(0.0, e.y)).r - texture2D(uDepth, vUV - vec2(0.0, e.y)).r;
+    vec2 slope = vec2(-dx, dy) * relief / (4.0 * e * vec2(aspect, 1.0));
+    vec3 n = normalize(vec3(slope * border(vUV), 1.0));
+    vec3 light = normalize(vec3(.72, .39, .62));
+    float baked = dot(light, n);
+    n.xz = turn(uAngles.x - uPose.x * vHead) * n.xz;
+    n.yz = turn(uAngles.y + uPose.y * vHead) * n.yz;
+    float daylight = dot(light, n);
+    color *= 1.0 + .19 * (daylight - baked) + .028 * (baked - light.z);
+    float rim = pow(1.0 - max(n.z, 0.0), 2.0) * max(daylight, .0) * subject;
+    color += vec3(.069, .047, .025) * rim;
+    gl_FragColor = vec4(color, 1.0);
+  }
+`;
+
+const DUST_VERTEX = `
+  precision highp float;
+  attribute vec4 aMote;
+  uniform mat4 uCamera;
+  uniform float uTime, uDpr;
+  varying float vAlpha;
+  ${SURFACE_GLSL}
+  void main() {
+    float phase = aMote.w * 6.283185;
+    vec3 p = onRay(aMote.xy, aMote.z);
+    p.x += .048 * sin(uTime * .21 + phase);
+    p.y += .040 * sin(uTime * .16 + phase * 2.1);
+    p.z += .024 * sin(uTime * .23 + phase);
+    gl_Position = uCamera * vec4(p, 1.0);
+    gl_PointSize = uDpr * (1.4 + 2.5 * aMote.z) * cameraDistance / gl_Position.w;
+    vAlpha = (.20 + .16 * aMote.z) * (.79 + .21 * sin(uTime * .52 + phase));
+  }
+`;
+
+const DUST_FRAGMENT = `
+  precision mediump float;
+  varying float vAlpha;
+  void main() {
+    vec2 q = gl_PointCoord * 2.0 - 1.0;
+    float weight = 1.0 - smoothstep(.08, 1.0, dot(q, q));
+    gl_FragColor = vec4(.98, .88, .66, vAlpha * weight);
+  }
+`;
+
+type FrameState = {
+  t: number;
+  yaw: number;
+  pitch: number;
+  breath: number;
+  blink: number;
+  jaw: number;
+  nod: number;
+  dpr: number;
+};
+
+type SpringAxis = { value: number; velocity: number; target: number };
+
+function stepSpring(axis: SpringAxis, dt: number): void {
+  const k = 12;
+  const dx = axis.value - axis.target;
+  const impulse = axis.velocity + k * dx;
+  const decay = Math.exp(-k * dt);
+  axis.value = axis.target + (dx + impulse * dt) * decay;
+  axis.velocity = (axis.velocity - k * impulse * dt) * decay;
+}
+
+function buildPerspectiveMatrix(
+  yaw: number,
+  pitch: number,
+  ratio: number,
+  out: Float32Array,
+): Float32Array {
+  const sy = Math.sin(yaw);
+  const cy = Math.cos(yaw);
+  const sp = Math.sin(pitch);
+  const cp = Math.cos(pitch);
+  const focus = 0.4;
+  const radius = DISTANCE - focus;
+  const safeRatio = Math.max(0.4, ratio);
+  const scaleY = DISTANCE * Math.max(1, safeRatio / ASPECT);
+  const scaleX = scaleY / safeRatio;
+  const shiftX = -0.04 * ((scaleX * ASPECT * 1.12) / DISTANCE - 1);
+  let shiftY = -0.74 * ((scaleY * 1.12) / DISTANCE - 1);
+  const tx = sy * focus;
+  const ty = cy * sp * focus;
+  const tz = -radius - cy * cp * focus;
+
+  const borderX = [-ASPECT, ASPECT, ASPECT, -ASPECT];
+  const borderY = [-1, -1, 1, 1];
+  const clipX = [0, 0, 0, 0];
+  const clipY = [0, 0, 0, 0];
+  for (let i = 0; i < 4; i++) {
+    const x = borderX[i] ?? 0;
+    const y = borderY[i] ?? 0;
+    const w = -(sy * cp * x + sp * y + tz);
+    clipX[i] = ((cy * x + tx) * scaleX) / w;
+    clipY[i] = ((-sy * sp * x + cp * y + ty) * scaleY) / w;
+  }
+  const fit = (offsetY: number, anchorY: number) => {
+    let zoom = 1.14;
+    for (let i = 0; i < 4; i++) {
+      const next = (i + 1) % 4;
+      const dx = (clipX[next] ?? 0) - (clipX[i] ?? 0);
+      const dy = (clipY[next] ?? 0) - (clipY[i] ?? 0);
+      const inward = dy * (clipX[i] ?? 0) - dx * (clipY[i] ?? 0) + dx * anchorY;
+      if (Math.abs(inward) > 1e-5) {
+        zoom = Math.max(
+          zoom,
+          (1.008 * (Math.abs(dx) + Math.abs(dy)) + dx * offsetY - dy * shiftX) /
+            inward,
+        );
+      }
+    }
+    return zoom;
+  };
+  let zoom = fit(shiftY, 0);
+  const crownZ = 0.11;
+  const ray = 1 - crownZ / DISTANCE;
+  const cx = 0.12 * ASPECT * ray;
+  const cyVal = 0.8 * ray;
+  const crownY =
+    (scaleY * (-sy * sp * cx + cp * cyVal - cy * sp * crownZ + ty)) /
+    -(sy * cp * cx + sp * cyVal + cy * cp * crownZ + tz);
+  if (zoom * crownY + shiftY > 0.92) {
+    zoom = fit(0.92, crownY);
+    shiftY = 0.92 - zoom * crownY;
+  }
+  const sx = scaleX * zoom;
+  const syScreen = scaleY * zoom;
+  const near = 0.2;
+  const far = 14;
+  const az = -(far + near) / (far - near);
+  const bz = (-2 * far * near) / (far - near);
+  const col = (
+    idx: number,
+    x: number,
+    y: number,
+    z: number,
+    translate: boolean,
+  ) => {
+    out[idx] = sx * x - shiftX * z;
+    out[idx + 1] = syScreen * y - shiftY * z;
+    out[idx + 2] = az * z + (translate ? bz : 0);
+    out[idx + 3] = -z;
+  };
+  col(0, cy, -sy * sp, sy * cp, false);
+  col(4, 0, cp, sp, false);
+  col(8, -sy, -cy * sp, cy * cp, false);
+  col(12, tx, ty, tz, true);
+  return out;
+}
+
+function sampleDepthImage(
+  image: HTMLImageElement,
+): (u: number, v: number) => number {
+  const c = document.createElement("canvas");
+  c.width = image.naturalWidth || image.width || 1;
+  c.height = image.naturalHeight || image.height || 1;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return () => 0.5;
+  ctx.drawImage(image, 0, 0);
+  const data = ctx.getImageData(0, 0, c.width, c.height).data;
+  const val = (x: number, y: number) =>
+    (data[4 * (y * c.width + x)] ?? 128) / 255;
+  return (u: number, v: number) => {
+    const x = clamp(u * c.width - 0.5, 0, c.width - 1);
+    const y = clamp(v * c.height - 0.5, 0, c.height - 1);
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const x1 = Math.min(c.width - 1, x0 + 1);
+    const y1 = Math.min(c.height - 1, y0 + 1);
+    const fx = x - x0;
+    const fy = y - y0;
+    return (
+      (1 - fy) * ((1 - fx) * val(x0, y0) + fx * val(x1, y0)) +
+      fy * ((1 - fx) * val(x0, y1) + fx * val(x1, y1))
+    );
+  };
+}
+
+function loadImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed loading ${url}`));
+    img.src = url;
+  });
+}
+
+function compileProgram(
+  gl: WebGLRenderingContext,
+  vertexSrc: string,
+  fragmentSrc: string,
+  uniformNames: string[],
+) {
+  const program = gl.createProgram();
+  if (!program) throw new Error("Unable to create WebGL program");
+  for (const [kind, source] of [
+    [gl.VERTEX_SHADER, vertexSrc],
+    [gl.FRAGMENT_SHADER, fragmentSrc],
+  ] as const) {
+    const shader = gl.createShader(kind);
+    if (!shader) throw new Error("Unable to create WebGL shader");
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader) ?? "shader error";
+      gl.deleteShader(shader);
+      throw new Error(log);
+    }
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) ?? "link error");
+  }
+  const locations: Record<string, WebGLUniformLocation | null> = {};
+  for (const name of uniformNames) {
+    locations[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, locations };
+}
+
+export type MayaLivingAvatarProps = {
+  speaking: boolean;
+  audioLevel: number;
+  variant?: "stage" | "mini";
+  className?: string;
+};
+
+/**
+ * Always-on, living, breathing photorealistic human Account Manager (Maya).
+ *
+ * Uses a calibrated 3D depth-displaced WebGL mesh (`maya-account-manager.webp`
+ * + `maya-depth.png`) with continuous chest breathing, natural upper-eyelid
+ * blinks, subtle pointer-tracked head movement, and real-time audio-driven jaw
+ * and lip articulation. Falls back cleanly to a living portrait image when
+ * WebGL is unavailable (e.g. headless DOM tests).
+ */
+export function MayaLivingAvatar({
+  speaking,
+  audioLevel,
+  variant = "stage",
+  className,
+}: MayaLivingAvatarProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const speakingRef = useRef(speaking);
+  const audioLevelRef = useRef(audioLevel);
+  const [renderMode, setRenderMode] = useState<"poster" | "webgl">("poster");
+
+  useEffect(() => {
+    speakingRef.current = speaking;
+  }, [speaking]);
+
+  useEffect(() => {
+    audioLevelRef.current = Number.isFinite(audioLevel)
+      ? clamp(audioLevel, 0, 1)
+      : 0;
+  }, [audioLevel]);
+
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    const canvasEl = canvasRef.current;
+    if (!stageEl || !canvasEl || typeof window === "undefined") return;
+
+    let cancelled = false;
+    let rafId = 0;
+    let gl: WebGLRenderingContext | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    const horizontal: SpringAxis = { value: 0, velocity: 0, target: 0 };
+    const vertical: SpringAxis = { value: 0, velocity: 0, target: 0 };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const rect = stageEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+      const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+      horizontal.target = clamp(nx * 0.42, -0.55, 0.55);
+      vertical.target = clamp(-ny * 0.3, -0.4, 0.4);
+    };
+    const onPointerLeave = () => {
+      horizontal.target = 0;
+      vertical.target = 0;
+    };
+
+    stageEl.addEventListener("pointermove", onPointerMove);
+    stageEl.addEventListener("pointerleave", onPointerLeave);
+
+    async function init() {
+      const [photo, depth] = await Promise.all([
+        loadImage(PORTRAIT_URL),
+        loadImage(DEPTH_URL),
+      ]);
+      if (cancelled || !canvasEl || !stageEl) return;
+
+      try {
+        gl = canvasEl.getContext("webgl", {
+          alpha: false,
+          antialias: true,
+          depth: true,
+          powerPreference: "low-power",
+        });
+      } catch {
+        gl = null;
+      }
+      if (!gl) return;
+
+      const field = sampleDepthImage(depth);
+      const vertices: number[] = [];
+      const faces: number[] = [];
+      for (let y = 0; y <= ROWS; y++) {
+        for (let x = 0; x <= COLS; x++) {
+          const u = x / COLS;
+          const v = y / ROWS;
+          const i = y * (COLS + 1) + x;
+          const below = i + COLS + 1;
+          vertices.push(u, v, field(u, v));
+          if (x < COLS && y < ROWS) {
+            faces.push(i, below, i + 1, i + 1, below, below + 1);
+          }
+        }
+      }
+
+      const glMesh = compileProgram(gl, MESH_VERTEX, MESH_FRAGMENT, [
+        "uCamera",
+        "uPivotZ",
+        "uPose",
+        "uFace",
+        "uPortrait",
+        "uDepth",
+        "uBite",
+        "uDepthTexel",
+        "uAngles",
+      ]);
+      const glDust = compileProgram(gl, DUST_VERTEX, DUST_FRAGMENT, [
+        "uCamera",
+        "uTime",
+        "uDpr",
+      ]);
+      const surfaceAttr = gl.getAttribLocation(glMesh.program, "aSurface");
+      const moteAttr = gl.getAttribLocation(glDust.program, "aMote");
+
+      const makeBuffer = (target: number, data: ArrayBufferView) => {
+        const b = gl!.createBuffer();
+        gl!.bindBuffer(target, b);
+        gl!.bufferData(target, data, gl!.STATIC_DRAW);
+        return b;
+      };
+      const bindTexture = (
+        unit: number,
+        source: HTMLImageElement | Uint8Array,
+      ) => {
+        gl!.activeTexture(gl!.TEXTURE0 + unit);
+        gl!.bindTexture(gl!.TEXTURE_2D, gl!.createTexture());
+        gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR);
+        gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, gl!.LINEAR);
+        gl!.texParameteri(
+          gl!.TEXTURE_2D,
+          gl!.TEXTURE_WRAP_S,
+          gl!.CLAMP_TO_EDGE,
+        );
+        gl!.texParameteri(
+          gl!.TEXTURE_2D,
+          gl!.TEXTURE_WRAP_T,
+          gl!.CLAMP_TO_EDGE,
+        );
+        if (source instanceof Uint8Array) {
+          gl!.texImage2D(
+            gl!.TEXTURE_2D,
+            0,
+            gl!.LUMINANCE,
+            source.length,
+            1,
+            0,
+            gl!.LUMINANCE,
+            gl!.UNSIGNED_BYTE,
+            source,
+          );
+        } else {
+          gl!.texImage2D(
+            gl!.TEXTURE_2D,
+            0,
+            gl!.RGBA,
+            gl!.RGBA,
+            gl!.UNSIGNED_BYTE,
+            source,
+          );
+        }
+      };
+
+      const surfaceBuf = makeBuffer(
+        gl.ARRAY_BUFFER,
+        new Float32Array(vertices),
+      );
+      const facesBuf = makeBuffer(
+        gl.ELEMENT_ARRAY_BUFFER,
+        new Uint16Array(faces),
+      );
+
+      const motes: number[] = [];
+      let seed = 2401;
+      const rand = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+      for (let i = 0; i < 40; i++) {
+        let x = rand();
+        const y = rand();
+        if (x > 0.45 && x < 0.65 && y > 0.18 && y < 0.45) x += 0.25;
+        motes.push(x, y, 0.055 + rand() * (i % 4 === 0 ? 0.92 : 0.3), rand());
+      }
+      const motesBuf = makeBuffer(gl.ARRAY_BUFFER, new Float32Array(motes));
+
+      bindTexture(0, photo);
+      bindTexture(1, depth);
+      bindTexture(
+        2,
+        Uint8Array.from(TOOTH_EDGE, (yVal) => Math.round((yVal - 316) * 8)),
+      );
+
+      gl.useProgram(glMesh.program);
+      gl.uniform1i(glMesh.locations.uPortrait ?? null, 0);
+      gl.uniform1i(glMesh.locations.uDepth ?? null, 1);
+      gl.uniform1i(glMesh.locations.uBite ?? null, 2);
+      gl.uniform2f(
+        glMesh.locations.uDepthTexel ?? null,
+        1 / Math.max(1, depth.naturalWidth || depth.width),
+        1 / Math.max(1, depth.naturalHeight || depth.height),
+      );
+      gl.uniform1f(
+        glMesh.locations.uPivotZ ?? null,
+        (field(0.56, 0.285) * 0.43 + 0.76 * 0.57) * RELIEF,
+      );
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+      gl.clearColor(0.055, 0.078, 0.09, 1);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      const cameraMat = new Float32Array(16);
+      const frame: FrameState = {
+        t: 0,
+        yaw: 0,
+        pitch: 0,
+        breath: 0,
+        blink: 0,
+        jaw: 0,
+        nod: 0,
+        dpr: 1,
+      };
+      let lastNow: number | null = null;
+      let nextBlink = 2.6;
+      let blinkStart = -Infinity;
+      let smoothedJaw = 0;
+
+      const syncSize = () => {
+        if (!stageEl || !canvasEl) return;
+        const rect = stageEl.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.round(rect.width * dpr));
+        const h = Math.max(1, Math.round(rect.height * dpr));
+        if (canvasEl.width !== w || canvasEl.height !== h) {
+          canvasEl.width = w;
+          canvasEl.height = h;
+          frame.dpr = dpr;
+        }
+      };
+
+      syncSize();
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(syncSize);
+        resizeObserver.observe(stageEl);
+      }
+
+      const draw = (now: number) => {
+        if (cancelled || !gl || !canvasEl) return;
+        const dt =
+          lastNow === null ? 0.016 : clamp((now - lastNow) / 1000, 0, 0.08);
+        lastNow = now;
+        frame.t += dt;
+        const t = frame.t;
+
+        stepSpring(horizontal, dt);
+        stepSpring(vertical, dt);
+        const sway = (t * TAU) / 6.8;
+        frame.yaw =
+          (4.4 * Math.sin(sway) * (1 - Math.abs(horizontal.value)) +
+            14 * horizontal.value) *
+          DEG;
+        frame.pitch =
+          (2.0 * Math.sin(2 * sway) * (1 - Math.abs(vertical.value)) +
+            9 * vertical.value) *
+          DEG;
+        frame.breath = Math.sin(TAU * 0.24 * t);
+
+        if (t >= nextBlink) {
+          blinkStart = t;
+          nextBlink = t + 2.7 + 1.9 * Math.random();
+        }
+        const blinkElapsed = t - blinkStart;
+        frame.blink =
+          smooth(0, 0.085, blinkElapsed) *
+          (1 - smooth(0.105, 0.24, blinkElapsed));
+
+        const isSpeaking = speakingRef.current;
+        const liveAudio = audioLevelRef.current;
+        const syllable =
+          0.5 +
+          0.3 * Math.sin(2.72 * t * TAU) +
+          0.16 * Math.sin(4.63 * t * TAU + 0.6);
+        const targetJaw = isSpeaking
+          ? clamp(
+              Math.max(liveAudio * 1.15, 0.28) * (0.62 + 0.38 * syllable),
+              0,
+              1,
+            )
+          : 0;
+        smoothedJaw += (targetJaw - smoothedJaw) * Math.min(1, dt * 16);
+        frame.jaw = smoothedJaw;
+        frame.nod = isSpeaking
+          ? smoothedJaw *
+            (0.02 * Math.sin(1.05 * t * TAU) + 0.008 * Math.sin(2.1 * t * TAU))
+          : 0;
+
+        const matrix = buildPerspectiveMatrix(
+          frame.yaw,
+          frame.pitch,
+          canvasEl.width / Math.max(1, canvasEl.height),
+          cameraMat,
+        );
+        gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        gl.depthMask(true);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.disable(gl.BLEND);
+        gl.useProgram(glMesh.program);
+        gl.uniformMatrix4fv(glMesh.locations.uCamera ?? null, false, matrix);
+        gl.uniform2f(glMesh.locations.uAngles ?? null, frame.yaw, frame.pitch);
+        gl.uniform4f(
+          glMesh.locations.uPose ?? null,
+          0.032 * Math.sin(0.86 * t + 0.3) - 0.11 * frame.yaw,
+          0.018 * Math.sin(1.03 * t + 0.7) + frame.nod,
+          0.016 * Math.sin(0.72 * t) - 0.034 * frame.yaw,
+          frame.breath,
+        );
+        gl.uniform2f(glMesh.locations.uFace ?? null, frame.jaw, frame.blink);
+        gl.bindBuffer(gl.ARRAY_BUFFER, surfaceBuf);
+        gl.enableVertexAttribArray(surfaceAttr);
+        gl.vertexAttribPointer(surfaceAttr, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, facesBuf);
+        gl.drawElements(gl.TRIANGLES, faces.length, gl.UNSIGNED_SHORT, 0);
+        gl.disableVertexAttribArray(surfaceAttr);
+
+        gl.enable(gl.BLEND);
+        gl.depthMask(false);
+        gl.useProgram(glDust.program);
+        gl.uniformMatrix4fv(glDust.locations.uCamera ?? null, false, matrix);
+        gl.uniform1f(glDust.locations.uTime ?? null, t);
+        gl.uniform1f(glDust.locations.uDpr ?? null, frame.dpr);
+        gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf);
+        gl.enableVertexAttribArray(moteAttr);
+        gl.vertexAttribPointer(moteAttr, 4, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.POINTS, 0, motes.length / 4);
+        gl.disableVertexAttribArray(moteAttr);
+        gl.depthMask(true);
+
+        rafId = window.requestAnimationFrame(draw);
+      };
+
+      if (!cancelled) {
+        setRenderMode("webgl");
+        rafId = window.requestAnimationFrame(draw);
+      }
+    }
+
+    void init().catch(() => {
+      // Fallback poster portrait remains visible cleanly if WebGL or asset load is unavailable.
+    });
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
+      stageEl.removeEventListener("pointermove", onPointerMove);
+      stageEl.removeEventListener("pointerleave", onPointerLeave);
+      if (gl) {
+        try {
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+        } catch {
+          // Ignore teardown errors on already-lost contexts.
+        }
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      ref={stageRef}
+      data-testid="maya-living-avatar"
+      data-render-mode={renderMode}
+      data-speaking={speaking ? "true" : "false"}
+      className={cn(
+        "relative overflow-hidden bg-[#0E1417] select-none",
+        variant === "mini"
+          ? "h-full w-full rounded-xl"
+          : "aspect-[4/3] w-full rounded-lg",
+        className,
+      )}
+    >
+      <img
+        src={PORTRAIT_URL}
+        alt="Maya, your Momentum Digital AI Account Manager"
+        className={cn(
+          "h-full w-full object-cover object-top transition-opacity duration-300",
+          renderMode === "webgl" ? "opacity-0" : "opacity-100",
+        )}
+      />
+      <canvas
+        ref={canvasRef}
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300",
+          renderMode === "webgl" ? "opacity-100" : "opacity-0",
+        )}
+      />
+    </div>
+  );
+}

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { MayaLivingAvatar } from "@/components/workspace/voice/maya-living-avatar";
 
 export type MomoVideoStageProps = {
   clientName: string;
@@ -14,11 +15,13 @@ export type MomoVideoStageProps = {
 };
 
 /**
- * Live Video & Voice Agent stage rendered while a Talk to Momo room is active.
+ * Live Video & Voice Agent stage rendered while a Talk to Momo room or
+ * MomoBot Max workspace voice session is active.
  *
- * Driven by the remote agent's live WebRTC audio amplitude (`audioLevel` in 0..1)
- * with an optional, strictly local-only camera self-view preview (never published
- * to LiveKit and never recorded).
+ * Features Maya — an always-on, living, breathing photorealistic 3D WebGL
+ * human Account Manager driven by live audio amplitude (`audioLevel` in 0..1)
+ * — with an optional, strictly local-only camera self-view preview (never
+ * published and never recorded).
  */
 export function MomoVideoStage({
   clientName,
@@ -89,7 +92,7 @@ export function MomoVideoStage({
     setCameraPending(true);
     const requestGen = ++cameraGenRef.current;
     try {
-      // Video only: microphone audio is managed solely by the LiveKit voice track.
+      // Video only: microphone audio is managed solely by the live voice track.
       const stream = await navigator.mediaDevices.getUserMedia({
         video: true,
         audio: false,
@@ -117,12 +120,8 @@ export function MomoVideoStage({
     0,
     Math.min(1, Number.isFinite(audioLevel) ? audioLevel : 0),
   );
-  const mouthOpen = speaking
-    ? Math.max(4, Math.round(4 + clampedLevel * 18))
-    : 3;
-  const ringScale = speaking ? 1 + clampedLevel * 0.1 : 1;
   const bars = [0.45, 0.8, 1.0, 0.72, 0.5].map((weight) =>
-    speaking ? Math.max(6, Math.round(6 + clampedLevel * weight * 22)) : 5,
+    speaking ? Math.max(6, Math.round(6 + clampedLevel * weight * 20)) : 5,
   );
 
   return (
@@ -131,20 +130,20 @@ export function MomoVideoStage({
       data-testid="momo-video-stage"
       data-speaking={speaking ? "true" : "false"}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2A30] px-4 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2A30] px-3.5 py-2 text-xs">
         <div className="flex items-center gap-2">
           <span
             className={`inline-block h-2.5 w-2.5 rounded-full ${
-              speaking ? "bg-[#E27113]" : "bg-[#3897CC]"
+              speaking ? "bg-[#E27113]" : "bg-emerald-400"
             }`}
             aria-hidden="true"
           />
           <span className="font-semibold tracking-wide text-[#F4F1EC]">
             {speaking
-              ? "Momo is speaking"
+              ? "Maya is speaking"
               : muted
                 ? "Mic muted"
-                : "Momo is listening"}
+                : "Maya · Live Account Manager"}
           </span>
           {clientName ? (
             <span className="text-[#8A9296]">· {clientName}</span>
@@ -170,102 +169,47 @@ export function MomoVideoStage({
         </div>
       </div>
 
-      <div className="relative flex min-h-60 flex-col items-center justify-center px-6 py-7">
-        {/* Reactive Momentum avatar stage */}
-        <div className="relative flex items-center justify-center">
-          <div
-            className="flex h-36 w-36 items-center justify-center rounded-full border-2 transition-transform duration-100 motion-reduce:transition-none"
-            style={{
-              borderColor: speaking ? "#E27113" : "#3897CC",
-              transform: `scale(${ringScale.toFixed(3)})`,
-              backgroundColor: "#1A2226",
-            }}
-          >
-            <svg
-              viewBox="0 0 120 120"
-              width="112"
-              height="112"
-              role="img"
-              aria-label="Momo Video Agent avatar"
+      <div className="relative">
+        <MayaLivingAvatar
+          speaking={speaking}
+          audioLevel={clampedLevel}
+          variant="stage"
+          className="max-h-72 rounded-none"
+        />
+
+        {/* Subtle gradient scrim for live equalizer + captions */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0E1417] via-[#0E1417]/80 to-transparent px-3.5 pt-10 pb-3">
+          <div className="flex items-end justify-between gap-3">
+            <div
+              className="max-w-lg rounded-lg border border-white/10 bg-[#0E1417]/88 px-3 py-1.5 text-xs leading-relaxed text-[#F4F1EC] backdrop-blur-sm"
+              data-testid="momo-video-caption"
             >
-              {/* Head silhouette */}
-              <rect
-                x="18"
-                y="20"
-                width="84"
-                height="78"
-                rx="26"
-                fill="#155E86"
-                stroke="#3897CC"
-                strokeWidth="3"
-              />
-              {/* Signal headband stripe */}
-              <rect
-                x="34"
-                y="12"
-                width="52"
-                height="10"
-                rx="5"
-                fill="#E27113"
-              />
-              {/* Face visor */}
-              <rect
-                x="28"
-                y="34"
-                width="64"
-                height="50"
-                rx="16"
-                fill="#0E1417"
-              />
-              {/* Expressive eyes */}
-              <circle cx="46" cy="54" r="5.5" fill="#F4F1EC" />
-              <circle cx="74" cy="54" r="5.5" fill="#F4F1EC" />
-              <circle cx="47.5" cy="53" r="2" fill="#155E86" />
-              <circle cx="75.5" cy="53" r="2" fill="#155E86" />
-              {/* Audio-reactive talking mouth */}
-              <rect
-                x="44"
-                y={72 - Math.round(mouthOpen / 2)}
-                width="32"
-                height={mouthOpen}
-                rx={Math.max(2, Math.round(mouthOpen / 2))}
-                fill={speaking ? "#E27113" : "#3897CC"}
-              />
-            </svg>
+              {latestCaption?.trim()
+                ? latestCaption
+                : `Hi! I'm Maya, your AI Account Manager for ${clientName || "this workspace"}. Click Start live voice to walk through your account live.`}
+            </div>
+            <div
+              className="flex h-6 shrink-0 items-center gap-1 rounded-full bg-[#0E1417]/85 px-2.5 py-1"
+              aria-hidden="true"
+            >
+              {bars.map((height, idx) => (
+                <span
+                  key={idx}
+                  className="w-1 rounded-full transition-[height] duration-75 motion-reduce:transition-none"
+                  style={{
+                    height: `${height}px`,
+                    backgroundColor: speaking ? "#E27113" : "#3897CC",
+                  }}
+                />
+              ))}
+            </div>
           </div>
-        </div>
-
-        {/* Live reactive audio level equalizer */}
-        <div
-          className="mt-4 flex h-7 items-center justify-center gap-1.5"
-          aria-hidden="true"
-        >
-          {bars.map((height, idx) => (
-            <span
-              key={idx}
-              className="w-1.5 rounded-full transition-[height] duration-75 motion-reduce:transition-none"
-              style={{
-                height: `${height}px`,
-                backgroundColor: speaking ? "#E27113" : "#3897CC",
-              }}
-            />
-          ))}
-        </div>
-
-        {/* Live caption bar */}
-        <div
-          className="mt-4 max-w-xl rounded-lg bg-[#1A2226] px-4 py-2 text-center text-sm text-[#F4F1EC]"
-          data-testid="momo-video-caption"
-        >
-          {latestCaption?.trim()
-            ? latestCaption
-            : "Momo is ready. Speak naturally to walk through kickoff questions or your weekly plan."}
         </div>
 
         {/* Optional strictly local-only camera PiP */}
         {cameraOn && (
           <div
-            className="absolute right-3 bottom-3 overflow-hidden rounded-lg border-2 border-[#3897CC] bg-[#0E1417]"
+            className="absolute top-3 right-3 overflow-hidden rounded-lg border-2 border-[#3897CC] bg-[#0E1417] shadow-lg"
             data-testid="momo-local-camera"
           >
             <video
@@ -274,13 +218,13 @@ export function MomoVideoStage({
               autoPlay
               playsInline
               aria-label="Local camera preview"
-              className="h-24 w-32 object-cover"
+              className="h-20 w-28 object-cover"
             />
           </div>
         )}
       </div>
 
-      <div className="border-t border-[#1F2A30] px-4 py-1.5 text-xs text-[#8A9296]">
+      <div className="border-t border-[#1F2A30] px-3.5 py-1.5 text-center text-[11px] text-[#8A9296]">
         {cameraStatus}
       </div>
     </div>

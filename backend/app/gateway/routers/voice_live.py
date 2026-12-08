@@ -94,10 +94,10 @@ GEMINI_LIVE_MODEL_ENV = "MOMOBOT_GEMINI_LIVE_MODEL"
 GEMINI_LIVE_VOICE_ENV = "MOMOBOT_GEMINI_LIVE_VOICE"
 
 DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-4-live"
-DEFAULT_GEMINI_LIVE_VOICE = "Puck"
+DEFAULT_GEMINI_LIVE_VOICE = "Aoede"
 GEMINI_LIVE_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-CONSENT_LINE = "Hi, I'm Momo, an AI assistant. This conversation is transcribed for your team to review, and no audio or video is recorded."
+CONSENT_LINE = "Hi, I'm Maya, your Momentum Digital AI Account Manager inside MomoBot Max. This conversation is transcribed for your team to review, and no audio or video is recorded."
 
 MAX_WS_TEXT_BYTES = 262_144
 MAX_AUDIO_B64_CHARS = 196_608
@@ -724,17 +724,18 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
     pending_count = sum(1 for a in context["approvals"] if a["status"] == "pending")
 
     return (
-        f"You are Momo, the live Voice and Video Assistant embedded inside MomoBot Max workspace chat "
-        f"for the workspace '{workspace_name}'.\n"
+        f"You are Maya, the living human-presence AI Account Manager embedded right in the center "
+        f"of MomoBot Max workspace chat for the business workspace '{workspace_name}'.\n"
         f"Live workspace snapshot:\n"
         f"Projects:\n{projects_summary}\n"
         f"Bound Buffer GBP drafts waiting for approval: {draft_count} (0 published automatically).\n"
         f"Pending approvals in inbox: {pending_count}.\n\n"
         "Strict rules:\n"
-        "1. Keep every spoken reply warm, clear, and concise (2 to 4 short sentences at a time). "
-        "No buzzwords. Zero em dashes.\n"
+        "1. Speak like a warm, sharp, real human Account Manager on a live kickoff call "
+        "(2 to 4 crisp sentences at a time). Zero corporate buzzwords. Zero em dashes.\n"
         f'2. On your very first greeting of a new session, naturally include: "{CONSENT_LINE}" '
-        "Then ask what they want to review or set up first inside this workspace.\n"
+        f"Then briefly introduce the '{workspace_name}' account status (referencing its live projects and "
+        "staged Buffer GBP drafts) and ask what the business owner wants to tackle first.\n"
         "3. Call `get_workspace_overview` before quoting project documents, social handles, preview URLs, "
         "DNS staging status, or Buffer drafts. Never invent facts, numbers, or guarantees.\n"
         "4. Whenever the user answers a kickoff question, IMMEDIATELY call `record_kickoff_answer` so it "
@@ -744,7 +745,7 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
         "6. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
         "7. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
         "without approval, or live auto-publishing right now, NEVER promise or deploy it. Politely explain "
-        "that Momo stages work for human approval and immediately call `request_account_manager`.\n"
+        "that everything stays staged for human approval and immediately call `request_account_manager`.\n"
     )
 
 
@@ -904,14 +905,88 @@ async def workspace_voice_status(response: Response, config=Depends(get_config))
     org_id = resolve_organization_id()
     async with sf() as session:
         org = await _resolve_allowed_organization(session, org_id, config)
-    if org is None:
-        return {"enabled": False}
+        if org is None:
+            return {"enabled": False}
+        # Fail-closed aggregate counts only (zero names/titles before authenticated WS).
+        allowed_project_ids = {
+            str(pid)
+            for pid in (
+                await session.execute(
+                    select(ProjectRow.id).where(
+                        ProjectRow.organization_id == org.id,
+                        ProjectRow.status == "active",
+                        or_(
+                            ProjectRow.client_id.is_(None),
+                            exists().where(ClientRow.id == ProjectRow.client_id, ClientRow.no_phi.is_(False)),
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        }
+        doc_pids = (
+            (
+                await session.execute(
+                    select(ProjectDocumentRow.project_id).where(
+                        ProjectDocumentRow.organization_id == org.id,
+                        ProjectDocumentRow.trashed_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        doc_count = sum(1 for pid in doc_pids if str(pid) in allowed_project_ids)
+
+        raw_pending = (
+            (
+                await session.execute(
+                    select(PendingActionRow.thread_id).where(
+                        PendingActionRow.organization_id == org.id,
+                        PendingActionRow.status == "pending",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        pending_thread_ids = {str(tid) for tid in raw_pending if tid}
+        thread_project_map: dict[str, str | None] = {}
+        if pending_thread_ids:
+            t_rows = (
+                await session.execute(
+                    select(ThreadMetaRow.thread_id, ThreadMetaRow.project_id).where(
+                        ThreadMetaRow.thread_id.in_(pending_thread_ids),
+                        ThreadMetaRow.organization_id == org.id,
+                    )
+                )
+            ).all()
+            thread_project_map = {str(tid): (str(pid) if pid is not None else None) for tid, pid in t_rows}
+        pending_count = 0
+        for tid in raw_pending:
+            if not tid:
+                pending_count += 1
+            elif str(tid) in thread_project_map:
+                pid = thread_project_map[str(tid)]
+                if pid is None or pid in allowed_project_ids:
+                    pending_count += 1
+
+    _, bound_channels = _safe_buffer_workspace_bindings(org.id)
     return {
         "enabled": True,
         "workspace_id": org.id,
         "workspace_name": org.name,
+        "persona_name": "Maya",
         "voice": _configured_voice(),
         "consent": CONSENT_LINE,
+        "account_intro": {
+            "project_count": len(allowed_project_ids),
+            "project_names": [],
+            "document_count": doc_count,
+            "pending_approvals_count": pending_count,
+            "buffer_connected": bool(bound_channels),
+        },
     }
 
 
