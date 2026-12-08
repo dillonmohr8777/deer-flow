@@ -492,10 +492,16 @@ export function WorkspaceVoiceDrawer({
 
   lipSyncDriverRef.current ??= new LipSyncDriver();
 
-  const getAudioTime = useCallback(
-    () => playCtxRef.current?.currentTime ?? null,
-    [],
-  );
+  const getAudioTime = useCallback(() => {
+    const ctx = playCtxRef.current;
+    if (ctx?.state !== "running") return null;
+    const ext = ctx as AudioContext & {
+      baseLatency?: number;
+      outputLatency?: number;
+    };
+    const latency = (ext.outputLatency ?? 0) + (ext.baseLatency ?? 0);
+    return Math.max(0, ctx.currentTime - latency);
+  }, []);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -738,7 +744,7 @@ export function WorkspaceVoiceDrawer({
             setSpeaking(false);
             setAudioLevel(0);
           }
-        }, 50);
+        }, 180);
       }
     };
   }, []);
@@ -875,12 +881,7 @@ export function WorkspaceVoiceDrawer({
           if (pendingInputRef.current.trim()) {
             flushPendingTranscript("person");
           }
-          const nowCtx = playCtxRef.current?.currentTime ?? 0;
-          lipSyncDriverRef.current?.pushTranscript(
-            msg.text,
-            nowCtx,
-            Math.max(nowCtx, nextPlayTimeRef.current),
-          );
+          lipSyncDriverRef.current?.pushTranscript(msg.text);
           pendingOutputRef.current += msg.text;
           setLatestCaption(pendingOutputRef.current.trim());
         } else if (kind === "audio" && typeof msg.data === "string") {

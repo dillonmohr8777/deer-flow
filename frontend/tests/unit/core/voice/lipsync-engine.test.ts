@@ -40,10 +40,9 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
 
     driver.pushAudioBuffer(speech, 24_000, 1.0);
     driver.pushAudioBuffer(silence, 24_000, 1.6);
-    driver.pushTranscript("Papa open", 1.0, 1.6);
+    driver.pushTranscript("Papa open");
     driver.markTurnComplete(1.6);
 
-    // Early in "Papa" (t=1.01 -> lookahead 1.028): starts with PP / AA
     const visited = new Set<string>();
     for (let t = 1.01; t <= 1.56; t += 0.025) {
       const f = driver.sampleAt(t, 0.016);
@@ -54,7 +53,7 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
     expect(visited.has("AA")).toBe(true);
     expect(visited.has("OH")).toBe(true);
 
-    // Immediately after speech ends (t=1.65..2.2): returns cleanly to SIL closed lips and fades overlay back to idle
+    // Immediately after speech ends (t=1.65..2.35): returns cleanly to SIL closed lips and fades overlay back to idle
     let lastFrame = driver.sampleAt(1.65, 0.016);
     for (let t = 1.68; t <= 2.35; t += 0.025) {
       lastFrame = driver.sampleAt(t, 0.025);
@@ -64,13 +63,66 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
     expect(lastFrame.overlayAlpha).toBeLessThan(0.25);
   });
 
+  it("anchors multi-burst faster-than-real-time transcript strictly on the audio timeline without pulling words early", () => {
+    const driver = new LipSyncDriver();
+    // Simulate Gemini buffering 3.0 s of audio ahead while playback clock is still at t=0.05 s
+    driver.pushAudioBuffer(synthTone(720, 1.0, 24_000, 0.45), 24_000, 1.0);
+    driver.pushTranscript("Mama papa");
+    driver.pushAudioBuffer(synthTone(720, 1.0, 24_000, 0.45), 24_000, 2.0);
+    driver.pushTranscript("See keep free");
+    driver.pushAudioBuffer(synthTone(720, 1.0, 24_000, 0.45), 24_000, 3.0);
+    driver.pushTranscript("Two blue move");
+
+    // During [1.0, 1.8]: mouth should pronounce "Mama papa" (PP / AA), NOT future "See" (SS / EE) or "Two" (OU)
+    const earlyVisited = new Set<string>();
+    for (let t = 1.01; t <= 1.6; t += 0.02) {
+      earlyVisited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
+    }
+    expect(earlyVisited.has("PP")).toBe(true);
+    expect(earlyVisited.has("AA")).toBe(true);
+    expect(earlyVisited.has("SS")).toBe(false);
+
+    // Later during [2.0, 3.0]: mouth pronounces "See keep free" (SS / EE / FF)
+    const midVisited = new Set<string>();
+    for (let t = 2.0; t <= 2.95; t += 0.02) {
+      midVisited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
+    }
+    expect(midVisited.has("SS") || midVisited.has("EE") || midVisited.has("FF")).toBe(true);
+  });
+
+  it("flushes pre-audio transcript onto turn 2 audio start and keeps suspended context closed", () => {
+    const driver = new LipSyncDriver();
+    // Turn 1 completes at t=2.0
+    driver.pushAudioBuffer(synthTone(720, 0.4, 24_000, 0.45), 24_000, 1.0);
+    driver.markTurnComplete(1.4);
+
+    // Suspended AudioContext returns null -> stays closed SIL
+    const suspended = driver.sampleAt(null, 0.016);
+    expect(suspended.primary).toBe(VISEME_INDEX_BY_ID.SIL);
+    expect(suspended.speaking).toBe(false);
+
+    // Turn 2 transcript arrives slightly before Turn 2's first audio chunk at t=12.0
+    driver.pushTranscript("Five phone");
+    driver.pushAudioBuffer(synthTone(720, 0.9, 24_000, 0.45), 24_000, 12.0);
+    const t2Visited = new Set<string>();
+    for (let t = 12.01; t <= 12.8; t += 0.02) {
+      t2Visited.add(VISEME_IDS[driver.sampleAt(t, 0.016).primary]!);
+    }
+    expect(t2Visited.has("FF")).toBe(true);
+  });
+
+  it("memoizes duplicate sampleAt calls at the same audio timestamp", () => {
+    const driver = new LipSyncDriver();
+    driver.pushAudioBuffer(synthTone(720, 0.5, 24_000, 0.45), 24_000, 0.5);
+    const a = driver.sampleAt(0.6, 0.016);
+    const b = driver.sampleAt(0.6, 0.016);
+    expect(b).toEqual(a);
+  });
+
   it("classifies acoustic formants at 0 ms lag before any transcript delta arrives", () => {
     const driver = new LipSyncDriver();
-    // F1 open vowel (~720 Hz) -> AA/OH/EH
     driver.pushAudioBuffer(synthTone(720, 0.25, 24_000, 0.5), 24_000, 0.0);
-    // F2 bright vowel (~1850 Hz) -> EE/IH
     driver.pushAudioBuffer(synthTone(1850, 0.25, 24_000, 0.5), 24_000, 0.25);
-    // High sibilant (~4800 Hz) -> SS/CH/FF
     driver.pushAudioBuffer(synthTone(4800, 0.25, 24_000, 0.5), 24_000, 0.5);
 
     let f1 = driver.sampleAt(0.05, 0.016);
@@ -89,7 +141,7 @@ describe("LipSyncDriver zero-lag phoneme + formant engine", () => {
   it("resets immediately to SIL on user barge-in interruption", () => {
     const driver = new LipSyncDriver();
     driver.pushAudioBuffer(synthTone(720, 0.4, 24_000, 0.5), 24_000, 2.0);
-    driver.pushTranscript("Marketing", 2.0, 2.4);
+    driver.pushTranscript("Marketing");
     for (let i = 0; i < 6; i++) driver.sampleAt(2.05 + i * 0.016, 0.016);
 
     driver.reset();

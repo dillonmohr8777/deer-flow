@@ -560,10 +560,14 @@ function clamp(v: number, lo: number, hi: number): number {
 export class LipSyncDriver {
   private acoustic: AcousticSlice[] = [];
   private phonemes: ScheduledPhoneme[] = [];
+  private pendingPreAudioText = "";
+  private turnAudioStart: number | null = null;
   private transcriptCursor = 0;
   private lastAudioEnd = 0;
   private lastSpeechEnd = 0;
   private turnCompleteAt: number | null = null;
+  private lastSampledAudioTime: number | null = null;
+  private lastReturnedFrame: LipSyncFrame | null = null;
 
   // Smooth renderer state (no React state churn)
   private currentPrimary = 0;
@@ -584,6 +588,14 @@ export class LipSyncDriver {
   ): void {
     const stepSamples = Math.max(128, Math.round(sampleRate / 60)); // ~16.67 ms slices
     const duration = samples.length / sampleRate;
+    // Detect start of a fresh speaking turn on the AudioContext timeline
+    const isNewTurn =
+      this.turnAudioStart === null ||
+      startTimeSec > this.lastAudioEnd + 0.25;
+    if (isNewTurn) {
+      this.turnAudioStart = startTimeSec;
+      this.transcriptCursor = startTimeSec;
+    }
     this.lastAudioEnd = Math.max(this.lastAudioEnd, startTimeSec + duration);
     this.turnCompleteAt = null;
 
@@ -622,6 +634,13 @@ export class LipSyncDriver {
       });
     }
 
+    // Flush any transcript delta that arrived just before this turn's first PCM chunk
+    if (this.pendingPreAudioText) {
+      const queued = this.pendingPreAudioText;
+      this.pendingPreAudioText = "";
+      this.appendTranscriptOnAudioTimeline(queued);
+    }
+
     // Keep timeline bounded for long calls
     const pruneBefore = startTimeSec - 4.0;
     if (this.acoustic.length > 600) {
@@ -633,47 +652,57 @@ export class LipSyncDriver {
     }
   }
 
-  /**
-   * Maps a streaming Gemini `output_transcript` text delta onto the active
-   * AudioContext playback window so Maya's lips pronounce the exact spoken words.
-   */
-  pushTranscript(
-    textDelta: string,
-    nowTimeSec: number,
-    scheduledEndSec: number,
-  ): void {
+  private appendTranscriptOnAudioTimeline(textDelta: string): void {
     const tokens = textToVisemes(textDelta);
     if (tokens.length === 0) return;
 
     const totalWeight = tokens.reduce((acc, t) => acc + t.weight, 0);
-    // Natural conversational pace: ~72 ms per weight unit (~13-15 visemes/sec)
+    // Natural conversational pace: ~68 ms per weight unit (~14 visemes/sec)
     const naturalDur = Math.max(0.14, totalWeight * 0.068);
-    // Anchor start strictly near the live playback cursor so transcript never lags behind
-    const start = Math.max(
-      nowTimeSec + 0.01,
-      Math.min(this.transcriptCursor, nowTimeSec + 0.45),
-    );
-    const availableEnd = Math.max(
-      scheduledEndSec,
-      this.lastAudioEnd,
-      start + naturalDur,
-    );
-    // Cap burst stretch so short words never linger unnaturally
-    const dur = Math.min(Math.max(naturalDur, availableEnd - start), naturalDur * 1.45);
-    let cursor = start;
-    for (const tok of tokens) {
-      const sliceDur = (tok.weight / totalWeight) * dur;
-      this.phonemes.push({
-        start: cursor,
-        end: cursor + sliceDur,
-        viseme: tok.viseme,
-      });
-      cursor += sliceDur;
-    }
-    this.transcriptCursor = cursor;
 
-    const pruneBefore = nowTimeSec - 4.0;
-    if (this.phonemes.length > 400) {
+    // Strictly monotonic anchoring on the scheduled AudioContext audio timeline
+    // (never pulls backwards to wall-clock `now` when Gemini buffers ahead of real time).
+    const prevEnd =
+      this.phonemes.length > 0
+        ? this.phonemes[this.phonemes.length - 1]!.end
+        : -Infinity;
+    const baseAnchor = this.turnAudioStart ?? 0;
+    const start = Math.max(this.transcriptCursor, prevEnd, baseAnchor);
+
+    // Rate-match gently against cumulative voiced audio end if drift exceeds 180 ms
+    const targetEnd = Math.max(this.lastSpeechEnd, this.lastAudioEnd);
+    if (targetEnd > start + naturalDur * 1.45 && start < targetEnd - 0.18) {
+      // Allow slight stretch up to 1.35x natural pace so lips track slower cadence
+      const dur = Math.min(targetEnd - start, naturalDur * 1.35);
+      let cursor = start;
+      for (const tok of tokens) {
+        const sliceDur = (tok.weight / totalWeight) * dur;
+        this.phonemes.push({
+          start: cursor,
+          end: cursor + sliceDur,
+          viseme: tok.viseme,
+        });
+        cursor += sliceDur;
+      }
+      this.transcriptCursor = cursor;
+    } else {
+      const span = targetEnd > start ? targetEnd - start : naturalDur;
+      const dur = clamp(span, naturalDur * 0.72, naturalDur * 1.35);
+      let cursor = start;
+      for (const tok of tokens) {
+        const sliceDur = (tok.weight / totalWeight) * dur;
+        this.phonemes.push({
+          start: cursor,
+          end: cursor + sliceDur,
+          viseme: tok.viseme,
+        });
+        cursor += sliceDur;
+      }
+      this.transcriptCursor = cursor;
+    }
+
+    const pruneBefore = Math.max(0, start - 6.0);
+    if (this.phonemes.length > 500) {
       let cut = 0;
       while (cut < this.phonemes.length && this.phonemes[cut]!.end < pruneBefore) {
         cut += 1;
@@ -682,24 +711,47 @@ export class LipSyncDriver {
     }
   }
 
+  /**
+   * Maps a streaming Gemini `output_transcript` text delta onto the scheduled
+   * AudioContext audio timeline so Maya's lips pronounce the exact spoken words
+   * even when audio chunks arrive faster than real time.
+   */
+  pushTranscript(textDelta: string): void {
+    if (!textDelta.trim()) return;
+    if (this.turnAudioStart === null) {
+      this.pendingPreAudioText = this.pendingPreAudioText
+        ? `${this.pendingPreAudioText} ${textDelta}`
+        : textDelta;
+      return;
+    }
+    this.appendTranscriptOnAudioTimeline(textDelta);
+  }
+
   markTurnComplete(endTimeSec: number): void {
     this.turnCompleteAt = Math.max(
       this.lastSpeechEnd,
       Math.min(endTimeSec, this.lastAudioEnd || endTimeSec),
     );
+    this.turnAudioStart = null;
+    this.pendingPreAudioText = "";
   }
 
   /** Instant shut-off on user barge-in (`interrupted`) or call end. */
   reset(): void {
     this.acoustic = [];
     this.phonemes = [];
+    this.pendingPreAudioText = "";
+    this.turnAudioStart = null;
     this.transcriptCursor = 0;
     this.lastAudioEnd = 0;
     this.lastSpeechEnd = 0;
     this.turnCompleteAt = null;
+    this.lastSampledAudioTime = null;
+    this.lastReturnedFrame = null;
     this.currentPrimary = VISEME_INDEX_BY_ID.SIL;
     this.currentSecondary = VISEME_INDEX_BY_ID.SIL;
     this.currentBlend = 0;
+    this.currentOverlayAlpha = 0;
     this.currentLevel = 0;
     this.silentDuration = 1.0;
   }
@@ -725,26 +777,45 @@ export class LipSyncDriver {
     progress: number;
   } | null {
     const arr = this.phonemes;
-    for (let i = arr.length - 1; i >= 0; i--) {
-      const p = arr[i]!;
-      if (t >= p.start && t <= p.end) {
+    const n = arr.length;
+    if (n === 0 || t < arr[0]!.start || t > arr[n - 1]!.end) return null;
+    // Binary search over strictly monotonic intervals
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const p = arr[mid]!;
+      if (t < p.start) {
+        hi = mid - 1;
+      } else if (t > p.end) {
+        lo = mid + 1;
+      } else {
         const span = Math.max(0.001, p.end - p.start);
         const progress = clamp((t - p.start) / span, 0, 1);
-        const next = i + 1 < arr.length ? arr[i + 1]!.viseme : null;
+        const next = mid + 1 < n ? arr[mid + 1]!.viseme : null;
         return { current: p.viseme, next, progress };
       }
-      if (p.end < t - 0.05) break;
     }
     return null;
   }
 
   /**
-   * Evaluates Maya's exact lip state at the current Web Audio playback clock.
-   * Called inside `requestAnimationFrame` at 60 FPS with zero heap churn.
+   * Evaluates Maya's exact lip state at the current latency-compensated Web Audio
+   * speaker clock. Memoizes duplicate calls at the same audio timestamp so a
+   * transient dual-mount (e.g. mode transition) never double-steps smoothing.
    */
   sampleAt(audioTimeSec: number | null, dtSec: number): LipSyncFrame {
-    const dt = clamp(dtSec, 0.004, 0.08);
-    // 18 ms human anticipatory lip-shaping lead eliminates perceived A/V lag
+    if (
+      audioTimeSec !== null &&
+      this.lastSampledAudioTime !== null &&
+      Math.abs(audioTimeSec - this.lastSampledAudioTime) < 0.0005 &&
+      this.lastReturnedFrame !== null
+    ) {
+      return this.lastReturnedFrame;
+    }
+
+    const dt = clamp(dtSec, 0.004, 0.05);
+    // 18 ms human anticipatory lip-shaping lead on top of speaker-latency-compensated time
     const t = audioTimeSec !== null ? audioTimeSec + 0.018 : -1;
     const slice = t >= 0 ? this.lookupAcoustic(t) : null;
     const rawEnergy = slice ? slice.energy : 0;
@@ -784,15 +855,15 @@ export class LipSyncDriver {
       }
     }
 
-    // Smooth co-articulation transition when switching primary visemes
+    // Smooth exponential co-articulation transition (never overshoots at 30 Hz RAF;
+    // crisp enough that 40 ms bilabial P/B/M consonants hit full closure in ~2 frames)
     if (targetPrimary !== this.currentPrimary) {
-      // Advance blend quickly (~30 ms) so crisp consonants (P/B/M/F/S) never smear
       if (this.currentSecondary !== targetPrimary) {
         this.currentSecondary = targetPrimary;
         this.currentBlend = 0;
       }
-      this.currentBlend = Math.min(1, this.currentBlend + dt * 32);
-      if (this.currentBlend >= 0.96) {
+      this.currentBlend += (1 - this.currentBlend) * (1 - Math.exp(-dt * 58));
+      if (this.currentBlend >= 0.78) {
         this.currentPrimary = targetPrimary;
         this.currentSecondary = targetSecondary;
         this.currentBlend = targetBlend;
@@ -804,7 +875,7 @@ export class LipSyncDriver {
 
     // Keep lower-face patch locked at 1.0 during active speech and short inter-word pauses
     // (closed SIL lips on pauses), then smoothly fade back into Maya's natural idle smile
-    // 450 ms after she finishes speaking.
+    // once the turn finishes or after 420 ms of silence.
     const pastTurnEnd =
       this.turnCompleteAt !== null &&
       audioTimeSec !== null &&
@@ -818,7 +889,7 @@ export class LipSyncDriver {
       (alphaTarget - this.currentOverlayAlpha) * (1 - Math.exp(-dt * alphaSpeed));
     if (this.currentOverlayAlpha < 0.005) this.currentOverlayAlpha = 0;
 
-    return {
+    const frame: LipSyncFrame = {
       primary: this.currentPrimary,
       secondary: this.currentSecondary,
       blend: clamp(this.currentBlend, 0, 1),
@@ -826,5 +897,8 @@ export class LipSyncDriver {
       level: this.currentLevel,
       speaking: activeSpeech || this.silentDuration < 0.08,
     };
+    this.lastSampledAudioTime = audioTimeSec;
+    this.lastReturnedFrame = frame;
+    return frame;
   }
 }

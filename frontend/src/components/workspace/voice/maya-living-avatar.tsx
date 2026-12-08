@@ -545,6 +545,8 @@ export function MayaLivingAvatar({
 
     let cancelled = false;
     let rafId = 0;
+    let rvfcId: number | null = null;
+    let presentedMediaTime: number | null = null;
     let assets: LipSyncAssets | null = null;
     let scratch: HTMLCanvasElement | null = null;
     let scratchCtx: CanvasRenderingContext2D | null = null;
@@ -556,6 +558,27 @@ export function MayaLivingAvatar({
     let fallbackPhase = 0;
     let fallbackOverlay = 0;
     let lastVisemeAttr = "SIL";
+    let lastSpeakingAttr = "false";
+
+    // Track the exact composited video frame timestamp via requestVideoFrameCallback
+    // so Maya's lip-sync patch stays locked to the presented frame without 1-2 frame drift.
+    type VideoWithRVFC = HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: number, metadata: { mediaTime: number }) => void,
+      ) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    const idleElForRvfc = idleVideoRef.current as VideoWithRVFC | null;
+    const onVideoFrame = (_now: number, meta: { mediaTime: number }) => {
+      if (cancelled) return;
+      presentedMediaTime = meta.mediaTime;
+      if (idleElForRvfc?.requestVideoFrameCallback) {
+        rvfcId = idleElForRvfc.requestVideoFrameCallback(onVideoFrame);
+      }
+    };
+    if (idleElForRvfc?.requestVideoFrameCallback) {
+      rvfcId = idleElForRvfc.requestVideoFrameCallback(onVideoFrame);
+    }
 
     const syncSize = () => {
       const rect = stageEl.getBoundingClientRect();
@@ -617,6 +640,11 @@ export function MayaLivingAvatar({
         return;
       }
 
+      // Always clear unconditionally at the top of each frame so a video stall
+      // or readyState drop never leaves a frozen mouth patch painted on screen.
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
       const driver = lipSyncDriverRef.current;
       const audioTime = getAudioTimeRef.current?.() ?? null;
       let primary = VISEME_INDEX_BY_ID.SIL;
@@ -634,6 +662,15 @@ export function MayaLivingAvatar({
         overlayAlpha = sample.overlayAlpha;
         energy = sample.level;
         talkingNow = sample.speaking;
+      } else if (driver) {
+        // Suspended or idle AudioContext: keep lips closed cleanly instead of
+        // running a synthetic speaking cycle.
+        primary = VISEME_INDEX_BY_ID.SIL;
+        secondary = VISEME_INDEX_BY_ID.SIL;
+        blend = 0;
+        overlayAlpha = 0;
+        energy = 0;
+        talkingNow = false;
       } else {
         const lvl = audioLevelRef.current;
         talkingNow = speakingRef.current || lvl > 0.045;
@@ -660,11 +697,12 @@ export function MayaLivingAvatar({
       if (visName !== lastVisemeAttr) {
         lastVisemeAttr = visName;
         stageEl.dataset.viseme = visName;
-        stageEl.dataset.speaking = talkingNow ? "true" : "false";
       }
-
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cssW, cssH);
+      const speakingAttr = talkingNow ? "true" : "false";
+      if (speakingAttr !== lastSpeakingAttr) {
+        lastSpeakingAttr = speakingAttr;
+        stageEl.dataset.speaking = speakingAttr;
+      }
 
       // 1. Composite tracked MuseTalk 1.5 mouth/jaw patch directly onto Maya's live video
       const idleEl = idleVideoRef.current;
@@ -680,9 +718,13 @@ export function MayaLivingAvatar({
         const { sprite, track } = assets;
         const { w: pw, h: ph, cols, offsetX, offsetY, drawW, drawH } = track.patch;
         const fCount = track.frames.length;
-        const rawFrame = Number.isFinite(idleEl.currentTime)
-          ? idleEl.currentTime * track.fps
-          : 0;
+        const mediaTime =
+          presentedMediaTime !== null && Number.isFinite(presentedMediaTime)
+            ? presentedMediaTime
+            : Number.isFinite(idleEl.currentTime)
+              ? idleEl.currentTime
+              : 0;
+        const rawFrame = mediaTime * track.fps;
         const fWrapped = ((rawFrame % fCount) + fCount) % fCount;
         const f0 = Math.floor(fWrapped);
         const f1 = (f0 + 1) % fCount;
@@ -800,6 +842,10 @@ export function MayaLivingAvatar({
     return () => {
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (rvfcId !== null && idleElForRvfc?.cancelVideoFrameCallback) {
+        idleElForRvfc.cancelVideoFrameCallback(rvfcId);
+      }
+      ctx?.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
       resizeObserver?.disconnect();
     };
   }, [videoFailed]);
