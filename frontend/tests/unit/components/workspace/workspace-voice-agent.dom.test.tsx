@@ -305,7 +305,10 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
       />,
     );
     expect(screen.getByTestId("maya-video-idle")).toBeTruthy();
-    expect(screen.getByTestId("maya-video-speaking")).toBeTruthy();
+    expect(screen.getByTestId("maya-lipsync-canvas")).toBeTruthy();
+    expect(
+      screen.getByTestId("maya-living-avatar").getAttribute("data-lipsync-mode"),
+    ).toBe("musetalk-viseme");
     expect(screen.getByTestId("integration-step-brand_profile")).toBeTruthy();
     expect(screen.getByTestId("integration-step-business_email")).toBeTruthy();
     expect(screen.getByTestId("integration-step-domain_hosting")).toBeTruthy();

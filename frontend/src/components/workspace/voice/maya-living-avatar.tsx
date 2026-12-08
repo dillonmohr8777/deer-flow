@@ -2,13 +2,60 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import {
+  type LipSyncDriver,
+  VISEME_IDS,
+  VISEME_INDEX_BY_ID,
+} from "@/core/voice/lipsync-engine";
 import { cn } from "@/lib/utils";
 
 const PORTRAIT_URL = "/momentum/voice/maya-account-manager.webp";
 const DEPTH_URL = "/momentum/voice/maya-depth.png";
 const IDLE_VIDEO_URL = "/momentum/voice/maya-idle-loop.mp4";
-const SPEAKING_VIDEO_URL = "/momentum/voice/maya-speaking-loop.mp4";
+const VISEME_SPRITE_URL = "/momentum/voice/maya-visemes.webp";
+const IDLE_TRACK_URL = "/momentum/voice/maya-idle-track.json";
 const HALO_BAR_COUNT = 36;
+
+type IdleFaceTrack = {
+  videoWidth: number;
+  videoHeight: number;
+  fps: number;
+  frameCount: number;
+  patch: {
+    w: number;
+    h: number;
+    cols: number;
+    rows: number;
+    offsetX: number;
+    offsetY: number;
+    drawW: number;
+    drawH: number;
+  };
+  frames: [number, number, number, number][];
+};
+
+type LipSyncAssets = {
+  sprite: HTMLImageElement;
+  track: IdleFaceTrack;
+};
+
+let cachedLipSyncAssetsPromise: Promise<LipSyncAssets> | null = null;
+
+function loadLipSyncAssets(): Promise<LipSyncAssets> {
+  cachedLipSyncAssetsPromise ??= Promise.all([
+    loadImage(VISEME_SPRITE_URL),
+    fetch(IDLE_TRACK_URL).then((res) => {
+      if (!res.ok) throw new Error(`Failed loading ${IDLE_TRACK_URL}`);
+      return res.json() as Promise<IdleFaceTrack>;
+    }),
+  ])
+    .then(([sprite, track]) => ({ sprite, track }))
+    .catch((err) => {
+      cachedLipSyncAssetsPromise = null;
+      throw err;
+    });
+  return cachedLipSyncAssetsPromise;
+}
 
 const COLS = 96;
 const ROWS = 72;
@@ -411,6 +458,8 @@ function compileProgram(
 export type MayaLivingAvatarProps = {
   speaking: boolean;
   audioLevel: number;
+  lipSyncDriver?: LipSyncDriver | null;
+  getAudioTime?: () => number | null;
   variant?: "stage" | "mini";
   className?: string;
 };
@@ -418,24 +467,29 @@ export type MayaLivingAvatarProps = {
 /**
  * Always-on, living, breathing photorealistic human Account Manager (Maya).
  *
- * Uses a calibrated 3D depth-displaced WebGL mesh (`maya-account-manager.webp`
- * + `maya-depth.png`) with continuous chest breathing, natural upper-eyelid
- * blinks, subtle pointer-tracked head movement, and real-time audio-driven jaw
- * and lip articulation. Falls back cleanly to a living portrait image when
- * WebGL is unavailable (e.g. headless DOM tests).
+ * Plays Maya's real HD breathing/blinking video (`maya-idle-loop.mp4`) and
+ * composites word-for-word MuseTalk 1.5 neural viseme mouth patches at 60 FPS
+ * locked directly to the live Web Audio playback clock (`LipSyncDriver`) with
+ * sub-frame ECC head tracking and zero React re-render lag. Falls back cleanly
+ * to the 3D depth WebGL mesh / portrait when video is unavailable.
  */
 export function MayaLivingAvatar({
   speaking,
   audioLevel,
+  lipSyncDriver = null,
+  getAudioTime,
   variant = "stage",
   className,
 }: MayaLivingAvatarProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const idleVideoRef = useRef<HTMLVideoElement | null>(null);
-  const speakingVideoRef = useRef<HTMLVideoElement | null>(null);
   const speakingRef = useRef(speaking);
   const audioLevelRef = useRef(audioLevel);
+  const lipSyncDriverRef = useRef<LipSyncDriver | null>(lipSyncDriver);
+  const getAudioTimeRef = useRef(getAudioTime);
+  const variantRef = useRef(variant);
   const [videoFailed, setVideoFailed] = useState(false);
   const [renderMode, setRenderMode] = useState<"video" | "poster" | "webgl">(
     "video",
@@ -451,23 +505,350 @@ export function MayaLivingAvatar({
       : 0;
   }, [audioLevel]);
 
+  useEffect(() => {
+    lipSyncDriverRef.current = lipSyncDriver;
+  }, [lipSyncDriver]);
+
+  useEffect(() => {
+    getAudioTimeRef.current = getAudioTime;
+  }, [getAudioTime]);
+
+  useEffect(() => {
+    variantRef.current = variant;
+  }, [variant]);
+
   const isActivelyTalking = speaking || audioLevel > 0.045;
 
   useEffect(() => {
     if (videoFailed) return;
     const idleEl = idleVideoRef.current;
-    const talkEl = speakingVideoRef.current;
     if (idleEl) {
       idleEl.muted = true;
       void idleEl.play?.().catch(() => undefined);
     }
-    if (talkEl) {
-      talkEl.muted = true;
-      const clamped = Number.isFinite(audioLevel) ? clamp(audioLevel, 0, 1) : 0;
-      talkEl.playbackRate = isActivelyTalking ? 0.94 + clamped * 0.24 : 0.95;
-      void talkEl.play?.().catch(() => undefined);
+  }, [videoFailed]);
+
+  // 60 FPS zero-lag MuseTalk viseme + radial voice-halo compositor over live Maya video
+  useEffect(() => {
+    if (videoFailed || typeof window === "undefined") return;
+    const stageEl = stageRef.current;
+    const overlayCanvas = lipCanvasRef.current;
+    if (!stageEl || !overlayCanvas) return;
+
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = overlayCanvas.getContext("2d");
+    } catch {
+      ctx = null;
     }
-  }, [audioLevel, isActivelyTalking, videoFailed]);
+    if (!ctx) return;
+
+    let cancelled = false;
+    let rafId = 0;
+    let rvfcId: number | null = null;
+    let presentedMediaTime: number | null = null;
+    let assets: LipSyncAssets | null = null;
+    let scratch: HTMLCanvasElement | null = null;
+    let scratchCtx: CanvasRenderingContext2D | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let cssW = 0;
+    let cssH = 0;
+    let dpr = 1;
+    let lastNow: number | null = null;
+    let fallbackPhase = 0;
+    let fallbackOverlay = 0;
+    let lastVisemeAttr = "SIL";
+    let lastSpeakingAttr = "false";
+
+    // Track the exact composited video frame timestamp via requestVideoFrameCallback
+    // so Maya's lip-sync patch stays locked to the presented frame without 1-2 frame drift.
+    type VideoWithRVFC = HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: number, metadata: { mediaTime: number }) => void,
+      ) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    const idleElForRvfc = idleVideoRef.current as VideoWithRVFC | null;
+    const onVideoFrame = (_now: number, meta: { mediaTime: number }) => {
+      if (cancelled) return;
+      presentedMediaTime = meta.mediaTime;
+      if (idleElForRvfc?.requestVideoFrameCallback) {
+        rvfcId = idleElForRvfc.requestVideoFrameCallback(onVideoFrame);
+      }
+    };
+    if (idleElForRvfc?.requestVideoFrameCallback) {
+      rvfcId = idleElForRvfc.requestVideoFrameCallback(onVideoFrame);
+    }
+
+    const syncSize = () => {
+      const rect = stageEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      cssW = rect.width;
+      cssH = rect.height;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const pw = Math.max(1, Math.round(cssW * dpr));
+      const ph = Math.max(1, Math.round(cssH * dpr));
+      if (overlayCanvas.width !== pw || overlayCanvas.height !== ph) {
+        overlayCanvas.width = pw;
+        overlayCanvas.height = ph;
+      }
+    };
+
+    syncSize();
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(syncSize);
+      resizeObserver.observe(stageEl);
+    }
+
+    void loadLipSyncAssets()
+      .then((loaded) => {
+        if (cancelled) return;
+        assets = loaded;
+        scratch = document.createElement("canvas");
+        scratch.width = loaded.track.patch.w;
+        scratch.height = loaded.track.patch.h;
+        scratchCtx = scratch.getContext("2d");
+        stageEl.dataset.lipsyncMode = "musetalk-viseme";
+      })
+      .catch(() => {
+        if (!cancelled) {
+          stageEl.dataset.lipsyncMode = "fallback";
+        }
+      });
+
+    const fallbackCycle = [
+      VISEME_INDEX_BY_ID.AA,
+      VISEME_INDEX_BY_ID.EH,
+      VISEME_INDEX_BY_ID.PP,
+      VISEME_INDEX_BY_ID.OH,
+      VISEME_INDEX_BY_ID.EE,
+      VISEME_INDEX_BY_ID.DD,
+      VISEME_INDEX_BY_ID.OU,
+    ];
+
+    const renderFrame = (now: number) => {
+      if (cancelled || !ctx) return;
+      const dt =
+        lastNow === null ? 0.016 : clamp((now - lastNow) / 1000, 0.004, 0.08);
+      lastNow = now;
+
+      if (cssW <= 0 || cssH <= 0) {
+        syncSize();
+      }
+      if (cssW <= 0 || cssH <= 0) {
+        rafId = window.requestAnimationFrame(renderFrame);
+        return;
+      }
+
+      // Always clear unconditionally at the top of each frame so a video stall
+      // or readyState drop never leaves a frozen mouth patch painted on screen.
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const driver = lipSyncDriverRef.current;
+      const audioTime = getAudioTimeRef.current?.() ?? null;
+      let primary = VISEME_INDEX_BY_ID.SIL;
+      let secondary = VISEME_INDEX_BY_ID.SIL;
+      let blend = 0;
+      let overlayAlpha = 0;
+      let energy = 0;
+      let talkingNow = false;
+
+      if (driver && audioTime !== null) {
+        const sample = driver.sampleAt(audioTime, dt);
+        primary = sample.primary;
+        secondary = sample.secondary;
+        blend = sample.blend;
+        overlayAlpha = sample.overlayAlpha;
+        energy = sample.level;
+        talkingNow = sample.speaking;
+      } else if (driver) {
+        // Suspended or idle AudioContext: keep lips closed cleanly instead of
+        // running a synthetic speaking cycle.
+        primary = VISEME_INDEX_BY_ID.SIL;
+        secondary = VISEME_INDEX_BY_ID.SIL;
+        blend = 0;
+        overlayAlpha = 0;
+        energy = 0;
+        talkingNow = false;
+      } else {
+        const lvl = audioLevelRef.current;
+        talkingNow = speakingRef.current || lvl > 0.045;
+        energy = talkingNow ? Math.max(lvl, 0.25) : 0;
+        const alphaTarget = talkingNow ? 1 : 0;
+        fallbackOverlay +=
+          (alphaTarget - fallbackOverlay) * (1 - Math.exp(-dt * (talkingNow ? 22 : 5)));
+        overlayAlpha = fallbackOverlay;
+        if (talkingNow) {
+          fallbackPhase += dt * (7.5 + energy * 4.5);
+          const idx0 = Math.floor(fallbackPhase) % fallbackCycle.length;
+          const idx1 = (idx0 + 1) % fallbackCycle.length;
+          primary = fallbackCycle[idx0]!;
+          secondary = fallbackCycle[idx1]!;
+          blend = fallbackPhase - Math.floor(fallbackPhase);
+        } else {
+          primary = VISEME_INDEX_BY_ID.SIL;
+          secondary = VISEME_INDEX_BY_ID.SIL;
+          blend = 0;
+        }
+      }
+
+      const visName = VISEME_IDS[primary] ?? "SIL";
+      if (visName !== lastVisemeAttr) {
+        lastVisemeAttr = visName;
+        stageEl.dataset.viseme = visName;
+      }
+      const speakingAttr = talkingNow ? "true" : "false";
+      if (speakingAttr !== lastSpeakingAttr) {
+        lastSpeakingAttr = speakingAttr;
+        stageEl.dataset.speaking = speakingAttr;
+      }
+
+      // 1. Composite tracked MuseTalk 1.5 mouth/jaw patch directly onto Maya's live video
+      const idleEl = idleVideoRef.current;
+      if (
+        assets &&
+        scratch &&
+        scratchCtx &&
+        overlayAlpha > 0.005 &&
+        idleEl &&
+        idleEl.readyState >= 2 &&
+        assets.track.frames.length > 0
+      ) {
+        const { sprite, track } = assets;
+        const { w: pw, h: ph, cols, offsetX, offsetY, drawW, drawH } = track.patch;
+        const fCount = track.frames.length;
+        const mediaTime =
+          presentedMediaTime !== null && Number.isFinite(presentedMediaTime)
+            ? presentedMediaTime
+            : Number.isFinite(idleEl.currentTime)
+              ? idleEl.currentTime
+              : 0;
+        const rawFrame = mediaTime * track.fps;
+        const fWrapped = ((rawFrame % fCount) + fCount) % fCount;
+        const f0 = Math.floor(fWrapped);
+        const f1 = (f0 + 1) % fCount;
+        const frac = fWrapped - f0;
+        const t0 = track.frames[f0]!;
+        const t1 = track.frames[f1]!;
+        const cx = t0[0] + (t1[0] - t0[0]) * frac;
+        const cy = t0[1] + (t1[1] - t0[1]) * frac;
+        const faceScale = t0[2] + (t1[2] - t0[2]) * frac;
+        const faceAngle = t0[3] + (t1[3] - t0[3]) * frac;
+
+        // Exact CSS `object-cover object-top` projection from 1280x720 video -> stage box
+        const coverScale = Math.max(
+          cssW / track.videoWidth,
+          cssH / track.videoHeight,
+        );
+        const originX = (cssW - track.videoWidth * coverScale) * 0.5;
+        const originY = 0;
+
+        // Zero-alpha-dip linear RGB morph between primary & secondary MuseTalk visemes
+        const pCol = primary % cols;
+        const pRow = Math.floor(primary / cols);
+        scratchCtx.clearRect(0, 0, pw, ph);
+        scratchCtx.globalCompositeOperation = "source-over";
+        scratchCtx.globalAlpha = 1;
+        scratchCtx.drawImage(
+          sprite,
+          pCol * pw,
+          pRow * ph,
+          pw,
+          ph,
+          0,
+          0,
+          pw,
+          ph,
+        );
+        if (blend > 0.015 && secondary !== primary) {
+          const sCol = secondary % cols;
+          const sRow = Math.floor(secondary / cols);
+          scratchCtx.globalCompositeOperation = "source-atop";
+          scratchCtx.globalAlpha = blend;
+          scratchCtx.drawImage(
+            sprite,
+            sCol * pw,
+            sRow * ph,
+            pw,
+            ph,
+            0,
+            0,
+            pw,
+            ph,
+          );
+          scratchCtx.globalCompositeOperation = "source-over";
+          scratchCtx.globalAlpha = 1;
+        }
+
+        ctx.save();
+        ctx.globalAlpha = overlayAlpha;
+        ctx.translate(originX + cx * coverScale, originY + cy * coverScale);
+        ctx.rotate(faceAngle);
+        const s = coverScale * faceScale;
+        ctx.drawImage(
+          scratch,
+          offsetX * s,
+          offsetY * s,
+          drawW * s,
+          drawH * s,
+        );
+        ctx.restore();
+      }
+
+      // 2. Signature Momentum 36-bar radial voice-frequency ring (drawn at 60 FPS with zero React churn)
+      const isMini = variantRef.current === "mini";
+      const ringSize = Math.min(cssW, cssH) * (isMini ? 0.92 : 0.94);
+      const rCenterX = cssW * 0.5;
+      const rCenterY = cssH * 0.5;
+      const scaleUnit = ringSize / 240;
+
+      ctx.save();
+      ctx.globalAlpha = talkingNow ? 0.78 : 0.24;
+      ctx.beginPath();
+      ctx.setLineDash([4 * scaleUnit, 7 * scaleUnit]);
+      ctx.arc(rCenterX, rCenterY, 102 * scaleUnit, 0, TAU);
+      ctx.strokeStyle = talkingNow ? "#E27113" : "#3897CC";
+      ctx.lineWidth = (isMini ? 1.4 : 1.1) * scaleUnit;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const timePhase = now * 0.008;
+      ctx.lineCap = "round";
+      ctx.lineWidth = (isMini ? 2.2 : 2.0) * scaleUnit;
+      for (let i = 0; i < HALO_BAR_COUNT; i++) {
+        const ang = (i / HALO_BAR_COUNT) * TAU - Math.PI * 0.5;
+        const wave = talkingNow
+          ? 0.32 +
+            0.68 *
+              Math.abs(Math.sin(i * 0.65 + timePhase + energy * 9.0)) *
+              Math.max(0.28, energy)
+          : 0.12;
+        const r1 = 104 * scaleUnit;
+        const r2 = r1 + (isMini ? 7 : 12) * wave * scaleUnit;
+        ctx.beginPath();
+        ctx.moveTo(rCenterX + r1 * Math.cos(ang), rCenterY + r1 * Math.sin(ang));
+        ctx.lineTo(rCenterX + r2 * Math.cos(ang), rCenterY + r2 * Math.sin(ang));
+        ctx.strokeStyle = i % 6 === 0 ? "#E27113" : "#3897CC";
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (rvfcId !== null && idleElForRvfc?.cancelVideoFrameCallback) {
+        idleElForRvfc.cancelVideoFrameCallback(rvfcId);
+      }
+      ctx?.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      resizeObserver?.disconnect();
+    };
+  }, [videoFailed]);
 
   useEffect(() => {
     if (!videoFailed) return;
@@ -804,15 +1185,13 @@ export function MayaLivingAvatar({
     };
   }, [videoFailed]);
 
-  const clampedEnergy = Number.isFinite(audioLevel)
-    ? clamp(audioLevel, 0, 1)
-    : 0;
-
   return (
     <div
       ref={stageRef}
       data-testid="maya-living-avatar"
       data-render-mode={videoFailed ? renderMode : "video"}
+      data-lipsync-mode={videoFailed ? "fallback" : "musetalk-viseme"}
+      data-viseme="SIL"
       data-speaking={isActivelyTalking ? "true" : "false"}
       className={cn(
         "relative overflow-hidden bg-[#0E1417] select-none",
@@ -847,29 +1226,13 @@ export function MayaLivingAvatar({
               setVideoFailed(true);
               setRenderMode("poster");
             }}
-            className={cn(
-              "pointer-events-none absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-200",
-              isActivelyTalking ? "opacity-0" : "opacity-100",
-            )}
+            className="pointer-events-none absolute inset-0 h-full w-full object-cover object-top"
           />
-          <video
-            ref={speakingVideoRef}
-            data-testid="maya-video-speaking"
-            src={SPEAKING_VIDEO_URL}
-            poster={PORTRAIT_URL}
-            autoPlay
-            loop
-            muted
-            playsInline
-            preload="auto"
-            onError={() => {
-              setVideoFailed(true);
-              setRenderMode("poster");
-            }}
-            className={cn(
-              "pointer-events-none absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-200",
-              isActivelyTalking ? "opacity-100" : "opacity-0",
-            )}
+          <canvas
+            ref={lipCanvasRef}
+            data-testid="maya-lipsync-canvas"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 h-full w-full"
           />
         </>
       )}
@@ -884,57 +1247,6 @@ export function MayaLivingAvatar({
           )}
         />
       )}
-
-      {/* Signature Momentum radial voice-frequency ring when Maya speaks */}
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 240 240"
-        className={cn(
-          "pointer-events-none absolute inset-0 m-auto transition-opacity duration-200",
-          variant === "mini" ? "h-[92%] w-[92%]" : "h-[94%] w-[94%]",
-          isActivelyTalking ? "opacity-80" : "opacity-25",
-        )}
-      >
-        <circle
-          cx="120"
-          cy="120"
-          r="102"
-          fill="none"
-          stroke={isActivelyTalking ? "#E27113" : "#3897CC"}
-          strokeWidth={variant === "mini" ? 1.4 : 1.1}
-          strokeDasharray="4 7"
-          opacity={isActivelyTalking ? 0.55 : 0.35}
-        />
-        {Array.from({ length: HALO_BAR_COUNT }).map((_, i) => {
-          const angle = (i / HALO_BAR_COUNT) * TAU - Math.PI / 2;
-          const wave = isActivelyTalking
-            ? 0.35 +
-              0.65 *
-                Math.abs(Math.sin(i * 0.7 + clampedEnergy * 11.0)) *
-                Math.max(0.3, clampedEnergy)
-            : 0.12;
-          const r1 = 104;
-          const r2 = r1 + (variant === "mini" ? 7 : 12) * wave;
-          const x1 = 120 + r1 * Math.cos(angle);
-          const y1 = 120 + r1 * Math.sin(angle);
-          const x2 = 120 + r2 * Math.cos(angle);
-          const y2 = 120 + r2 * Math.sin(angle);
-          const accent = i % 6 === 0;
-          return (
-            <line
-              key={i}
-              x1={x1.toFixed(1)}
-              y1={y1.toFixed(1)}
-              x2={x2.toFixed(1)}
-              y2={y2.toFixed(1)}
-              stroke={accent ? "#E27113" : "#3897CC"}
-              strokeWidth={variant === "mini" ? 2.2 : 2.0}
-              strokeLinecap="round"
-              opacity={isActivelyTalking ? 0.85 : 0.35}
-            />
-          );
-        })}
-      </svg>
     </div>
   );
 }

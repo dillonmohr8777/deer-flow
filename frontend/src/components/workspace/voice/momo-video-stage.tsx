@@ -4,11 +4,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { MayaLivingAvatar } from "@/components/workspace/voice/maya-living-avatar";
+import type { LipSyncDriver } from "@/core/voice/lipsync-engine";
 
 export type MomoVideoStageProps = {
   clientName: string;
   speaking: boolean;
   audioLevel: number;
+  lipSyncDriver?: LipSyncDriver | null;
+  getAudioTime?: () => number | null;
   muted: boolean;
   latestCaption?: string;
   answerCount: number;
@@ -27,6 +30,8 @@ export function MomoVideoStage({
   clientName,
   speaking,
   audioLevel,
+  lipSyncDriver,
+  getAudioTime,
   muted,
   latestCaption,
   answerCount,
@@ -179,6 +184,8 @@ export function MomoVideoStage({
         <MayaLivingAvatar
           speaking={speaking}
           audioLevel={clampedLevel}
+          lipSyncDriver={lipSyncDriver}
+          getAudioTime={getAudioTime}
           variant="stage"
           className="max-h-72 rounded-none"
         />

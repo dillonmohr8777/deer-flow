@@ -20,6 +20,7 @@ import { MomoVideoStage } from "@/components/workspace/voice/momo-video-stage";
 import { isVerbalConsentDecline } from "@/components/workspace/voice/talk-to-momo-panel";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
+import { LipSyncDriver } from "@/core/voice/lipsync-engine";
 import { cn } from "@/lib/utils";
 
 export type WorkspaceVoiceAccountIntro = {
@@ -481,11 +482,26 @@ export function WorkspaceVoiceDrawer({
   const micNodeRef = useRef<ScriptProcessorNode | null>(null);
   const playCtxRef = useRef<AudioContext | null>(null);
   const playAnalyserRef = useRef<AnalyserNode | null>(null);
+  const lipSyncDriverRef = useRef<LipSyncDriver | null>(null);
+  const lastMeterReactUpdateRef = useRef(0);
   const nextPlayTimeRef = useRef(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const meterRafRef = useRef<number | null>(null);
   const speakingTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+
+  lipSyncDriverRef.current ??= new LipSyncDriver();
+
+  const getAudioTime = useCallback(() => {
+    const ctx = playCtxRef.current;
+    if (ctx?.state !== "running") return null;
+    const ext = ctx as AudioContext & {
+      baseLatency?: number;
+      outputLatency?: number;
+    };
+    const latency = (ext.outputLatency ?? 0) + (ext.baseLatency ?? 0);
+    return Math.max(0, ctx.currentTime - latency);
+  }, []);
 
   useEffect(() => {
     mutedRef.current = muted;
@@ -507,6 +523,7 @@ export function WorkspaceVoiceDrawer({
     if (playCtxRef.current) {
       nextPlayTimeRef.current = playCtxRef.current.currentTime;
     }
+    lipSyncDriverRef.current?.reset();
     if (speakingTimerRef.current !== null) {
       window.clearTimeout(speakingTimerRef.current);
       speakingTimerRef.current = null;
@@ -551,6 +568,9 @@ export function WorkspaceVoiceDrawer({
     if (wsRef.current) {
       const sock = wsRef.current;
       wsRef.current = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
       try {
         sock.close(1000, "Session ended");
       } catch {
@@ -654,16 +674,24 @@ export function WorkspaceVoiceDrawer({
       nextPlayTimeRef.current = ctx.currentTime;
 
       const data = new Uint8Array(analyser.frequencyBinCount);
-      const tick = () => {
+      const tick = (now: number) => {
         if (!mountedRef.current || !playAnalyserRef.current) return;
-        playAnalyserRef.current.getByteTimeDomainData(data);
-        let sum = 0;
-        for (const sample of data) {
-          const v = (sample - 128) / 128;
-          sum += v * v;
+        // Throttle React meter updates to ~10 Hz (only when active) so Maya's
+        // 60 FPS lip-sync canvas never competes with React reconciliation lag.
+        if (
+          activeSourcesRef.current.size > 0 &&
+          now - lastMeterReactUpdateRef.current >= 95
+        ) {
+          lastMeterReactUpdateRef.current = now;
+          playAnalyserRef.current.getByteTimeDomainData(data);
+          let sum = 0;
+          for (const sample of data) {
+            const v = (sample - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          setAudioLevel(Math.min(1, rms * 4.5));
         }
-        const rms = Math.sqrt(sum / data.length);
-        setAudioLevel(Math.min(1, rms * 4.5));
         meterRafRef.current = requestAnimationFrame(tick);
       };
       meterRafRef.current = requestAnimationFrame(tick);
@@ -695,7 +723,9 @@ export function WorkspaceVoiceDrawer({
     } else {
       source.connect(ctx.destination);
     }
-    const startAt = Math.max(ctx.currentTime + 0.015, nextPlayTimeRef.current);
+    const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+    // Feed exact PCM samples + scheduled speaker timestamp into the 0 ms lip-sync driver
+    lipSyncDriverRef.current?.pushAudioBuffer(channel, 24_000, startAt);
     source.start(startAt);
     nextPlayTimeRef.current = startAt + buffer.duration;
     activeSourcesRef.current.add(source);
@@ -830,12 +860,14 @@ export function WorkspaceVoiceDrawer({
                 text: pendingPrompt,
               },
             ]);
+            lipSyncDriverRef.current?.beginNextTurn();
             sock.send(JSON.stringify({ type: "text", text: pendingPrompt }));
           }
         } else if (
           kind === "input_transcript" &&
           typeof msg.text === "string"
         ) {
+          lipSyncDriverRef.current?.beginNextTurn();
           pendingInputRef.current += msg.text;
           const preview = pendingInputRef.current.trim();
           if (
@@ -854,6 +886,7 @@ export function WorkspaceVoiceDrawer({
           if (pendingInputRef.current.trim()) {
             flushPendingTranscript("person");
           }
+          lipSyncDriverRef.current?.pushTranscript(msg.text);
           pendingOutputRef.current += msg.text;
           setLatestCaption(pendingOutputRef.current.trim());
         } else if (kind === "audio" && typeof msg.data === "string") {
@@ -864,6 +897,7 @@ export function WorkspaceVoiceDrawer({
             flushPendingTranscript("momo");
           }
         } else if (kind === "turn_complete") {
+          lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
           flushPendingTranscript("person");
           flushPendingTranscript("momo");
         } else if (kind === "tool_event" && typeof msg.name === "string") {
@@ -953,6 +987,7 @@ export function WorkspaceVoiceDrawer({
           text,
         },
       ]);
+      lipSyncDriverRef.current?.beginNextTurn();
       sock.send(JSON.stringify({ type: "text", text }));
     },
     [applyConsentWithdrawal, startSession],
@@ -1064,6 +1099,8 @@ export function WorkspaceVoiceDrawer({
           <MayaLivingAvatar
             speaking={speaking}
             audioLevel={audioLevel}
+            lipSyncDriver={lipSyncDriverRef.current}
+            getAudioTime={getAudioTime}
             variant="mini"
             className="rounded-none"
           />
@@ -1332,6 +1369,8 @@ export function WorkspaceVoiceDrawer({
           clientName={resolvedName}
           speaking={speaking}
           audioLevel={audioLevel}
+          lipSyncDriver={lipSyncDriverRef.current}
+          getAudioTime={getAudioTime}
           muted={muted}
           latestCaption={latestCaption}
           answerCount={state.answers.length}
