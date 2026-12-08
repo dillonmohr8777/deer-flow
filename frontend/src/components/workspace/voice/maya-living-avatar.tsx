@@ -1065,8 +1065,7 @@ export function MayaLivingAvatar({
 
         if (
           glReady &&
-          glRenderer &&
-          glRenderer.program &&
+          glRenderer?.program &&
           glRenderer.quadBuf &&
           glRenderer.spriteTex
         ) {
