@@ -120,6 +120,15 @@ _GBP_SERVICES = frozenset({"googlebusiness", "googlebusinessprofile", "gbp"})
 _ALLOWED_INTEGRATION_STATUSES = frozenset(
     {"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready", "connected"}
 )
+# Per-step transitions allowed from voice/LLM tools (prevents forged "connected" state on unverified DNS/email/GBP).
+_STEP_ALLOWED_VOICE_STATUSES: dict[str, frozenset[str]] = {
+    "brand_profile": frozenset({"pending", "in_progress", "ready"}),
+    "business_email": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval"}),
+    "domain_hosting": frozenset({"pending", "in_progress", "held_for_approval"}),
+    "google_business_profile": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready", "connected"}),
+    "website_preview": frozenset({"pending", "in_progress", "held_for_approval", "ready"}),
+    "social_growth": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready"}),
+}
 
 
 def _build_default_integration_steps(
@@ -917,14 +926,37 @@ class WorkspaceVoiceSessionState:
     actor_user_id: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.integration_steps:
-            self.integration_steps = _build_default_integration_steps(
-                self.projects,
-                self.bound_buffer_channels,
-                self.buffer_drafts,
-            )
+        self._refresh_integration_steps()
+
+    def _refresh_integration_steps(self) -> None:
+        """Recompute server-derived summaries and connection states while preserving owner notes & valid statuses."""
+        fresh = _build_default_integration_steps(
+            self.projects,
+            self.bound_buffer_channels,
+            self.buffer_drafts,
+        )
+        prev_by_id = {s["id"]: s for s in self.integration_steps}
+        gbp_connected = bool(self.bound_buffer_channels)
+        merged: list[dict[str, Any]] = []
+        for step in fresh:
+            prev = prev_by_id.get(step["id"])
+            if prev is not None:
+                step["owner_note"] = prev.get("owner_note", "")
+                prev_status = str(prev.get("status") or "")
+                allowed = _STEP_ALLOWED_VOICE_STATUSES.get(step["id"], frozenset())
+                if prev_status in allowed:
+                    if step["id"] == "google_business_profile":
+                        # Server-derived binding truth: connected ONLY when verified Buffer GBP channel is bound.
+                        step["status"] = "connected" if gbp_connected and prev_status in {"connected", "ready"} else (
+                            prev_status if prev_status != "connected" else "needs_owner_signin"
+                        )
+                    else:
+                        step["status"] = prev_status
+            merged.append(step)
+        self.integration_steps = merged
 
     def snapshot(self) -> dict[str, Any]:
+        self._refresh_integration_steps()
         return {
             "workspace_id": self.workspace_id,
             "workspace_name": self.workspace_name,
@@ -954,6 +986,7 @@ class WorkspaceVoiceSessionState:
         now = datetime.now(UTC).strftime("%H:%M:%S UTC")
 
         if name == "get_workspace_overview":
+            self._refresh_integration_steps()
             return {
                 "ok": True,
                 "workspace_name": self.workspace_name,
@@ -976,6 +1009,7 @@ class WorkspaceVoiceSessionState:
                 ],
             }
         if name == "get_integration_checklist":
+            self._refresh_integration_steps()
             ready_or_done = sum(1 for s in self.integration_steps if s["status"] in {"ready", "connected"})
             return {
                 "ok": True,
@@ -985,6 +1019,7 @@ class WorkspaceVoiceSessionState:
                 "steps": [dict(s) for s in self.integration_steps],
             }
         if name == "update_integration_step":
+            self._refresh_integration_steps()
             step_id = str(args.get("step_id") or "").strip().lower()
             status = str(args.get("status") or "").strip().lower()
             owner_note = str(args.get("owner_note") or "").strip()[:300]
@@ -994,6 +1029,17 @@ class WorkspaceVoiceSessionState:
             target = next((s for s in self.integration_steps if s["id"] == step_id), None)
             if target is None:
                 return {"ok": False, "error": f"Unknown integration step '{step_id}'."}
+            allowed_for_step = _STEP_ALLOWED_VOICE_STATUSES.get(step_id, frozenset())
+            if status not in allowed_for_step:
+                return {
+                    "ok": False,
+                    "error": f"Step '{step_id}' cannot be marked '{status}' without verified server/owner confirmation.",
+                }
+            if step_id == "google_business_profile" and status == "connected" and not self.bound_buffer_channels:
+                return {
+                    "ok": False,
+                    "error": "Google Business Profile cannot be marked connected without a verified bound Buffer channel.",
+                }
             target["status"] = status
             if owner_note:
                 target["owner_note"] = owner_note
@@ -1011,9 +1057,11 @@ class WorkspaceVoiceSessionState:
                 self.pending_setup_actions = [a for a in self.pending_setup_actions if a["step_id"] != step_id]
                 self.pending_setup_actions.insert(0, queued_action)
                 self.pending_setup_actions = self.pending_setup_actions[:10]
+            self._refresh_integration_steps()
+            updated_step = next(dict(s) for s in self.integration_steps if s["id"] == step_id)
             return {
                 "ok": True,
-                "step": dict(target),
+                "step": updated_step,
                 "queued_for_momobot": queued_action is not None,
                 "auto_published": False,
                 "dns_changed": False,

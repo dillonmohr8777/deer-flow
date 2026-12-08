@@ -569,3 +569,19 @@ def test_integration_concierge_checklist_and_step_updates():
     assert bad_status["ok"] is False
     bad_step = asyncio.run(state.run_tool("update_integration_step", {"step_id": "unknown_step", "status": "ready"}))
     assert bad_step["ok"] is False
+    # Server must reject forged "connected" status on unverified DNS, email, or unbound GBP steps.
+    forged_dns = asyncio.run(state.run_tool("update_integration_step", {"step_id": "domain_hosting", "status": "connected"}))
+    assert forged_dns["ok"] is False
+    forged_email = asyncio.run(state.run_tool("update_integration_step", {"step_id": "business_email", "status": "connected"}))
+    assert forged_email["ok"] is False
+
+    unbound = voice_live.WorkspaceVoiceSessionState(workspace_id="org-unbound", workspace_name="Unbound Workspace")
+    forged_gbp = asyncio.run(unbound.run_tool("update_integration_step", {"step_id": "google_business_profile", "status": "connected"}))
+    assert forged_gbp["ok"] is False
+
+    # Staging a new GBP draft must refresh the live checklist summary dynamically while preserving owner notes.
+    state.buffer_drafts.append({"id": "dr2", "status": "draft", "text": "Draft 2", "created_at": "now"})
+    refreshed = asyncio.run(state.run_tool("get_integration_checklist", {}))
+    ref_by_id = {s["id"]: s for s in refreshed["steps"]}
+    assert "2 unpublished draft(s)" in ref_by_id["google_business_profile"]["summary"]
+    assert ref_by_id["business_email"]["owner_note"] == "Owner signing into Google Workspace"

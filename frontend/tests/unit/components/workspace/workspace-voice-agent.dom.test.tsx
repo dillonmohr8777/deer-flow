@@ -317,6 +317,63 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     expect(onSendToChat).toHaveBeenCalledTimes(1);
     expect(onSendToChat.mock.calls[0]?.[0]).toContain("Business Email");
     expect(onModeChange).toHaveBeenCalledWith("mini");
+
+    // Verify video error fallback degrades cleanly to poster portrait mode
+    fireEvent.error(screen.getByTestId("maya-video-idle"));
+    expect(
+      screen.getByTestId("maya-living-avatar").getAttribute("data-render-mode"),
+    ).toBe("poster");
+  });
+
+  it("propagates Maya-queued setup actions over WebSocket and executes them in MomoBot Max", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const onSendToChat = rs.fn();
+    const onModeChange = rs.fn();
+
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        mode="center"
+        workspaceName="Synthetic Sandbox Pt 2"
+        onSendToChat={onSendToChat}
+        onModeChange={onModeChange}
+        onClose={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("workspace-voice-start"));
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitJson({
+      type: "state_update",
+      state: {
+        workspace_id: "org-pt2",
+        workspace_name: "Synthetic Sandbox Pt 2",
+        projects: [],
+        approvals: [],
+        buffer_connected: true,
+        buffer_drafts: [],
+        answers: [],
+        weekly_preview: null,
+        handoffs: [],
+        pending_setup_actions: [
+          {
+            step_id: "domain_hosting",
+            title: "Domain & Website Hosting",
+            chat_prompt: "Show our GoDaddy to Cloudflare DNS checklist read-only.",
+            created_at: "10:55:00 UTC",
+          },
+        ],
+      },
+    });
+    ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-pending-setup")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("workspace-voice-run-queued-setup"));
+    expect(onSendToChat).toHaveBeenCalledTimes(1);
+    expect(onSendToChat.mock.calls[0]?.[0]).toContain("Domain & Website Hosting");
+    expect(onModeChange).toHaveBeenCalledWith("mini");
   });
 
   it("formats a plain-English workspace chat brief without em dashes", () => {
