@@ -37,6 +37,11 @@ import { TodoList } from "@/components/workspace/todo-list";
 import { TokenUsageIndicator } from "@/components/workspace/token-usage-indicator";
 import { Tooltip } from "@/components/workspace/tooltip";
 import { useActiveGoal } from "@/components/workspace/use-active-goal";
+import {
+  useWorkspaceVoiceStatus,
+  WorkspaceVoiceDrawer,
+  WorkspaceVoiceTrigger,
+} from "@/components/workspace/voice/workspace-voice-agent";
 import { WorkspaceSidebarTrigger } from "@/components/workspace/workspace-sidebar-trigger";
 import { useAgent } from "@/core/agents";
 import { useAuth, useIsClient } from "@/core/auth/AuthProvider";
@@ -176,6 +181,16 @@ export default function AgentChatPage() {
   useEffect(() => {
     setIsWelcomeMode(isNewThread);
   }, [isNewThread]);
+
+  const workspaceVoiceQuery = useWorkspaceVoiceStatus(
+    !isClient && !isMock && env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true",
+  );
+  const workspaceVoiceEnabled = workspaceVoiceQuery.data?.enabled === true;
+  const workspaceVoiceName =
+    workspaceVoiceQuery.data?.workspace_name ?? "Workspace";
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceLive, setVoiceLive] = useState(false);
+  const centeredWelcome = isWelcomeMode && !voiceOpen;
 
   const {
     thread,
@@ -465,6 +480,18 @@ export default function AgentChatPage() {
                     </Button>
                   </Tooltip>
                 )}
+                {workspaceVoiceEnabled && (
+                  <WorkspaceVoiceTrigger
+                    open={voiceOpen}
+                    live={voiceLive}
+                    onToggle={() =>
+                      setVoiceOpen((prev) => {
+                        if (prev) setVoiceLive(false);
+                        return !prev;
+                      })
+                    }
+                  />
+                )}
                 <SidecarTrigger />
                 {browserEnabled && <BrowserTrigger />}
                 <ExportTrigger threadId={threadId} />
@@ -474,12 +501,27 @@ export default function AgentChatPage() {
             </header>
 
             <main className="flex min-h-0 max-w-full grow flex-col">
+              {workspaceVoiceEnabled && voiceOpen && (
+                <WorkspaceVoiceDrawer
+                  open={voiceOpen}
+                  workspaceName={workspaceVoiceName}
+                  onClose={() => {
+                    setVoiceOpen(false);
+                    setVoiceLive(false);
+                  }}
+                  onLiveChange={setVoiceLive}
+                  chatBusy={thread.isLoading || isUploading}
+                  onSendToChat={(summary) => {
+                    void handleSubmit({ text: summary, files: [] });
+                  }}
+                />
+              )}
               <div className="flex min-h-0 flex-1 justify-center">
                 <MessageList
                   archiveDownloadsEnabled={
                     isNewThread || isMock || threadMetadata.data != null
                   }
-                  className={cn("size-full", !isWelcomeMode && "pt-10")}
+                  className={cn("size-full", !centeredWelcome && "pt-10")}
                   testId="main-message-list"
                   threadId={threadId}
                   thread={thread}
@@ -520,7 +562,7 @@ export default function AgentChatPage() {
                   "right-0 bottom-0 left-0 z-30 flex justify-center px-3 sm:px-4",
                   // The disclaimer hangs below the composer (top-full); the
                   // padding keeps it clear of the bottom edge and home bar.
-                  isWelcomeMode
+                  centeredWelcome
                     ? "absolute"
                     : "relative shrink-0 pb-[max(1.75rem,env(safe-area-inset-bottom))]",
                 )}
@@ -528,9 +570,9 @@ export default function AgentChatPage() {
                 <div
                   className={cn(
                     "relative w-full",
-                    isWelcomeMode &&
+                    centeredWelcome &&
                       "-translate-y-[calc(50vh-48px)] sm:-translate-y-[calc(50vh-96px)]",
-                    isWelcomeMode
+                    centeredWelcome
                       ? "max-w-(--container-width-sm)"
                       : "max-w-(--container-width-md)",
                   )}
@@ -539,13 +581,13 @@ export default function AgentChatPage() {
                     <div
                       className={cn(
                         "right-0 left-0 z-0",
-                        isWelcomeMode ? "absolute -top-4" : "relative",
+                        centeredWelcome ? "absolute -top-4" : "relative",
                       )}
                     >
                       <div
                         className={cn(
                           "right-0 bottom-0 left-0 flex flex-col",
-                          isWelcomeMode ? "absolute" : "relative",
+                          centeredWelcome ? "absolute" : "relative",
                         )}
                       >
                         {activeGoal && <GoalStatus goal={activeGoal} />}
@@ -562,9 +604,9 @@ export default function AgentChatPage() {
                   <InputBox
                     className={cn(
                       "w-full",
-                      isWelcomeMode && "-translate-y-2 sm:-translate-y-4",
+                      centeredWelcome && "-translate-y-2 sm:-translate-y-4",
                     )}
-                    isWelcomeMode={isWelcomeMode}
+                    isWelcomeMode={centeredWelcome}
                     threadId={threadId}
                     draftThreadId={isNewThread ? "new" : threadId}
                     draftAgentName={agent_name}
@@ -596,7 +638,7 @@ export default function AgentChatPage() {
                     }
                     context={settings.context}
                     extraHeader={
-                      isWelcomeMode &&
+                      centeredWelcome &&
                       !hasGoal &&
                       !hasTodos && (
                         <AgentWelcome agent={agent} agentName={agent_name} />
