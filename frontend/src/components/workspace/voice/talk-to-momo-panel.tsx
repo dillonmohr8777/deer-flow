@@ -71,21 +71,38 @@ type Phase =
 const MIC_MESSAGE =
   "Momo needs your microphone. Allow microphone access for this site and try again.";
 
-const EXPLICIT_CONSENT_DECLINE_RE =
-  /\b(do not|don't|stop)\s+(transcrib|record|save|consent)\w*|\bi\s+(decline|opt\s*out|do\s+not\s+consent|don't\s+consent)\b/i;
+const EXPLICIT_CONSENT_DECLINE_RE = new RegExp(
+  [
+    // Explicit consent refusal, withdrawal, or revocation.
+    String.raw`\b(?:do\s+not|don't)\s+consent\b`,
+    String.raw`\b(?:withdraw|revoke|rescind)\s+(?:my\s+)?consent\b`,
+    String.raw`\b(?:i\s+)?(?:opt\s*out|decline)\s+(?:of\s+)?(?:this\s+)?(?:consent|transcription|transcribing|recording|the\s+call|this\s+call)\b`,
+    // Transcription refusal (scoped to transcript/transcribe).
+    String.raw`\b(?:do\s+not|don't|stop|no)\s+(?:the\s+|any\s+|this\s+)?transcrib\w*\b`,
+    String.raw`\b(?:do\s+not|don't|stop)\s+(?:the\s+|any\s+|this\s+)?transcript(?:ion)?\b`,
+    String.raw`\b(?:do\s+not|don't)\s+(?:want\s+(?:(?:this|it|me|us|the\s+call|this\s+call|this\s+conversation)\s+)?(?:to\s+be\s+)?|keep\s+(?:a\s+|the\s+|this\s+)?|save\s+(?:a\s+|the\s+|this\s+)?)(?:transcrib\w*|transcript)\b`,
+    // Recording refusal scoped to the call/conversation/speaker (not "record the old phone number").
+    String.raw`\b(?:do\s+not|don't|stop)\s+record(?:ing)?\s+(?:this|me|us|the\s+call|this\s+call|this\s+conversation|the\s+conversation)\b`,
+    String.raw`\b(?:do\s+not|don't)\s+want\s+(?:(?:this|it|me|us|the\s+call|this\s+call|this\s+conversation)\s+)?(?:to\s+be\s+)?record(?:ed|ing)\b`,
+    // Saving or deleting the call/conversation/transcript itself (not "save that date").
+    String.raw`\b(?:do\s+not|don't)\s+(?:save|keep)\s+(?:this\s+call|the\s+call|this\s+conversation|the\s+conversation|anything\s+from\s+this\s+call)\b`,
+    String.raw`\b(?:delete|discard|erase)\s+(?:this\s+call|the\s+call|this\s+conversation|the\s+conversation|the\s+transcript|this\s+transcript)\b`,
+  ].join("|"),
+  "i",
+);
 
 const OPENING_NO_RE =
-  /^\s*(no|nope|nah|no\s+thanks|no\s+thank\s+you|decline|stop)\b[.!?]*\s*$/i;
+  /^\s*(?:no(?:\s*,?\s*(?:thanks|thank\s+you|please|i\s+don't|i\s+do\s+not))?|nope|nah|decline|i\s+decline|stop)\s*[.!?]*\s*$/i;
 
-function isVerbalConsentDecline(
+export function isVerbalConsentDecline(
   line: TranscriptLine,
   priorPersonLines: number,
 ): boolean {
   if (line.speaker !== "person" || !line.final) return false;
-  const text = line.text.trim();
+  const text = line.text.replace(/[\u2018\u2019\u2032]/g, "'").trim();
   if (!text) return false;
   if (EXPLICIT_CONSENT_DECLINE_RE.test(text)) return true;
-  // On the person's opening response to Momo's consent notice, a bare "no" or "no thanks" withdraws consent.
+  // On the person's opening response to Momo's consent notice, a bare or polite "no" withdraws consent.
   return priorPersonLines === 0 && OPENING_NO_RE.test(text);
 }
 
@@ -315,17 +332,25 @@ export function TalkToMomoPanel({
       opened = await deps.connect(session, {
         handlers,
         onTranscript: (line) => {
+          if (declinedByPerson.current) return;
           const priorPersonLines = transcript
             .list()
-            .filter((item) => item.speaker === "person" && item.id !== line.id)
-            .length;
+            .filter(
+              (item) => item.speaker === "person" && item.id !== line.id,
+            ).length;
           if (isVerbalConsentDecline(line, priorPersonLines)) {
             declinedByPerson.current = true;
             discarding.current = true;
             if (live.current) {
               live.current.consented = false;
               live.current.declined = true;
+              live.current.answers.length = 0;
+              live.current.transcript.clear();
             }
+            setLines([]);
+            setAnswerCount(0);
+            void finish({ discard: true, delayMs: 0 });
+            return;
           }
           transcript.upsert(line);
           setLines(transcript.list());

@@ -35,8 +35,12 @@ export function MomoVideoStage({
   );
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const cameraPendingRef = useRef(false);
+  const cameraGenRef = useRef(0);
 
   const stopCamera = useCallback(() => {
+    cameraGenRef.current += 1;
     const active = streamRef.current;
     if (active) {
       active.getTracks().forEach((track) => track.stop());
@@ -45,13 +49,17 @@ export function MomoVideoStage({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    setCameraOn(false);
+    if (mountedRef.current) {
+      setCameraOn(false);
+    }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     const onPageHide = () => stopCamera();
     window.addEventListener("pagehide", onPageHide);
     return () => {
+      mountedRef.current = false;
       window.removeEventListener("pagehide", onPageHide);
       stopCamera();
     };
@@ -64,7 +72,7 @@ export function MomoVideoStage({
   }, [cameraOn]);
 
   const toggleCamera = async () => {
-    if (cameraPending) return;
+    if (cameraPendingRef.current) return;
     if (streamRef.current) {
       stopCamera();
       setCameraStatus("Camera preview stays on this device.");
@@ -77,30 +85,44 @@ export function MomoVideoStage({
       setCameraStatus("Camera unavailable in this browser.");
       return;
     }
+    cameraPendingRef.current = true;
     setCameraPending(true);
+    const requestGen = ++cameraGenRef.current;
     try {
       // Video only: microphone audio is managed solely by the LiveKit voice track.
       const stream = await navigator.mediaDevices.getUserMedia({
         video: true,
         audio: false,
       });
+      if (!mountedRef.current || cameraGenRef.current !== requestGen) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       setCameraOn(true);
       setCameraStatus("Local camera preview is on (not recorded).");
     } catch {
-      setCameraStatus("Camera unavailable. Voice conversation continues.");
+      if (mountedRef.current) {
+        setCameraStatus("Camera unavailable. Voice conversation continues.");
+      }
     } finally {
-      setCameraPending(false);
+      cameraPendingRef.current = false;
+      if (mountedRef.current) {
+        setCameraPending(false);
+      }
     }
   };
 
-  const clampedLevel = Math.max(0, Math.min(1, Number.isFinite(audioLevel) ? audioLevel : 0));
-  const mouthOpen = speaking ? Math.max(4, Math.round(4 + clampedLevel * 18)) : 3;
+  const clampedLevel = Math.max(
+    0,
+    Math.min(1, Number.isFinite(audioLevel) ? audioLevel : 0),
+  );
+  const mouthOpen = speaking
+    ? Math.max(4, Math.round(4 + clampedLevel * 18))
+    : 3;
   const ringScale = speaking ? 1 + clampedLevel * 0.1 : 1;
   const bars = [0.45, 0.8, 1.0, 0.72, 0.5].map((weight) =>
-    speaking
-      ? Math.max(6, Math.round(6 + clampedLevel * weight * 22))
-      : 5,
+    speaking ? Math.max(6, Math.round(6 + clampedLevel * weight * 22)) : 5,
   );
 
   return (
@@ -118,7 +140,11 @@ export function MomoVideoStage({
             aria-hidden="true"
           />
           <span className="font-semibold tracking-wide text-[#F4F1EC]">
-            {speaking ? "Momo is speaking" : muted ? "Mic muted" : "Momo is listening"}
+            {speaking
+              ? "Momo is speaking"
+              : muted
+                ? "Mic muted"
+                : "Momo is listening"}
           </span>
           {clientName ? (
             <span className="text-[#8A9296]">· {clientName}</span>
@@ -126,7 +152,9 @@ export function MomoVideoStage({
         </div>
         <div className="flex items-center gap-2">
           <span className="rounded-full bg-[#1A2226] px-2.5 py-0.5 text-[#F4F1EC]">
-            {answerCount === 1 ? "1 answer captured" : `${answerCount} answers captured`}
+            {answerCount === 1
+              ? "1 answer captured"
+              : `${answerCount} answers captured`}
           </span>
           <Button
             type="button"
@@ -172,9 +200,23 @@ export function MomoVideoStage({
                 strokeWidth="3"
               />
               {/* Signal headband stripe */}
-              <rect x="34" y="12" width="52" height="10" rx="5" fill="#E27113" />
+              <rect
+                x="34"
+                y="12"
+                width="52"
+                height="10"
+                rx="5"
+                fill="#E27113"
+              />
               {/* Face visor */}
-              <rect x="28" y="34" width="64" height="50" rx="16" fill="#0E1417" />
+              <rect
+                x="28"
+                y="34"
+                width="64"
+                height="50"
+                rx="16"
+                fill="#0E1417"
+              />
               {/* Expressive eyes */}
               <circle cx="46" cy="54" r="5.5" fill="#F4F1EC" />
               <circle cx="74" cy="54" r="5.5" fill="#F4F1EC" />
