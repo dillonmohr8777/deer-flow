@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, rs } from "@rstest/core";
+import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import {
   cleanup,
   fireEvent,
@@ -49,11 +49,22 @@ class FakeWebSocket {
 }
 
 const originalWebSocket = globalThis.WebSocket;
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  globalThis.fetch = rs.fn(async () =>
+    new Response(JSON.stringify({ toolkits: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }),
+  ) as typeof fetch;
+});
 
 afterEach(() => {
   cleanup();
   FakeWebSocket.instances = [];
   globalThis.WebSocket = originalWebSocket;
+  globalThis.fetch = originalFetch;
 });
 
 describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
@@ -67,6 +78,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
         <WorkspaceVoiceTrigger open={true} live={false} onToggle={onToggle} />
         <WorkspaceVoiceDrawer
           open={true}
+          autoStart={false}
           workspaceName="Synthetic Sandbox"
           onClose={() => undefined}
           onSendToChat={onSendToChat}
@@ -151,6 +163,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     const { rerender } = render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         workspaceName="Synthetic Sandbox"
         onClose={() => undefined}
       />,
@@ -183,6 +196,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         workspaceName="Synthetic Sandbox"
         onClose={() => undefined}
         onSendToChat={onSendToChat}
@@ -250,6 +264,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         mode="mini"
         workspaceName="Synthetic Sandbox"
         accountIntro={{
@@ -273,6 +288,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         mode="center"
         workspaceName="Synthetic Sandbox"
         onClose={() => undefined}
@@ -288,6 +304,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         mode="center"
         workspaceName="Synthetic Sandbox Pt 2"
         accountIntro={{
@@ -336,6 +353,7 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     render(
       <WorkspaceVoiceDrawer
         open={true}
+        autoStart={false}
         mode="center"
         workspaceName="Synthetic Sandbox Pt 2"
         onSendToChat={onSendToChat}
@@ -403,5 +421,337 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     );
     expect(brief).toContain("Philadelphia and Main Line");
     expect(brief).not.toContain("\u2014");
+  });
+
+  it("auto-starts live voice unmuted on open by default without clicking Start and does not reconnect loop on close", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        workspaceName="Synthetic AutoStart Workspace"
+        onClose={() => undefined}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(FakeWebSocket.instances.length).toBe(1);
+    });
+    const ws = FakeWebSocket.instances[0]!;
+    expect(ws.url).toContain("/api/workspace-voice/live");
+    expect(ws.url).not.toContain("auto_greet=0");
+
+    ws.emitJson({ type: "ready", consent: "Hi, I'm Maya.", auto_greet: true });
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Live",
+      );
+    });
+    // Must start unmuted (button offers "Mute", not "Unmute")
+    expect(screen.getByTestId("workspace-voice-mute").textContent).toContain(
+      "Mute",
+    );
+    expect(screen.getByTestId("momo-share-screen")).toBeTruthy();
+
+    // If the server closes the socket, it must NOT enter an infinite reconnect loop.
+    ws.close();
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Always On",
+      );
+    });
+    expect(FakeWebSocket.instances.length).toBe(1);
+  });
+
+  it("renders all 8 Google OAuth connectors + PageSpeed/DNS cards and opens opaque OAuth handle on Connect", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const originalOpen = window.open;
+    const openSpy = rs.fn(
+      (_url?: string | URL, _target?: string, _features?: string) =>
+        ({}) as Window,
+    );
+    window.open = openSpy;
+
+    globalThis.fetch = rs.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("/api/integrations/status")) {
+        return new Response(
+          JSON.stringify({
+            toolkits: [
+              { toolkit: "gmail", connected: true, connectable: false, reason: null },
+              { toolkit: "googleads", connected: false, connectable: true, reason: null },
+              { toolkit: "google_analytics", connected: false, connectable: true, reason: null },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/integrations/connect") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            handle: "opaque-handle-1234",
+            toolkit: "googleads",
+            expires_at: "2026-12-08T19:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      render(
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Synthetic Google Hub"
+          accountIntro={{
+            project_count: 1,
+            project_names: [],
+            document_count: 6,
+            pending_approvals_count: 0,
+            buffer_connected: true,
+          }}
+          onClose={() => undefined}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(FakeWebSocket.instances.length).toBe(1);
+      });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitJson({
+        type: "state_update",
+        state: {
+          workspace_id: "org-g",
+          workspace_name: "Synthetic Google Hub",
+          projects: [],
+          approvals: [],
+          buffer_connected: true,
+          buffer_drafts: [],
+          google_audit: {
+            ok: true,
+            url: "https://preview.example.com/",
+            strategy: "mobile",
+            scores: { performance: 100, seo: 66 },
+            vitals: { lcp: "0.8 s" },
+            noindex_detected: true,
+            safe_browsing: { available: true, safe: true, matches_count: 0 },
+            note: "Staged preview uses noindex until go-live.",
+          },
+          dns_check: {
+            ok: true,
+            domain: "example.com",
+            dns_changed: false,
+            dns_provider: "GoDaddy",
+            google_workspace_mx: true,
+            mx_records: ["1 smtp.google.com."],
+            ns_records: ["ns11.domaincontrol.com."],
+            a_records: [],
+            spf_present: true,
+            dmarc_present: true,
+          },
+          pending_google_connects: [
+            {
+              toolkit: "googleads",
+              label: "Google Ads",
+              reason: "Track conversion leads from Search campaigns.",
+              created_at: "18:40:00 UTC",
+            },
+          ],
+          answers: [],
+          weekly_preview: null,
+          handoffs: [],
+        },
+      });
+      ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-voice-pending-google")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("workspace-voice-tab-google"));
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-voice-google-panel")).toBeTruthy();
+        expect(screen.getByTestId("workspace-voice-google-audit")).toBeTruthy();
+        expect(screen.getByTestId("workspace-voice-dns-check")).toBeTruthy();
+        expect(screen.getByTestId("google-connect-googleads")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("google-connect-googleads"));
+      await waitFor(() => {
+        expect(openSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(String(openSpy.mock.calls[0]?.[0] ?? "")).toContain(
+        "/api/integrations/connect/opaque-handle-1234/open",
+      );
+    } finally {
+      window.open = originalOpen;
+    }
+  });
+
+  it("buffers 60+ chunks across suspended AudioContext + turn_complete and drains all on unlock without drops", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const originalAudioContext = window.AudioContext;
+    let startedSources = 0;
+
+    class SuspendedFakeAudioContext {
+      state: AudioContextState = "suspended";
+      currentTime = 0;
+      destination = {};
+      private allowResume = false;
+
+      unlockNow() {
+        this.allowResume = true;
+      }
+
+      async resume() {
+        if (this.allowResume) {
+          this.state = "running";
+        }
+      }
+
+      async close() {
+        this.state = "closed";
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          frequencyBinCount: 128,
+          connect: () => undefined,
+          getByteTimeDomainData: () => undefined,
+        };
+      }
+
+      createBuffer(_ch: number, len: number, sr: number) {
+        const data = new Float32Array(len);
+        return {
+          duration: len / sr,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          start: () => {
+            startedSources += 1;
+          },
+          stop: () => undefined,
+        };
+      }
+    }
+
+    let createdCtx: SuspendedFakeAudioContext | null = null;
+    (window as unknown as { AudioContext: unknown }).AudioContext = function () {
+      createdCtx = new SuspendedFakeAudioContext();
+      return createdCtx;
+    };
+
+    try {
+      render(
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Autoplay Shield Test"
+          onClose={() => undefined}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(FakeWebSocket.instances.length).toBe(1);
+      });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+      // Push 60 PCM chunks (more than old 48-chunk cap!) + turn_complete while AudioContext is still suspended.
+      const pcmChunk = btoa("\x00\x01\x00\x01\x00\x01\x00\x01");
+      for (let i = 0; i < 60; i++) {
+        ws.emitJson({ type: "audio", data: pcmChunk });
+      }
+      ws.emitJson({ type: "turn_complete" });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("momo-unlock-audio")).toBeTruthy();
+      });
+      expect(startedSources).toBe(0);
+
+      // Simulate user tap unlocking browser audio -> all 60 buffered chunks must play!
+      (createdCtx as SuspendedFakeAudioContext | null)?.unlockNow();
+      fireEvent.click(screen.getByTestId("momo-unlock-audio"));
+
+      await waitFor(() => {
+        expect(startedSources).toBe(60);
+      });
+      expect(screen.queryByTestId("momo-unlock-audio")).toBeNull();
+    } finally {
+      window.AudioContext = originalAudioContext;
+    }
+  });
+
+  it("immediately stops active screen-share MediaStream tracks when user clicks End call", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const stopTrackSpy = rs.fn();
+    const fakeTrack = {
+      stop: stopTrackSpy,
+      addEventListener: rs.fn(),
+      removeEventListener: rs.fn(),
+    };
+    const fakeStream = new MediaStream();
+    fakeStream.getTracks = () => [fakeTrack as unknown as MediaStreamTrack];
+    fakeStream.getVideoTracks = () => [fakeTrack as unknown as MediaStreamTrack];
+
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getDisplayMedia: rs.fn(async () => fakeStream),
+        getUserMedia: undefined,
+      },
+    });
+
+    try {
+      render(
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Screen Share Cleanup Test"
+          onClose={() => undefined}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(FakeWebSocket.instances.length).toBe(1);
+      });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+          "Live",
+        );
+      });
+
+      fireEvent.click(screen.getByTestId("momo-share-screen"));
+      await waitFor(() => {
+        expect(screen.getByTestId("momo-screen-preview")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("workspace-voice-end"));
+      await waitFor(() => {
+        expect(stopTrackSpy).toHaveBeenCalled();
+        expect(screen.queryByTestId("momo-screen-preview")).toBeNull();
+      });
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+    }
   });
 });

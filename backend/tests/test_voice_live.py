@@ -54,6 +54,10 @@ def _clean_env_and_limits(monkeypatch):
     for var in (
         voice_live.GEMINI_LIVE_API_KEY_ENV,
         voice_live.GEMINI_LIVE_ALLOWED_ORGS_ENV,
+        voice_live.GOOGLE_PAGESPEED_API_KEY_ENV,
+        voice_live.GOOGLE_YOUTUBE_API_KEY_ENV,
+        voice_live.GOOGLE_SAFEBROWSING_API_KEY_ENV,
+        voice_live.GOOGLE_CRUX_API_KEY_ENV,
         "BUFFER_API_KEY",
         "BUFFER_DRY_RUN",
         "BUFFER_ALLOWED_CHANNEL_IDS",
@@ -585,3 +589,252 @@ def test_integration_concierge_checklist_and_step_updates():
     ref_by_id = {s["id"]: s for s in refreshed["steps"]}
     assert "2 unpublished draft(s)" in ref_by_id["google_business_profile"]["summary"]
     assert ref_by_id["business_email"]["owner_note"] == "Owner signing into Google Workspace"
+
+
+def test_ws_live_bridge_sends_proactive_setup_non_blocking_tools_and_auto_greeting(seeded_voice_world, monkeypatch):
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_API_KEY_ENV, SYNTHETIC_API_KEY)
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_ALLOWED_ORGS_ENV, ORG_S)
+    _install_fake_ws_auth(monkeypatch)
+
+    fake_ws_default = _FakeGeminiWS([{"serverContent": {"turnComplete": True}}])
+
+    @asynccontextmanager
+    async def fake_connect_default(_api_key: str):
+        yield fake_ws_default
+
+    monkeypatch.setattr(voice_live, "_connect_gemini_live", fake_connect_default)
+    client = TestClient(_app(seeded_voice_world))
+    with client.websocket_connect(LIVE_WS_URL, headers=auth_headers(USER_A, ORG_S)) as ws:
+        while True:
+            try:
+                ws.receive_json()
+            except WebSocketDisconnect:
+                break
+
+    setup_payload = fake_ws_default.sent[0]["setup"]
+    assert setup_payload["proactivity"] == {"proactiveAudio": True, "proactiveVideo": True}
+    assert setup_payload["realtimeInputConfig"]["automaticActivityDetection"]["disabled"] is False
+    decls = setup_payload["tools"][0]["functionDeclarations"]
+    assert len(decls) >= 12
+    assert all(d.get("behavior") == "NON_BLOCKING" for d in decls)
+    # Second outbound message to Gemini must be the automatic spoken opening greeting.
+    assert "clientContent" in fake_ws_default.sent[1]
+    assert fake_ws_default.sent[1]["clientContent"]["turnComplete"] is True
+    greeting_text = fake_ws_default.sent[1]["clientContent"]["turns"][0]["parts"][0]["text"]
+    assert voice_live.CONSENT_LINE in greeting_text
+
+    # Passing ?auto_greet=0 must suppress the automatic greeting turn.
+    fake_ws_quiet = _FakeGeminiWS([{"serverContent": {"turnComplete": True}}])
+
+    @asynccontextmanager
+    async def fake_connect_quiet(_api_key: str):
+        yield fake_ws_quiet
+
+    monkeypatch.setattr(voice_live, "_connect_gemini_live", fake_connect_quiet)
+    with client.websocket_connect(f"{LIVE_WS_URL}?auto_greet=0", headers=auth_headers(USER_A, ORG_S)) as ws:
+        while True:
+            try:
+                ws.receive_json()
+            except WebSocketDisconnect:
+                break
+    assert len(fake_ws_quiet.sent) == 1
+    assert "setup" in fake_ws_quiet.sent[0]
+
+
+def test_google_tools_ssrf_guard_header_auth_and_oauth_allowlist(monkeypatch):
+    import asyncio
+
+    # 1. SSRF & private host rejections
+    for bad_url in (
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data",
+        "https://localhost:8000/secret",
+        "https://internal.local/status",
+        "file:///etc/passwd",
+        "https://user:pass@example.com/",
+        "https://example.com:8443/",
+    ):
+        res = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing(bad_url))
+        assert res["ok"] is False
+
+    for bad_domain in ("127.0.0.1", "localhost", "db.internal", "printer.local", "not_a_domain"):
+        res = asyncio.run(voice_live._check_google_dns_records(bad_domain))
+        assert res["ok"] is False
+
+    # DNS resolving to RFC1918 private IP must also fail closed.
+    monkeypatch.setattr(voice_live, "_resolve_host_public_sync", lambda _host: False)
+    priv_res = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing("https://rebind.example.com/"))
+    assert priv_res["ok"] is False
+
+    # 2. Mocked PageSpeed + Safe Browsing + DNS + YouTube with header-only auth verification.
+    monkeypatch.setattr(voice_live, "_resolve_host_public_sync", lambda _host: True)
+    monkeypatch.setenv(voice_live.GOOGLE_PAGESPEED_API_KEY_ENV, "psi-test-val")
+    monkeypatch.setenv(voice_live.GOOGLE_SAFEBROWSING_API_KEY_ENV, "sb-test-val")
+    monkeypatch.setenv(voice_live.GOOGLE_YOUTUBE_API_KEY_ENV, "yt-test-val")
+
+    seen_requests: list[tuple[str, str, dict[str, str]]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self._payload = payload
+            self.content = json.dumps(payload).encode()
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            seen_requests.append(("GET", str(url), dict(headers or {})))
+            # Never leak API keys in query params or URL
+            assert "test-val" not in str(url)
+            assert "test-val" not in str(params)
+            if "runPagespeed" in url:
+                assert (headers or {}).get("X-Goog-Api-Key") == "psi-test-val"
+                return _FakeResp(
+                    {
+                        "lighthouseResult": {
+                            "categories": {"performance": {"score": 0.99}, "seo": {"score": 0.66}},
+                            "audits": {
+                                "is-crawlable": {"score": 0},
+                                "largest-contentful-paint": {"displayValue": "0.9 s"},
+                                "cumulative-layout-shift": {"displayValue": "0"},
+                            },
+                        }
+                    }
+                )
+            if "youtube/v3/channels" in url:
+                assert (headers or {}).get("X-Goog-Api-Key") == "yt-test-val"
+                return _FakeResp({"items": []})
+            if "dns.google/resolve" in url:
+                rrtype = (params or {}).get("type")
+                name = (params or {}).get("name", "")
+                if rrtype == "MX":
+                    return _FakeResp({"Answer": [{"data": "1 smtp.google.com."}]})
+                if rrtype == "NS":
+                    return _FakeResp({"Answer": [{"data": "ns11.domaincontrol.com."}]})
+                if rrtype == "TXT" and name.startswith("_dmarc."):
+                    return _FakeResp({"Answer": [{"data": '"v=DMARC1; p=quarantine"'}]})
+                if rrtype == "TXT":
+                    return _FakeResp({"Answer": [{"data": '"v=spf1 include:_spf.google.com ~all"'}]})
+                return _FakeResp({"Answer": [{"data": "198.51.100.10"}]})
+            raise AssertionError(f"Unexpected GET {url}")
+
+        async def post(self, url, headers=None, json=None):
+            seen_requests.append(("POST", str(url), dict(headers or {})))
+            assert "test-val" not in str(url)
+            assert (headers or {}).get("X-Goog-Api-Key") == "sb-test-val"
+            return _FakeResp({})
+
+    monkeypatch.setattr(voice_live.httpx, "AsyncClient", _FakeAsyncClient)
+
+    oauth_rows = [
+        {"toolkit": "gmail", "label": "Gmail", "description": "Email", "connected": True, "connectable": False, "reason": None},
+        {"toolkit": "googleads", "label": "Google Ads", "description": "Ads", "connected": False, "connectable": True, "reason": None},
+    ]
+    state = voice_live.WorkspaceVoiceSessionState(
+        workspace_id="org-g",
+        workspace_name="Synthetic Google Workspace",
+        google_oauth_toolkits=oauth_rows,
+    )
+    # Verified Gmail OAuth must automatically reflect connected on business_email step.
+    steps_by_id = {s["id"]: s for s in state.snapshot()["integration_steps"]}
+    assert steps_by_id["business_email"]["status"] == "connected"
+
+    stack = asyncio.run(state.run_tool("get_google_stack_status", {}))
+    assert stack["ok"] is True
+    assert stack["google_oauth_connected_count"] == 1
+    assert stack["google_apis_ready"]["pagespeed"] is True
+
+    audit = asyncio.run(state.run_tool("run_google_pagespeed_audit", {"url": "https://preview.example.com/"}))
+    assert audit["ok"] is True
+    assert audit["scores"]["performance"] == 99
+    assert audit["noindex_detected"] is True
+    assert audit["safe_browsing"]["safe"] is True
+    assert state.snapshot()["google_audit"]["scores"]["performance"] == 99
+
+    dns = asyncio.run(state.run_tool("check_google_workspace_dns", {"domain": "example.com"}))
+    assert dns["ok"] is True
+    assert dns["dns_changed"] is False
+    assert dns["dns_provider"] == "GoDaddy"
+    assert dns["google_workspace_mx"] is True
+    assert dns["spf_present"] is True
+    assert dns["dmarc_present"] is True
+
+    yt = asyncio.run(state.run_tool("check_youtube_channel", {"handle": "@syntheticbrand"}))
+    assert yt["ok"] is True
+    assert yt["found"] is False
+    assert yt["status"] == "not_claimed_yet"
+
+    # Prompt Google connect allowlist check
+    good_connect = asyncio.run(state.run_tool("prompt_google_connect", {"toolkit": "googleads", "reason": "Track ad leads."}))
+    assert good_connect["ok"] is True
+    assert len(state.snapshot()["pending_google_connects"]) == 1
+    bad_connect = asyncio.run(state.run_tool("prompt_google_connect", {"toolkit": "stripe", "reason": "Not allowed."}))
+    assert bad_connect["ok"] is False
+
+
+def test_ssrf_edge_cases_multi_record_and_api_error_scrubbing(monkeypatch):
+    import asyncio
+
+    # Edge IPv4/IPv6/port-0 rejections
+    for bad_ip in ("0.0.0.0", "::", "::ffff:7f00:1", "::ffff:169.254.169.254", "fc00::1", "100.64.0.1"):
+        assert voice_live._is_public_ip(bad_ip) is False
+    for bad_url in ("https://8.8.8.8:0/", "https://[::1]/", "https://[::ffff:169.254.169.254]/"):
+        res = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing(bad_url))
+        assert res["ok"] is False
+
+    # Multi-A-record resolution containing one public IP + one metadata IP must fail closed.
+    monkeypatch.setattr(
+        voice_live.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+            (2, 1, 6, "", ("169.254.169.254", 0)),
+        ],
+    )
+    assert voice_live._resolve_host_public_sync("dual.example.com") is False
+
+    # Upstream 403 error must never leak Google API keys into tool output.
+    monkeypatch.setattr(voice_live, "_resolve_host_public_sync", lambda _h: True)
+    monkeypatch.setenv(voice_live.GOOGLE_PAGESPEED_API_KEY_ENV, "psi-err-val")
+    monkeypatch.setenv(voice_live.GOOGLE_YOUTUBE_API_KEY_ENV, "yt-err-val")
+
+    class _FailingClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def get(self, url, **_kwargs):
+            req = httpx.Request("GET", url)
+            resp = httpx.Response(403, request=req, text="Forbidden psi-err-val")
+            resp.raise_for_status()
+
+        async def post(self, url, **_kwargs):
+            req = httpx.Request("POST", url)
+            resp = httpx.Response(403, request=req, text="Forbidden")
+            resp.raise_for_status()
+
+    monkeypatch.setattr(voice_live.httpx, "AsyncClient", _FailingClient)
+    psi_err = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing("https://example.com/"))
+    assert psi_err["ok"] is False
+    assert "err-val" not in json.dumps(psi_err)
+    yt_err = asyncio.run(voice_live._check_youtube_channel_handle("@example"))
+    assert yt_err["ok"] is False
+    assert "err-val" not in json.dumps(yt_err)
