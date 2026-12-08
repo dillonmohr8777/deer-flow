@@ -332,9 +332,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "EMAIL_FROM_ADDRESS": "global@example.com",
         "EMAIL_DRY_RUN": "false",
     }
-    res_unbound_ws = await EmailPublishAdapter(env_getter=lambda: unbound_email_env).execute(
-        {"id": "e3u", "organization_id": "ws_other", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Body"}}
-    )
+    res_unbound_ws = await EmailPublishAdapter(env_getter=lambda: unbound_email_env).execute({"id": "e3u", "organization_id": "ws_other", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Body"}})
     assert res_unbound_ws.status == "failed"
     assert res_unbound_ws.detail["state"] == "workspace_sender_not_allowed"
 
@@ -349,9 +347,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert res_slack_blocked.detail["state"] == "web_approval_required"
 
     # Domain restriction blocks non-allowlisted domain AND empty allowed_recipient_domains: [] blocks all domains!
-    res_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute(
-        {"id": "e4", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}}
-    )
+    res_blocked = await EmailPublishAdapter(env_getter=lambda: live_email_env).execute({"id": "e4", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "other@blocked.invalid", "payload": {"subject": "Hi", "body": "Hello"}})
     assert res_blocked.status == "failed"
     assert res_blocked.detail["state"] == "recipient_domain_blocked"
 
@@ -360,9 +356,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "EMAIL_WORKSPACE_SENDERS": json.dumps({"ws_alpha": {"from": "team@example.com", "allowed_recipient_domains": []}}),
         "EMAIL_DRY_RUN": "false",
     }
-    res_empty_dom = await EmailPublishAdapter(env_getter=lambda: empty_dom_env).execute(
-        {"id": "e4b", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}}
-    )
+    res_empty_dom = await EmailPublishAdapter(env_getter=lambda: empty_dom_env).execute({"id": "e4b", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}})
     assert res_empty_dom.status == "failed"
     assert res_empty_dom.detail["state"] == "recipient_domain_blocked"
 
@@ -371,9 +365,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "EMAIL_WORKSPACE_SENDERS": json.dumps({"ws_alpha": {"from": "team@example.com", "allowed_recipient_domains": "example.com"}}),
         "EMAIL_DRY_RUN": "false",
     }
-    res_bad_dom = await EmailPublishAdapter(env_getter=lambda: bad_dom_env).execute(
-        {"id": "e4c", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}}
-    )
+    res_bad_dom = await EmailPublishAdapter(env_getter=lambda: bad_dom_env).execute({"id": "e4c", "organization_id": "ws_alpha", "decided_by": "u-owner", "target": "ops@example.com", "payload": {"subject": "Hi", "body": "Hello"}})
     assert res_bad_dom.status == "failed"
     assert res_bad_dom.detail["state"] == "config_error"
 
@@ -421,9 +413,7 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
         "CF_PAGES_DRY_RUN": "false",
         "CF_PAGES_WORKSPACE_PROJECTS": json.dumps({"ws_alpha": [{"project": "demo-hub", "preview_branch": "production"}]}),
     }
-    bad_cf_res = await SitePreviewDeployAdapter(env_getter=lambda: bad_cf_env).execute(
-        {"id": "s2", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Bad binding test</body></html>"}}
-    )
+    bad_cf_res = await SitePreviewDeployAdapter(env_getter=lambda: bad_cf_env).execute({"id": "s2", "organization_id": "ws_alpha", "target": "demo-hub", "payload": {"html": "<html><body>Bad binding test</body></html>"}})
     assert bad_cf_res.status == "failed"
     assert bad_cf_res.detail["state"] == "invalid_preview_branch"
 
@@ -461,26 +451,18 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     # 4. Google Ads draft adapter: enforces PAUSED status, 30-char headlines, budget cap, and workspace binding.
     ads_env = {"GOOGLE_ADS_WORKSPACE_CUSTOMERS": json.dumps({"ws_alpha": ["123-456-7890"]}), "GOOGLE_ADS_MAX_DAILY_BUDGET_USD": "100"}
     ads_adapter = GoogleAdsDraftAdapter(env_getter=lambda: ads_env)
-    bad_enabled = await ads_adapter.execute(
-        {"id": "a1", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"status": "ENABLED", "daily_budget_usd": 50}}
-    )
+    bad_enabled = await ads_adapter.execute({"id": "a1", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"status": "ENABLED", "daily_budget_usd": 50}})
     assert bad_enabled.status == "failed"
-    bad_headline = await ads_adapter.execute(
-        {"id": "a2", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"headlines": ["This headline is definitely way longer than thirty chars"]}}
-    )
+    bad_headline = await ads_adapter.execute({"id": "a2", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"headlines": ["This headline is definitely way longer than thirty chars"]}})
     assert bad_headline.status == "failed"
-    ok_ads = await ads_adapter.execute(
-        {"id": "a3", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"campaign_name": "Philly AI", "daily_budget_usd": 50, "headlines": ["Local AI Marketing"]}}
-    )
+    ok_ads = await ads_adapter.execute({"id": "a3", "organization_id": "ws_alpha", "target": "123-456-7890", "payload": {"campaign_name": "Philly AI", "daily_budget_usd": 50, "headlines": ["Local AI Marketing"]}})
     assert ok_ads.status == "approved"
     assert ok_ads.detail["state"] == "ready_to_send"
     assert ok_ads.detail["policy_validated"] is True
     assert ok_ads.detail["status"] == "PAUSED"
 
     # Legacy descriptive ad_change target preserves manual ready_to_send workflow even when GOOGLE_ADS_WORKSPACE_CUSTOMERS is set.
-    legacy_ads = await ads_adapter.execute(
-        {"id": "a4", "organization_id": "ws_alpha", "target": "Search - Brand Campaign", "payload": {"action": "adjust_bid"}}
-    )
+    legacy_ads = await ads_adapter.execute({"id": "a4", "organization_id": "ws_alpha", "target": "Search - Brand Campaign", "payload": {"action": "adjust_bid"}})
     assert legacy_ads.status == "approved"
     assert legacy_ads.detail["state"] == "ready_to_send"
 
@@ -519,12 +501,15 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
     outputs_seq = iter([png_stub_1, png_stub_2])
     monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(next(outputs_seq)))
 
-    out_dir = tmp_path / "outputs"
-    out_dir.mkdir()
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path / "df-home"))
+    from deerflow.config.paths import get_paths
+
+    out_dir = get_paths().sandbox_outputs_dir("thread-img-1", user_id="s-img")
+    out_dir.mkdir(parents=True, exist_ok=True)
     tok_u = set_current_user(SimpleNamespace(id="u-img", system_role="user"))
     tok_s = set_storage_context(WorkspaceStorageContext(actor_user_id="u-img", storage_user_id="s-img", organization_id="ws_img_1"))
     try:
-        rt = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(out_dir)}})
+        rt = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-img-1"}, state={"thread_data": {"outputs_path": str(out_dir)}})
         first = json.loads(await generate_image.coroutine(runtime=rt, prompt="Modern editorial graphic for GBP post", filename="creative.png"))
         assert first["ok"] is True
         assert first["virtual_path"] == "/mnt/user-data/outputs/creative.png"
@@ -576,12 +561,12 @@ async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(mon
         monkeypatch.setenv("MOMO_IMAGE_QUOTA_PATH", str(tmp_path / "shared-quota.json"))
         monkeypatch.setenv("MOMO_IMAGE_DAILY_LIMIT", "1")
         monkeypatch.setattr("deerflow.tools.builtins.image_gen_tool._generate_png_bytes", lambda **kw: _async_val(png_stub_1))
-        thread_a_out = tmp_path / "thread-a" / "outputs"
-        thread_b_out = tmp_path / "thread-b" / "outputs"
-        thread_a_out.mkdir(parents=True)
-        thread_b_out.mkdir(parents=True)
-        rt_a = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_a_out)}})
-        rt_b = SimpleNamespace(context={"user_id": "u-img"}, state={"thread_data": {"outputs_path": str(thread_b_out)}})
+        thread_a_out = get_paths().sandbox_outputs_dir("thread-a", user_id="s-img")
+        thread_b_out = get_paths().sandbox_outputs_dir("thread-b", user_id="s-img")
+        thread_a_out.mkdir(parents=True, exist_ok=True)
+        thread_b_out.mkdir(parents=True, exist_ok=True)
+        rt_a = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-a"}, state={"thread_data": {"outputs_path": str(thread_a_out)}})
+        rt_b = SimpleNamespace(context={"user_id": "u-img", "thread_id": "thread-b"}, state={"thread_data": {"outputs_path": str(thread_b_out)}})
         res_a = json.loads(await generate_image.coroutine(runtime=rt_a, prompt="Thread A image generation", filename="a.png"))
         assert res_a["ok"] is True
         res_b = json.loads(await generate_image.coroutine(runtime=rt_b, prompt="Thread B image generation", filename="b.png"))

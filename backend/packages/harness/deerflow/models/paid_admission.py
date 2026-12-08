@@ -1,4 +1,4 @@
-"""Fail-closed paid-route admission gate (one $20/month Momo/Jevbox ceiling).
+"""Fail-closed paid-route admission gate (one $100/month Momo/Jevbox ceiling).
 
 Reuses the mechanics of the "Shared admission candidate v3" (append-only fsynced
 journal, reserve-before-call, settle-from-actual, unknown outcome keeps the full
@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import stat
 import threading
 import time
 import uuid
@@ -55,6 +56,9 @@ LOCAL = frozenset({"local"})  # $0 routes: allowed, audited, never reserved
 KNOWN_ROUTES = frozenset(DEFAULT_SUBCAPS) | LOCAL
 DEFAULT_MAX_OUTPUT_TOKENS = 8192
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
+
 
 class AdmissionDenied(RuntimeError):
     def __init__(self, reason: str):
@@ -62,9 +66,76 @@ class AdmissionDenied(RuntimeError):
         self.reason = reason
 
 
-def _holds_unresolved(path: Path) -> str | None:
+def _open_pinned_state_dir(path: Path) -> int:
+    """Walk every ancestor from '/' and validate the admission state directory with O_DIRECTORY | O_NOFOLLOW (Daybreak DB-002/DB-003).
+
+    Rejects symlinked ancestors or leaf directories, non-sticky world-writable ancestors,
+    and leaf directories that are group/world-writable or not owned by the effective UID.
+    """
+    if not path.is_absolute():
+        path = Path(os.path.abspath(path))
+    parts = [p for p in path.parts if p not in {"", "/", "."}]
+    if not parts or any(p == ".." for p in parts):
+        raise AdmissionDenied("state_dir_insecure")
+
+    euid = os.geteuid()
     try:
-        holds = json.loads(path.read_text())["holds"]
+        cur_fd = os.open("/", _DIR_OPEN_FLAGS)
+    except OSError:
+        raise AdmissionDenied("state_dir_insecure") from None
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError:
+                raise AdmissionDenied("state_dir_insecure") from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise AdmissionDenied("state_dir_insecure")
+            is_leaf = idx == len(parts) - 1
+            if is_leaf:
+                if (st.st_mode & 0o077) != 0 or st.st_uid != euid:
+                    raise AdmissionDenied("state_dir_insecure")
+            else:
+                # Ancestors must be owned by the service UID or root, and never group/world-writable
+                # (except root-owned sticky shared directories such as /tmp or /var/tmp).
+                if st.st_uid not in (0, euid):
+                    raise AdmissionDenied("state_dir_insecure")
+                is_trusted_sticky = st.st_uid == 0 and (st.st_mode & stat.S_ISVTX) != 0
+                if (st.st_mode & 0o022) != 0 and not is_trusted_sticky:
+                    raise AdmissionDenied("state_dir_insecure")
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _read_regular_text(dir_fd: int, filename: str) -> str | None:
+    """Read a regular non-symlink file relative to ``dir_fd``; returns None if missing, raises OSError if symlink/special."""
+    try:
+        fd = os.open(filename, os.O_RDONLY | _NOFOLLOW_FLAG, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+            raise OSError(f"Refusing non-regular or group/world-accessible admission file: {filename}")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _holds_unresolved(dir_fd: int) -> str | None:
+    try:
+        raw = _read_regular_text(dir_fd, "holds.json")
+        if raw is None:
+            return "holds_unreadable"
+        holds = json.loads(raw)["holds"]
         if not isinstance(holds, list) or not all(isinstance(h, dict) for h in holds):
             return "holds_unreadable"
     except (OSError, ValueError, KeyError, TypeError):
@@ -75,7 +146,17 @@ def _holds_unresolved(path: Path) -> str | None:
 class AdmissionGate:
     def __init__(self, state_dir: str | Path | None = None, *, clock=time.time):
         self.dir = Path(state_dir or os.environ.get("MOMO_ADMISSION_DIR") or Path.home() / ".momo" / "admission")
-        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.dir.exists():
+            self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Validate immediately at initialization so an insecure existing directory is rejected fail-closed.
+        dir_fd = _open_pinned_state_dir(self.dir)
+        try:
+            lock_fd = os.open("audit.lock", os.O_CREAT | os.O_RDWR | _NOFOLLOW_FLAG, 0o600, dir_fd=dir_fd)
+            os.close(lock_fd)
+        except OSError:
+            raise AdmissionDenied("state_dir_insecure") from None
+        finally:
+            os.close(dir_fd)
         self.audit, self.holds, self.kill_file = self.dir / "audit.jsonl", self.dir / "holds.json", self.dir / "KILL"
         self.clock = clock
         self._tlock = threading.RLock()
@@ -85,22 +166,42 @@ class AdmissionGate:
     def _tx(self):
         # ponytail: whole-file replay under one flock; fine at this call volume, snapshot if audit.jsonl > ~50 MB
         with self._tlock:
-            lock_fd = os.open(self.dir / "audit.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            dir_fd = _open_pinned_state_dir(self.dir)
+            lock_fd = -1
             try:
+                for attempt in range(2):
+                    try:
+                        lock_fd = os.open("audit.lock", os.O_CREAT | os.O_RDWR | _NOFOLLOW_FLAG, 0o600, dir_fd=dir_fd)
+                        break
+                    except FileNotFoundError:
+                        # Retry transient APFS/Darwin ENOENT under concurrent first-time O_CREAT|O_NOFOLLOW.
+                        if attempt == 1:
+                            raise AdmissionDenied("state_dir_insecure") from None
+                    except OSError:
+                        raise AdmissionDenied("state_dir_insecure") from None
+                st_lock = os.fstat(lock_fd)
+                if not stat.S_ISREG(st_lock.st_mode) or (st_lock.st_mode & 0o077) != 0:
+                    raise AdmissionDenied("state_dir_insecure")
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                yield
+                yield dir_fd
             finally:
-                os.close(lock_fd)  # closing releases the flock
+                if lock_fd >= 0:
+                    os.close(lock_fd)  # closing releases the flock
+                os.close(dir_fd)
 
     def _period(self) -> str:
         t = time.gmtime(self.clock())
         return f"{t.tm_year:04d}-{t.tm_mon:02d}"
 
-    def _append(self, row: dict, *, sync: bool = True) -> None:
+    def _append(self, dir_fd: int, row: dict, *, sync: bool = True) -> None:
         row = {"ts": self.clock(), "period": self._period(), **row}
         data = (json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
-        fd = os.open(self.audit, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        fd = -1
         try:
+            fd = os.open("audit.jsonl", os.O_CREAT | os.O_WRONLY | os.O_APPEND | _NOFOLLOW_FLAG, 0o600, dir_fd=dir_fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+                raise AdmissionDenied("audit_write_failed")
             if os.write(fd, data) != len(data):
                 raise AdmissionDenied("audit_write_failed")
             if sync:
@@ -108,14 +209,16 @@ class AdmissionGate:
         except OSError:
             raise AdmissionDenied("audit_write_failed") from None
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
 
-    def _state(self) -> dict:
+    def _state(self, dir_fd: int) -> dict:
         """Replay the log. Held = reserved/unknown (any month); settled counts for the current month only."""
         rids: dict[str, dict] = {}
         keys: set[str] = set()
         try:
-            lines = self.audit.read_text().splitlines() if self.audit.exists() else []
+            raw = _read_regular_text(dir_fd, "audit.jsonl")
+            lines = raw.splitlines() if raw is not None else []
             for line in lines:
                 row = json.loads(line)
                 ev = row.get("ev")
@@ -143,71 +246,80 @@ class AdmissionGate:
                 used[r["route"]] = used.get(r["route"], 0) + r["actual"]
         return {"rids": rids, "keys": keys, "used": used, "total": sum(used.values())}
 
-    def _subcaps(self) -> dict[str, int]:
+    def _subcaps(self, dir_fd: int) -> dict[str, int]:
         caps = dict(DEFAULT_SUBCAPS)
-        reg = self.dir / "registry.json"
-        if reg.exists():
-            try:
-                for route, cap in json.loads(reg.read_text())["subcaps"].items():
+        try:
+            raw = _read_regular_text(dir_fd, "registry.json")
+            if raw is not None:
+                for route, cap in json.loads(raw)["subcaps"].items():
                     if route in caps and route not in FROZEN and type(cap) is int and 0 <= cap <= CEILING_MICRO:
                         caps[route] = cap
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                raise AdmissionDenied("registry_unreadable") from None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise AdmissionDenied("registry_unreadable") from None
         return caps
+
+    def _kill_present(self, dir_fd: int) -> bool:
+        try:
+            os.stat("KILL", dir_fd=dir_fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # fail closed on unreadable/hostile KILL entry
 
     # --- public API --------------------------------------------------------
     def reserve(self, route: str, amount_micro: int, key: str) -> str | None:
         """Admit or raise AdmissionDenied. Returns a reservation id (None for $0 local routes)."""
-        with self._tx():
+        with self._tx() as dir_fd:
             try:
-                return self._admit(route, amount_micro, key)
+                return self._admit(dir_fd, route, amount_micro, key)
             except AdmissionDenied as exc:
-                self._audit_deny(route, exc.reason)
+                self._audit_deny(dir_fd, route, exc.reason)
                 raise
 
-    def _audit_deny(self, route, reason: str) -> None:
+    def _audit_deny(self, dir_fd: int, route, reason: str) -> None:
         try:
-            self._append({"ev": "deny", "route": str(route)[:64], "reason": reason})
+            self._append(dir_fd, {"ev": "deny", "route": str(route)[:64], "reason": reason})
         except AdmissionDenied:
             pass  # still denied; the audit failure is itself a denial
 
     def deny(self, route, reason: str):
         """Audit and raise a denial decided outside the gate (e.g. no usable pricing)."""
-        with self._tx():
-            self._audit_deny(route, reason)
+        with self._tx() as dir_fd:
+            self._audit_deny(dir_fd, route, reason)
         raise AdmissionDenied(reason)
 
-    def _admit(self, route, amount, key) -> str | None:
+    def _admit(self, dir_fd: int, route, amount, key) -> str | None:
         if route not in KNOWN_ROUTES:
             raise AdmissionDenied("unknown_route")
         if route in LOCAL:
-            self._append({"ev": "local", "route": route}, sync=False)
+            self._append(dir_fd, {"ev": "local", "route": route}, sync=False)
             return None
-        if os.environ.get("MOMO_ADMISSION_KILL") == "1" or self.kill_file.exists():
+        if os.environ.get("MOMO_ADMISSION_KILL") == "1" or self._kill_present(dir_fd):
             raise AdmissionDenied("kill_switch")
         if route in FROZEN:
             raise AdmissionDenied("route_frozen")
-        if reason := _holds_unresolved(self.holds):
+        if reason := _holds_unresolved(dir_fd):
             raise AdmissionDenied(reason)
         if type(amount) is not int or amount <= 0 or not isinstance(key, str) or not key or len(key) > 256:
             raise AdmissionDenied("request_invalid")
-        state = self._state()
+        state = self._state(dir_fd)
         if key in state["keys"]:
             raise AdmissionDenied("duplicate_key")
-        if state["used"].get(route, 0) + amount > self._subcaps()[route]:
+        if state["used"].get(route, 0) + amount > self._subcaps(dir_fd)[route]:
             raise AdmissionDenied("route_subcap")
         if state["total"] + amount > CEILING_MICRO:
             raise AdmissionDenied("monthly_ceiling")
         rid = uuid.uuid4().hex
-        self._append({"ev": "reserve", "rid": rid, "route": route, "amount": amount, "key": key})
+        self._append(dir_fd, {"ev": "reserve", "rid": rid, "route": route, "amount": amount, "key": key})
         return rid
 
     def settle(self, rid: str, actual_micro: int) -> bool:
         """Record actual spend. Idempotent: True if newly settled, False if already settled. Allowed under kill/holds."""
         if type(actual_micro) is not int or actual_micro < 0:
             raise AdmissionDenied("actual_invalid")
-        with self._tx():
-            r = self._state()["rids"].get(rid)
+        with self._tx() as dir_fd:
+            r = self._state(dir_fd)["rids"].get(rid)
             if r is None:
                 raise AdmissionDenied("unknown_reservation")
             if r["state"] == "settled":
@@ -215,19 +327,19 @@ class AdmissionGate:
             if r["state"] != "reserved":
                 raise AdmissionDenied("settle_state_conflict")
             # An actual above the reservation is recorded as-is (real money); it can only tighten later admissions.
-            self._append({"ev": "settle", "rid": rid, "route": r["route"], "actual": actual_micro, "reserved": r["amount"]})
+            self._append(dir_fd, {"ev": "settle", "rid": rid, "route": r["route"], "actual": actual_micro, "reserved": r["amount"]})
             return True
 
     def mark_unknown(self, rid: str) -> None:
         """Outcome unknown (error/no usage): keep the full reservation held, never retried automatically."""
-        with self._tx():
-            r = self._state()["rids"].get(rid)
+        with self._tx() as dir_fd:
+            r = self._state(dir_fd)["rids"].get(rid)
             if r and r["state"] == "reserved":
-                self._append({"ev": "unknown", "rid": rid, "route": r["route"]})
+                self._append(dir_fd, {"ev": "unknown", "rid": rid, "route": r["route"]})
 
     def status(self) -> dict:
-        with self._tx():
-            s = self._state()
+        with self._tx() as dir_fd:
+            s = self._state(dir_fd)
         return {"ceiling_micro": CEILING_MICRO, "used_micro": s["total"], "by_route": s["used"]}
 
 

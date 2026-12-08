@@ -163,6 +163,9 @@ class SubagentResult:
     trace_id: str
     status: SubagentStatus
     external_task_id: str | None = field(default=None, kw_only=True)
+    owner_user_id: str | None = field(default_factory=lambda: _context_caller_owner(), kw_only=True)
+    owner_organization_id: str | None = field(default_factory=lambda: _context_caller_org(), kw_only=True)
+    owner_thread_id: str | None = field(default=None, kw_only=True)
     result: str | None = None
     error: str | None = None
     stop_reason: str | None = None
@@ -440,17 +443,22 @@ def _bash_evidence_status(content: str, meta_status: str) -> tuple[str, str | No
 
     Returns ``(status, marker)``: the marker text actually seen (e.g. ``Exit
     Code: 5``), so consumers can report it instead of asserting a failure the
-    harness cannot distinguish from the command's own trailing text. The
-    explicit marker is authoritative: ``deerflow_tool_meta`` reports the
-    generic ToolMessage status, which stays ``success`` for a nonzero exit
-    rendered as ordinary output text.
+    harness cannot distinguish from the command's own trailing text.
+
+    A tool error reported by ``deerflow_tool_meta`` (``meta_status == "error"``)
+    is never promoted back to ``"success"`` by untrusted text in ``content``
+    (Daybreak DB-005). Conversely, a nonzero exit marker still downgrades an
+    otherwise generic ``"success"`` ToolMessage to ``"error"``.
     """
     match = _BASH_EXIT_CODE_MARKER_RE.search(content) or _BASH_EXITED_WITH_CODE_RE.fullmatch(content.strip())
     if match is None:
         return meta_status, None
+    marker = " ".join(match.group(0).split())
+    if meta_status == "error":
+        return "error", marker
     # Signal-killed local subprocesses report signed codes (Exit Code: -9);
     # only an exact zero is a success.
-    return ("success" if int(match.group(1)) == 0 else "error"), " ".join(match.group(0).split())
+    return ("success" if int(match.group(1)) == 0 else "error"), marker
 
 
 def _harvest_shell_persistence(final_state: Any) -> bool | None:
@@ -612,6 +620,17 @@ def _shutdown_isolated_subagent_loop() -> None:
         return
 
     if loop.is_running():
+        if thread is not threading.current_thread():
+            close_future: Future[int] | None = None
+            try:
+                from deerflow.models.factory import aclose_loop_async_httpx_clients
+
+                close_future = asyncio.run_coroutine_threadsafe(aclose_loop_async_httpx_clients(loop), loop)
+                close_future.result(timeout=2)
+            except Exception:
+                if close_future is not None and not close_future.done():
+                    close_future.cancel()
+                logger.debug("Ignoring loop-scoped httpx client teardown error during subagent loop shutdown", exc_info=True)
         loop.call_soon_threadsafe(loop.stop)
 
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -794,6 +813,7 @@ class SubagentExecutor:
         thread_id: str | None = None,
         trace_id: str | None = None,
         user_id: str | None = None,
+        organization_id: str | None = None,
         user_role: str | None = None,
         oauth_provider: str | None = None,
         oauth_id: str | None = None,
@@ -894,6 +914,7 @@ class SubagentExecutor:
         # Generate trace_id if not provided (for top-level calls)
         self.trace_id = trace_id or str(uuid.uuid4())[:8]
         self.user_id = user_id
+        self.organization_id = organization_id if organization_id is not None else _context_caller_org()
         # Guardrail attribution propagated from the parent runtime context.
         self.user_role = user_role
         self.oauth_provider = oauth_provider
@@ -1507,6 +1528,21 @@ class SubagentExecutor:
                 return None
             return _harvest_bash_executions(final_state)
 
+        from deerflow.runtime.user_context import WorkspaceStorageContext, get_storage_context, reset_storage_context, set_storage_context
+
+        storage_token = None
+        current_storage = get_storage_context()
+        desired_uid = (self.user_id or "").strip() or (current_storage.storage_user_id if current_storage is not None else None)
+        desired_org = self.organization_id if self.organization_id is not None else (current_storage.organization_id if current_storage is not None else None)
+        if desired_uid and (current_storage is None or current_storage.storage_user_id != desired_uid or current_storage.organization_id != desired_org):
+            storage_token = set_storage_context(
+                WorkspaceStorageContext(
+                    actor_user_id=(current_storage.actor_user_id if current_storage is not None else desired_uid),
+                    storage_user_id=desired_uid,
+                    organization_id=desired_org,
+                    role=(current_storage.role if current_storage is not None else None),
+                )
+            )
         try:
             if task_info is not None and task_store is not None:
                 await notify_task_start(
@@ -1588,6 +1624,8 @@ class SubagentExecutor:
             # audit). user_id reuses the resolved tracing id; on every
             # authenticated/IM path this equals the parent context value.
             context["user_id"] = self.user_id
+            if self.organization_id is not None:
+                context["organization_id"] = self.organization_id
             context["user_role"] = self.user_role
             context["oauth_provider"] = self.oauth_provider
             context["oauth_id"] = self.oauth_id
@@ -1864,6 +1902,8 @@ class SubagentExecutor:
                 await await_drained(drain_actual_cleanup())
             else:
                 await drain_actual_cleanup()
+            if storage_token is not None:
+                reset_storage_context(storage_token)
 
         return result
 
@@ -1948,9 +1988,17 @@ class SubagentExecutor:
         execution_id = str(uuid.uuid4())
 
         # Create initial pending result
+        cleaned_uid = self.user_id.strip() if isinstance(self.user_id, str) and self.user_id.strip() else None
+        if cleaned_uid and (cleaned_uid != DEFAULT_USER_ID or _is_auth_disabled()):
+            effective_owner: str | None = cleaned_uid
+        else:
+            effective_owner = _context_caller_owner()
         result = SubagentResult(
             task_id=execution_id,
             external_task_id=task_id,
+            owner_user_id=effective_owner,
+            owner_organization_id=self.organization_id,
+            owner_thread_id=self.thread_id,
             trace_id=self.trace_id,
             status=SubagentStatus.PENDING,
         )
@@ -1976,7 +2024,7 @@ class SubagentExecutor:
 
         completion = None
         if isinstance(owned_children, OwnedRunChildren):
-            completion = OwnedChild(cancel=lambda: request_cancel_background_task(execution_id))
+            completion = OwnedChild(cancel=lambda: _cancel_owned_execution(execution_id))
             result._owned_completion = completion
             result._owned_tracker = owned_children
             owned_children.register(completion)
@@ -2046,7 +2094,90 @@ class SubagentExecutor:
 MAX_CONCURRENT_SUBAGENTS = 3
 
 
-def request_cancel_background_task(execution_id: str) -> None:
+def _cancel_owned_execution(execution_id: str) -> None:
+    """Private context-free cancel helper bound directly to an OwnedChild closure."""
+    with _background_tasks_lock:
+        result = _background_tasks.get(execution_id)
+        future = _background_futures.get(execution_id) if result is not None else None
+    if result is not None:
+        result.cancel_event.set()
+        if future is not None:
+            future.cancel()
+        logger.info("Requested owned-child cancellation for background execution %s", execution_id)
+
+
+def _is_auth_disabled() -> bool:
+    from deerflow.runtime.user_context import is_auth_disabled_env
+
+    return is_auth_disabled_env()
+
+
+def _context_caller_owner() -> str | None:
+    """Return the server-bound authenticated user ID from user_context, or None if unbound."""
+    try:
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        ctx_uid = get_effective_user_id()
+    except Exception:
+        return None
+    if isinstance(ctx_uid, str) and ctx_uid.strip():
+        cleaned = ctx_uid.strip()
+        if cleaned != DEFAULT_USER_ID or _is_auth_disabled():
+            return cleaned
+    return DEFAULT_USER_ID if _is_auth_disabled() else None
+
+
+def _context_caller_org() -> str | None:
+    """Return the server-bound active organization ID from user_context, or None if unbound."""
+    try:
+        from deerflow.runtime.user_context import resolve_organization_id
+
+        org_id = resolve_organization_id()
+    except Exception:
+        return None
+    if isinstance(org_id, str) and org_id.strip():
+        return org_id.strip()
+    return None
+
+
+def _owner_matches(result: SubagentResult, *, owner_user_id: str | None = None, owner_thread_id: str | None = None) -> bool:
+    """Strict fail-closed ownership enforcement on background task registry entries.
+
+    Requires a server-bound authenticated user ID and matching active organization ID in
+    ``user_context``; caller-supplied ``owner_user_id`` may only narrow/match that verified
+    identity and can never authorize access without it. Unowned entries are never exposed,
+    and ``DEFAULT_USER_ID`` is permitted only in single-tenant auth-disabled mode.
+    """
+    ctx_uid = _context_caller_owner()
+    if ctx_uid is None:
+        return False
+    if owner_user_id is not None and owner_user_id.strip() != ctx_uid:
+        return False
+
+    entry_uid = result.owner_user_id.strip() if isinstance(result.owner_user_id, str) and result.owner_user_id.strip() else None
+    if entry_uid is None or entry_uid != ctx_uid:
+        return False
+    if entry_uid == DEFAULT_USER_ID and not _is_auth_disabled():
+        return False
+
+    ctx_org = _context_caller_org()
+    entry_org = result.owner_organization_id.strip() if isinstance(result.owner_organization_id, str) and result.owner_organization_id.strip() else None
+    if entry_org != ctx_org:
+        return False
+
+    if owner_thread_id is not None:
+        cleaned_tid = owner_thread_id.strip()
+        if not cleaned_tid or result.owner_thread_id != cleaned_tid:
+            return False
+    return True
+
+
+def request_cancel_background_task(
+    execution_id: str,
+    *,
+    owner_user_id: str | None = None,
+    owner_thread_id: str | None = None,
+) -> None:
     """Signal a running background task to stop.
 
     Sets the cancel_event on the task, which is checked cooperatively
@@ -2056,9 +2187,16 @@ def request_cancel_background_task(execution_id: str) -> None:
 
     Args:
         execution_id: The execution ID returned by execute_async.
+        owner_user_id: Optional authenticated owner user ID; if provided,
+            refuses to cancel entries owned by a different user.
+        owner_thread_id: Optional authenticated thread ID; if provided,
+            refuses to cancel entries owned by a different thread.
     """
     with _background_tasks_lock:
         result = _background_tasks.get(execution_id)
+        if result is not None and not _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id):
+            logger.warning("Refused cross-owner cancel for background execution %s", execution_id)
+            return
         future = _background_futures.get(execution_id) if result is not None else None
     if result is not None:
         result.cancel_event.set()
@@ -2069,30 +2207,49 @@ def request_cancel_background_task(execution_id: str) -> None:
         logger.info("Requested cancellation for background execution %s", execution_id)
 
 
-def get_background_task_result(execution_id: str) -> SubagentResult | None:
+def get_background_task_result(
+    execution_id: str,
+    *,
+    owner_user_id: str | None = None,
+    owner_thread_id: str | None = None,
+) -> SubagentResult | None:
     """Get the result of a background task.
 
     Args:
         execution_id: The execution ID returned by execute_async.
+        owner_user_id: Optional authenticated owner user ID filter.
+        owner_thread_id: Optional authenticated thread ID filter.
 
     Returns:
-        SubagentResult if found, None otherwise.
+        SubagentResult if found and authorized, None otherwise.
     """
     with _background_tasks_lock:
-        return _background_tasks.get(execution_id)
+        result = _background_tasks.get(execution_id)
+        if result is None or not _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id):
+            return None
+        return result
 
 
-def list_background_tasks() -> list[SubagentResult]:
-    """List all background tasks.
+def list_background_tasks(
+    *,
+    owner_user_id: str | None = None,
+    owner_thread_id: str | None = None,
+) -> list[SubagentResult]:
+    """List background tasks, optionally scoped to an authenticated owner/thread.
 
     Returns:
-        List of all SubagentResult instances.
+        List of matching SubagentResult instances.
     """
     with _background_tasks_lock:
-        return list(_background_tasks.values())
+        return [result for result in _background_tasks.values() if _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id)]
 
 
-def cleanup_background_task(execution_id: str) -> None:
+def cleanup_background_task(
+    execution_id: str,
+    *,
+    owner_user_id: str | None = None,
+    owner_thread_id: str | None = None,
+) -> None:
     """Remove a completed task from background tasks.
 
     Should be called by task_tool after it finishes polling and returns the result.
@@ -2103,12 +2260,17 @@ def cleanup_background_task(execution_id: str) -> None:
 
     Args:
         execution_id: The execution ID to remove.
+        owner_user_id: Optional authenticated owner user ID; refuses cross-owner cleanup.
+        owner_thread_id: Optional authenticated thread ID; refuses cross-owner cleanup.
     """
     with _background_tasks_lock:
         result = _background_tasks.get(execution_id)
         if result is None:
             # Nothing to clean up; may have been removed already.
             logger.debug("Requested cleanup for unknown background execution %s", execution_id)
+            return
+        if not _owner_matches(result, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id):
+            logger.warning("Refused cross-owner cleanup for background execution %s", execution_id)
             return
 
         # Only clean up tasks that are in a terminal state to avoid races with
@@ -2125,7 +2287,12 @@ def cleanup_background_task(execution_id: str) -> None:
             )
 
 
-def force_cleanup_background_task(execution_id: str) -> None:
+def force_cleanup_background_task(
+    execution_id: str,
+    *,
+    owner_user_id: str | None = None,
+    owner_thread_id: str | None = None,
+) -> None:
     """Remove a background task entry unconditionally.
 
     Last resort for interrupted unwind paths where the registry entry exists
@@ -2139,8 +2306,14 @@ def force_cleanup_background_task(execution_id: str) -> None:
 
     Args:
         execution_id: The execution ID to remove.
+        owner_user_id: Optional authenticated owner user ID; refuses cross-owner cleanup.
+        owner_thread_id: Optional authenticated thread ID; refuses cross-owner cleanup.
     """
     with _background_tasks_lock:
+        existing = _background_tasks.get(execution_id)
+        if existing is not None and not _owner_matches(existing, owner_user_id=owner_user_id, owner_thread_id=owner_thread_id):
+            logger.warning("Refused cross-owner force-cleanup for background execution %s", execution_id)
+            return
         _background_tasks.pop(execution_id, None)
         _background_futures.pop(execution_id, None)
     logger.warning("Force-cleaned background execution %s after unreadable status", execution_id)
