@@ -386,15 +386,16 @@ async def _fetch_google_oauth_status(
     if user is None or active_org is None or not storage_user_id:
         return _default_google_oauth_rows()
     user_token = set_current_user(user)
-    storage_token = set_storage_context(
-        WorkspaceStorageContext(
-            actor_user_id=str(user.id),
-            organization_id=str(active_org.id),
-            storage_user_id=storage_user_id,
-            role=getattr(active_org, "role", None),
-        )
-    )
+    storage_token = None
     try:
+        storage_token = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=str(user.id),
+                organization_id=str(active_org.id),
+                storage_user_id=storage_user_id,
+                role=getattr(active_org, "role", None),
+            )
+        )
         with composio_browser_origin():
             ext_config = await asyncio.to_thread(ExtensionsConfig.from_file)
             if not ext_config.composio_me.enabled:
@@ -420,7 +421,8 @@ async def _fetch_google_oauth_status(
         logger.debug("Workspace voice Google OAuth status fallback: %s", type(exc).__name__)
         return _default_google_oauth_rows("connect_unavailable")
     finally:
-        reset_storage_context(storage_token)
+        if storage_token is not None:
+            reset_storage_context(storage_token)
         reset_current_user(user_token)
 
 
@@ -429,8 +431,13 @@ def _is_public_ip(ip_str: str) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr.sixtofour is not None and not _is_public_ip(str(addr.sixtofour)):
+            return False
+        elif addr.teredo is not None and any(not _is_public_ip(str(t)) for t in addr.teredo):
+            return False
     return bool(
         addr.is_global
         and not (
@@ -2077,14 +2084,30 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                     }
                 )
 
-            tool_queue: asyncio.Queue[list[dict[str, Any]] | None] = asyncio.Queue(maxsize=32)
+            tool_queue: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue(maxsize=32)
+            tools_eof = asyncio.Event()
 
             async def tool_worker() -> None:
                 try:
                     while True:
-                        calls = await tool_queue.get()
-                        if calls is None:
+                        if tools_eof.is_set() and tool_queue.empty():
                             return
+                        get_task = asyncio.create_task(tool_queue.get())
+                        eof_task = asyncio.create_task(tools_eof.wait())
+                        done_q, pending_q = await asyncio.wait(
+                            {get_task, eof_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for pt in pending_q:
+                            pt.cancel()
+                        with contextlib.suppress(Exception):
+                            await asyncio.gather(*pending_q, return_exceptions=True)
+                        if get_task not in done_q or get_task.cancelled():
+                            if tool_queue.empty():
+                                return
+                            calls = tool_queue.get_nowait()
+                        else:
+                            calls = get_task.result()
                         responses = []
                         for fc in calls:
                             call_id = fc.get("id")
@@ -2198,10 +2221,9 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 except websockets.ConnectionClosed:
                     pass
                 finally:
-                    with contextlib.suppress(asyncio.QueueFull):
-                        tool_queue.put_nowait(None)
+                    tools_eof.set()
                     with contextlib.suppress(Exception):
-                        await asyncio.wait_for(t_tools, timeout=5.0)
+                        await asyncio.wait_for(t_tools, timeout=10.0)
 
             t1 = asyncio.create_task(browser_to_gemini())
             t2 = asyncio.create_task(gemini_to_browser())

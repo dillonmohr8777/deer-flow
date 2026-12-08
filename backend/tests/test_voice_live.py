@@ -783,3 +783,58 @@ def test_google_tools_ssrf_guard_header_auth_and_oauth_allowlist(monkeypatch):
     assert len(state.snapshot()["pending_google_connects"]) == 1
     bad_connect = asyncio.run(state.run_tool("prompt_google_connect", {"toolkit": "stripe", "reason": "Not allowed."}))
     assert bad_connect["ok"] is False
+
+
+def test_ssrf_edge_cases_multi_record_and_api_error_scrubbing(monkeypatch):
+    import asyncio
+
+    # Edge IPv4/IPv6/port-0 rejections
+    for bad_ip in ("0.0.0.0", "::", "::ffff:7f00:1", "::ffff:169.254.169.254", "fc00::1", "100.64.0.1"):
+        assert voice_live._is_public_ip(bad_ip) is False
+    for bad_url in ("https://8.8.8.8:0/", "https://[::1]/", "https://[::ffff:169.254.169.254]/"):
+        res = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing(bad_url))
+        assert res["ok"] is False
+
+    # Multi-A-record resolution containing one public IP + one metadata IP must fail closed.
+    monkeypatch.setattr(
+        voice_live.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+            (2, 1, 6, "", ("169.254.169.254", 0)),
+        ],
+    )
+    assert voice_live._resolve_host_public_sync("dual.example.com") is False
+
+    # Upstream 403 error must never leak Google API keys into tool output.
+    monkeypatch.setattr(voice_live, "_resolve_host_public_sync", lambda _h: True)
+    monkeypatch.setenv(voice_live.GOOGLE_PAGESPEED_API_KEY_ENV, "synthetic-leak-guard-psi-key")
+    monkeypatch.setenv(voice_live.GOOGLE_YOUTUBE_API_KEY_ENV, "synthetic-leak-guard-yt-key")
+
+    class _FailingClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def get(self, url, **_kwargs):
+            req = httpx.Request("GET", url)
+            resp = httpx.Response(403, request=req, text="Forbidden synthetic-leak-guard-psi-key")
+            resp.raise_for_status()
+
+        async def post(self, url, **_kwargs):
+            req = httpx.Request("POST", url)
+            resp = httpx.Response(403, request=req, text="Forbidden")
+            resp.raise_for_status()
+
+    monkeypatch.setattr(voice_live.httpx, "AsyncClient", _FailingClient)
+    psi_err = asyncio.run(voice_live._run_google_pagespeed_and_safebrowsing("https://example.com/"))
+    assert psi_err["ok"] is False
+    assert "synthetic-leak-guard" not in json.dumps(psi_err)
+    yt_err = asyncio.run(voice_live._check_youtube_channel_handle("@example"))
+    assert yt_err["ok"] is False
+    assert "synthetic-leak-guard" not in json.dumps(yt_err)

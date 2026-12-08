@@ -14,6 +14,7 @@ export type MomoVideoStageProps = {
   getAudioTime?: () => number | null;
   muted: boolean;
   live?: boolean;
+  visionResetKey?: number;
   audioBlocked?: boolean;
   onUnlockAudio?: () => void;
   onVideoFrame?: (base64Jpeg: string) => void;
@@ -29,8 +30,8 @@ const VISION_MAX_WIDTH = 768;
 /**
  * Live Video & Voice Agent stage rendered inside MomoBot Max workspace chat.
  *
- * Features Maya — an always-on, living, breathing human Account Manager with
- * zero-lag MuseTalk-1.5 lip sync — plus optional live camera or screen sharing
+ * Features Maya (an always-on, living, breathing human Account Manager with
+ * zero-lag MuseTalk-1.5 lip sync) plus optional live camera or screen sharing
  * (1 FPS JPEG vision frames streamed to Gemini 4 Live Proactive Video while
  * active, never recorded).
  */
@@ -42,6 +43,7 @@ export function MomoVideoStage({
   getAudioTime,
   muted,
   live = false,
+  visionResetKey = 0,
   audioBlocked = false,
   onUnlockAudio,
   onVideoFrame,
@@ -55,6 +57,7 @@ export function MomoVideoStage({
   );
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const trackCleanupRef = useRef<(() => void) | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const mountedRef = useRef(true);
   const pendingRef = useRef(false);
@@ -64,10 +67,13 @@ export function MomoVideoStage({
 
   const stopVision = useCallback(() => {
     genRef.current += 1;
+    if (trackCleanupRef.current) {
+      trackCleanupRef.current();
+      trackCleanupRef.current = null;
+    }
     const active = streamRef.current;
     if (active) {
       active.getTracks().forEach((track) => {
-        track.onended = null;
         track.stop();
       });
       streamRef.current = null;
@@ -90,6 +96,16 @@ export function MomoVideoStage({
       stopVision();
     };
   }, [stopVision]);
+
+  // Immediately stop active camera or screen share whenever End call or consent withdrawal fires.
+  useEffect(() => {
+    if (visionResetKey > 0) {
+      stopVision();
+      setMediaStatus(
+        "Camera and screen share stopped when the live session ended.",
+      );
+    }
+  }, [visionResetKey, stopVision]);
 
   useEffect(() => {
     if (visionSource !== "none" && videoRef.current && streamRef.current) {
@@ -174,7 +190,7 @@ export function MomoVideoStage({
       }
       const primaryTrack = stream.getVideoTracks()[0];
       if (primaryTrack) {
-        primaryTrack.onended = () => {
+        const onTrackEnded = () => {
           if (streamRef.current === stream) {
             stopVision();
             if (mountedRef.current) {
@@ -186,6 +202,9 @@ export function MomoVideoStage({
             }
           }
         };
+        primaryTrack.addEventListener("ended", onTrackEnded);
+        trackCleanupRef.current = () =>
+          primaryTrack.removeEventListener("ended", onTrackEnded);
       }
       streamRef.current = stream;
       setVisionSource(kind);

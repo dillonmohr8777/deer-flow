@@ -593,4 +593,165 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
       window.open = originalOpen;
     }
   });
+
+  it("buffers 60+ chunks across suspended AudioContext + turn_complete and drains all on unlock without drops", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const originalAudioContext = window.AudioContext;
+    let startedSources = 0;
+
+    class SuspendedFakeAudioContext {
+      state: AudioContextState = "suspended";
+      currentTime = 0;
+      destination = {};
+      private allowResume = false;
+
+      unlockNow() {
+        this.allowResume = true;
+      }
+
+      async resume() {
+        if (this.allowResume) {
+          this.state = "running";
+        }
+      }
+
+      async close() {
+        this.state = "closed";
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          frequencyBinCount: 128,
+          connect: () => undefined,
+          getByteTimeDomainData: () => undefined,
+        };
+      }
+
+      createBuffer(_ch: number, len: number, sr: number) {
+        const data = new Float32Array(len);
+        return {
+          duration: len / sr,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          start: () => {
+            startedSources += 1;
+          },
+          stop: () => undefined,
+        };
+      }
+    }
+
+    let createdCtx: SuspendedFakeAudioContext | null = null;
+    (window as unknown as { AudioContext: unknown }).AudioContext = function () {
+      createdCtx = new SuspendedFakeAudioContext();
+      return createdCtx;
+    };
+
+    try {
+      render(
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Autoplay Shield Test"
+          onClose={() => undefined}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(FakeWebSocket.instances.length).toBe(1);
+      });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+      // Push 60 PCM chunks (more than old 48-chunk cap!) + turn_complete while AudioContext is still suspended.
+      const pcmChunk = btoa("\x00\x01\x00\x01\x00\x01\x00\x01");
+      for (let i = 0; i < 60; i++) {
+        ws.emitJson({ type: "audio", data: pcmChunk });
+      }
+      ws.emitJson({ type: "turn_complete" });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("momo-unlock-audio")).toBeTruthy();
+      });
+      expect(startedSources).toBe(0);
+
+      // Simulate user tap unlocking browser audio -> all 60 buffered chunks must play!
+      (createdCtx as SuspendedFakeAudioContext | null)?.unlockNow();
+      fireEvent.click(screen.getByTestId("momo-unlock-audio"));
+
+      await waitFor(() => {
+        expect(startedSources).toBe(60);
+      });
+      expect(screen.queryByTestId("momo-unlock-audio")).toBeNull();
+    } finally {
+      window.AudioContext = originalAudioContext;
+    }
+  });
+
+  it("immediately stops active screen-share MediaStream tracks when user clicks End call", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const stopTrackSpy = rs.fn();
+    const fakeTrack = {
+      stop: stopTrackSpy,
+      addEventListener: rs.fn(),
+      removeEventListener: rs.fn(),
+    };
+    const fakeStream = new MediaStream();
+    fakeStream.getTracks = () => [fakeTrack as unknown as MediaStreamTrack];
+    fakeStream.getVideoTracks = () => [fakeTrack as unknown as MediaStreamTrack];
+
+    const origMediaDevices = navigator.mediaDevices;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getDisplayMedia: rs.fn(async () => fakeStream),
+        getUserMedia: undefined,
+      },
+    });
+
+    try {
+      render(
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Screen Share Cleanup Test"
+          onClose={() => undefined}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(FakeWebSocket.instances.length).toBe(1);
+      });
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitJson({ type: "ready", consent: "Hi, I'm Maya." });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+          "Live",
+        );
+      });
+
+      fireEvent.click(screen.getByTestId("momo-share-screen"));
+      await waitFor(() => {
+        expect(screen.getByTestId("momo-screen-preview")).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByTestId("workspace-voice-end"));
+      await waitFor(() => {
+        expect(stopTrackSpy).toHaveBeenCalled();
+        expect(screen.queryByTestId("momo-screen-preview")).toBeNull();
+      });
+    } finally {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: origMediaDevices,
+      });
+    }
+  });
 });

@@ -265,7 +265,7 @@ const DEFAULT_GOOGLE_TOOLKITS: readonly WorkspaceVoiceGoogleToolkit[] = [
 const GOOGLE_TOOLKIT_META = new Map(
   DEFAULT_GOOGLE_TOOLKITS.map((item) => [item.toolkit, item]),
 );
-const MAX_BUFFERED_AUDIO_CHUNKS = 48;
+const MAX_BUFFERED_AUDIO_BYTES = 2_400_000;
 
 function buildDefaultClientSteps(
   accountIntro?: WorkspaceVoiceAccountIntro,
@@ -625,6 +625,7 @@ export function WorkspaceVoiceDrawer({
     url: string;
   } | null>(null);
   const [refreshingGoogle, setRefreshingGoogle] = useState(false);
+  const [visionResetKey, setVisionResetKey] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const mutedRef = useRef(false);
@@ -637,6 +638,8 @@ export function WorkspaceVoiceDrawer({
   const pendingInputRef = useRef("");
   const pendingOutputRef = useRef("");
   const pendingAudioChunksRef = useRef<string[]>([]);
+  const pendingAudioBytesRef = useRef(0);
+  const pendingTurnCompleteRef = useRef(false);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micNodeRef = useRef<ScriptProcessorNode | null>(null);
@@ -673,6 +676,8 @@ export function WorkspaceVoiceDrawer({
 
   const stopPlaybackNodes = useCallback(() => {
     pendingAudioChunksRef.current = [];
+    pendingAudioBytesRef.current = 0;
+    pendingTurnCompleteRef.current = false;
     for (const src of activeSourcesRef.current) {
       try {
         src.stop();
@@ -747,6 +752,7 @@ export function WorkspaceVoiceDrawer({
     window.addEventListener("pagehide", onPageHide);
     return () => {
       mountedRef.current = false;
+      autoStartedForOpenRef.current = false;
       window.removeEventListener("pagehide", onPageHide);
       stopAudioAndSocket();
     };
@@ -761,9 +767,11 @@ export function WorkspaceVoiceDrawer({
 
   const applyConsentWithdrawal = useCallback(() => {
     consentDeclinedRef.current = true;
+    userStoppedRef.current = true;
     queuedPromptRef.current = null;
     stopAudioAndSocket();
     if (mountedRef.current) {
+      setVisionResetKey((k) => k + 1);
       setEntries([]);
       setState((prev) => ({
         ...prev,
@@ -924,14 +932,20 @@ export function WorkspaceVoiceDrawer({
     (ctx: AudioContext) => {
       if (ctx.state !== "running") return;
       const queued = pendingAudioChunksRef.current;
-      if (queued.length === 0) return;
-      pendingAudioChunksRef.current = [];
-      nextPlayTimeRef.current = Math.max(
-        ctx.currentTime + 0.01,
-        nextPlayTimeRef.current,
-      );
-      for (const chunk of queued) {
-        playDecodedPcm24kAudio(ctx, chunk);
+      if (queued.length > 0) {
+        pendingAudioChunksRef.current = [];
+        pendingAudioBytesRef.current = 0;
+        nextPlayTimeRef.current = Math.max(
+          ctx.currentTime + 0.01,
+          nextPlayTimeRef.current,
+        );
+        for (const chunk of queued) {
+          playDecodedPcm24kAudio(ctx, chunk);
+        }
+      }
+      if (pendingTurnCompleteRef.current) {
+        pendingTurnCompleteRef.current = false;
+        lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
       }
       if (mountedRef.current) {
         setAudioBlocked(false);
@@ -969,9 +983,10 @@ export function WorkspaceVoiceDrawer({
       if (!ctx) return;
 
       if (ctx.state === "suspended") {
-        // Buffer opening greeting chunks cleanly so nothing is lost while browser unlocks audio.
-        if (pendingAudioChunksRef.current.length < MAX_BUFFERED_AUDIO_CHUNKS) {
+        // Buffer opening greeting chunks cleanly (bounded by byte budget) so nothing is lost while browser unlocks audio.
+        if (pendingAudioBytesRef.current + b64.length <= MAX_BUFFERED_AUDIO_BYTES) {
           pendingAudioChunksRef.current.push(b64);
+          pendingAudioBytesRef.current += b64.length;
         }
         void ctx
           .resume()
@@ -1279,7 +1294,14 @@ export function WorkspaceVoiceDrawer({
             flushPendingTranscript("momo");
           }
         } else if (kind === "turn_complete") {
-          lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
+          if (
+            pendingAudioChunksRef.current.length > 0 ||
+            playCtxRef.current?.state === "suspended"
+          ) {
+            pendingTurnCompleteRef.current = true;
+          } else {
+            lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
+          }
           flushPendingTranscript("person");
           flushPendingTranscript("momo");
         } else if (kind === "tool_event" && typeof msg.name === "string") {
@@ -1359,6 +1381,7 @@ export function WorkspaceVoiceDrawer({
     flushPendingTranscript("person");
     flushPendingTranscript("momo");
     stopAudioAndSocket();
+    setVisionResetKey((k) => k + 1);
     setPhase("idle");
   }, [flushPendingTranscript, stopAudioAndSocket]);
 
@@ -1796,6 +1819,7 @@ export function WorkspaceVoiceDrawer({
           getAudioTime={getAudioTime}
           muted={muted}
           live={phase === "live"}
+          visionResetKey={visionResetKey}
           audioBlocked={audioBlocked}
           onUnlockAudio={unlockAudio}
           onVideoFrame={handleVideoFrame}
