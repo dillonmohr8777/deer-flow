@@ -1,0 +1,207 @@
+import { afterEach, describe, expect, it, rs } from "@rstest/core";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+
+import {
+  buildWorkspaceVoiceChatBrief,
+  WorkspaceVoiceDrawer,
+  WorkspaceVoiceTrigger,
+} from "@/components/workspace/voice/workspace-voice-agent";
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+
+  url: string;
+  readyState = FakeWebSocket.OPEN;
+  sent: string[] = [];
+  closed = false;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+  }
+
+  send(data: string) {
+    this.sent.push(data);
+  }
+
+  close() {
+    this.closed = true;
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.(new Event("close") as CloseEvent);
+  }
+
+  emitJson(payload: unknown) {
+    this.onmessage?.(
+      new MessageEvent("message", { data: JSON.stringify(payload) }),
+    );
+  }
+}
+
+const originalWebSocket = globalThis.WebSocket;
+
+afterEach(() => {
+  cleanup();
+  FakeWebSocket.instances = [];
+  globalThis.WebSocket = originalWebSocket;
+});
+
+describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
+  it("renders trigger and streams live workspace state, transcript, and brief into chat", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const onSendToChat = rs.fn();
+    const onToggle = rs.fn();
+
+    render(
+      <div>
+        <WorkspaceVoiceTrigger open={true} live={false} onToggle={onToggle} />
+        <WorkspaceVoiceDrawer
+          open={true}
+          workspaceName="Synthetic Sandbox"
+          onClose={() => undefined}
+          onSendToChat={onSendToChat}
+        />
+      </div>,
+    );
+
+    expect(screen.getByTestId("workspace-voice-trigger")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("workspace-voice-start"));
+
+    expect(FakeWebSocket.instances.length).toBe(1);
+    const ws = FakeWebSocket.instances[0]!;
+    expect(ws.url).toContain("/api/workspace-voice/live");
+
+    ws.emitJson({
+      type: "state_update",
+      state: {
+        workspace_id: "org-1",
+        workspace_name: "Synthetic Sandbox",
+        projects: [
+          {
+            id: "p1",
+            name: "Launch Hub",
+            document_count: 2,
+            documents: [{ id: "d1", name: "brand-kit.md" }],
+          },
+        ],
+        approvals: [],
+        buffer_connected: true,
+        buffer_drafts: [
+          {
+            id: "draft-1",
+            status: "draft",
+            text: "Local spotlight draft",
+            created_at: "2026-12-08",
+          },
+        ],
+        answers: [
+          {
+            question: "Primary service vertical?",
+            answer: "Home service contractors",
+            recorded_at: "08:30:00 UTC",
+          },
+        ],
+        weekly_preview: null,
+        handoffs: [],
+      },
+    });
+    ws.emitJson({
+      type: "ready",
+      voice: "Puck",
+      workspace_id: "org-1",
+      workspace_name: "Synthetic Sandbox",
+      consent: "Hi, I'm Momo, an AI assistant.",
+    });
+    ws.emitJson({
+      type: "output_transcript",
+      text: "Your Buffer GBP draft is ready for approval.",
+    });
+    ws.emitJson({ type: "turn_complete" });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Live",
+      );
+    });
+    expect(
+      screen.getAllByText(/Your Buffer GBP draft is ready for approval/).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByTestId("workspace-voice-send-to-chat"));
+    expect(onSendToChat).toHaveBeenCalledTimes(1);
+    const brief = onSendToChat.mock.calls[0]?.[0] as string;
+    expect(brief).toContain("Synthetic Sandbox");
+    expect(brief).toContain("Home service contractors");
+    expect(brief).toContain("Buffer GBP drafts staged (unpublished): 1");
+  });
+
+  it("immediately withdraws consent, closes socket, and clears state on refusal", async () => {
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        workspaceName="Synthetic Sandbox"
+        onClose={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("workspace-voice-start"));
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitJson({ type: "ready", consent: "Hi, I'm Momo." });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Live",
+      );
+    });
+
+    const input = screen.getByTestId("workspace-voice-text-input");
+    fireEvent.change(input, { target: { value: "I do not consent" } });
+    fireEvent.click(screen.getByTestId("workspace-voice-text-send"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workspace-voice-phase").textContent).toBe(
+        "Consent withdrawn",
+      );
+    });
+    expect(ws.closed).toBe(true);
+    expect(ws.sent).toEqual([]);
+  });
+
+  it("formats a plain-English workspace chat brief without em dashes", () => {
+    const brief = buildWorkspaceVoiceChatBrief(
+      "Synthetic Workspace",
+      {
+        workspace_id: "org-1",
+        workspace_name: "Synthetic Workspace",
+        projects: [],
+        approvals: [],
+        buffer_connected: true,
+        buffer_drafts: [],
+        answers: [
+          {
+            question: "Target counties?",
+            answer: "Philadelphia and Main Line",
+            recorded_at: "08:31:00 UTC",
+          },
+        ],
+        weekly_preview: null,
+        handoffs: [],
+      },
+      [],
+    );
+    expect(brief).toContain("Philadelphia and Main Line");
+    expect(brief).not.toContain("\u2014");
+  });
+});

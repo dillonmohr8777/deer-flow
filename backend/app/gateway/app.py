@@ -1439,9 +1439,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Momo Board API (client posts/tickets/concerns/DMs) is mounted at /api/board
     app.include_router(board.router)
     # Talk to Momo voice join tokens at /api/voice (404 unless voice.enabled)
-    from app.gateway.routers import voice
+    from app.gateway.routers import voice, voice_live
 
     app.include_router(voice.router)
+    app.include_router(voice_live.router)
 
     # Approvals inbox (agent-proposed outbound actions) is mounted at /api/approvals
     app.include_router(approvals.router)
