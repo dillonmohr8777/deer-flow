@@ -172,15 +172,35 @@ def test_tour_sheet_fails_closed_on_contacts_blanks_and_other_workspaces(tmp_pat
         row = post(
             client,
             "/referrals",
-            referral_data(location="123 Private Lane, Brandon", timing="Call 813-555-0199 first", mobility="ask daughter at d@example.test"),
+            referral_data(
+                name="Secret Caller",
+                location="Oak Street, Apt 4B, Brandon, FL",
+                timing="Call 813-555-0199 first",
+                mobility="ask daughter at d@example.test",
+            ),
         ).json()
         route = f"/api/vhin/referrals/{row['id']}/tour-sheet"
         page = client.get(route)
         assert page.status_code == 200
-        assert "Brandon" in page.text and "Placement desk" in page.text and page.text.count("To confirm") >= 9
-        assert all(value not in page.text for value in ("Private Lane", "813-555-0199", "d@example.test"))
-        _, text = pdf_text(client.get(route + ".pdf").content)
-        assert "Age to confirm" in text and all(value not in text for value in ("Private Lane", "813-555-0199", "d@example.test"))
+        assert "Brandon, FL" in page.text and "Placement desk" in page.text and page.text.count("To confirm") >= 9
+        # Caller-only records (no resident_name) never expose the family caller's name or initials, nor non-numeric streets.
+        assert all(value not in page.text for value in ("Secret", "Caller", "S.C.", "Oak Street", "Apt 4B", "813-555-0199", "d@example.test"))
+        named_caller = client.get(route + "?name=first")
+        assert all(value not in named_caller.text for value in ("Secret", "Caller", "S.C."))
+        pdf_resp = client.get(route + ".pdf")
+        assert pdf_resp.headers["content-disposition"] == 'inline; filename="tour-sheet-resident.pdf"'
+        _, text = pdf_text(pdf_resp.content)
+        leaked = ("Secret", "Caller", "S.C.", "Oak Street", "Apt 4B", "813-555-0199", "d@example.test")
+        assert "Age to confirm" in text and all(value not in text for value in leaked)
+        po_data = referral_data(
+            source_ref="synthetic:pobox",
+            email="po@example.test",
+            phone="+1 (813) 555-0188",
+            location="P.O. Box 42, Main Ave",
+        )
+        po_row = post(client, "/referrals", po_data).json()
+        po_page = client.get(f"/api/vhin/referrals/{po_row['id']}/tour-sheet")
+        assert "Box 42" not in po_page.text and "Main Ave" not in po_page.text
         assert client.get("/api/vhin/referrals/missing/tour-sheet").status_code == 404
         assert client.get("/api/vhin/referrals/missing/tour-sheet.pdf").status_code == 404
     for config, expected in (({"organization_id": "unrelated"}, 403), ({"user_id": "unlisted"}, 403), ({"principal": False}, 401)):
@@ -215,6 +235,10 @@ def test_all_active_residents_print_one_page_each_and_a_tour_adds_its_time(desk)
         "/tours",
         {"referral_id": rows[0]["id"], "community_id": home["id"], "start_at": start.isoformat(), "end_at": (start + timedelta(hours=1)).isoformat()},
     ).json()
+    preview = desk.get(f"/api/vhin/referrals/{rows[0]['id']}/tour-sheet?tour_id={tour['id']}")
+    assert preview.status_code == 200
+    assert f"tour-sheet.pdf?name=initials&amp;tour_id={tour['id']}" in preview.text
+    assert f"tour-sheet?name=first&amp;tour_id={tour['id']}" in preview.text
     _, with_tour = pdf_text(desk.get(f"/api/vhin/referrals/{rows[0]['id']}/tour-sheet.pdf?tour_id={tour['id']}").content)
     assert "Synthetic Oaks" in with_tour and "TOUR TIME" in with_tour and "4:00 PM ET" in with_tour
     assert desk.get(f"/api/vhin/referrals/{rows[1]['id']}/tour-sheet.pdf?tour_id={tour['id']}").status_code == 404
@@ -263,3 +287,55 @@ def test_a_couple_shares_one_family_contact_and_a_closed_search_leaves_the_activ
     assert desk.get(f"{path}/tour-sheet.pdf").status_code == 200  # a single sheet is still available
     reopened = desk.patch(path, json={"expected_version": version + 1, "closed_reason": None}, headers={"Idempotency-Key": str(uuid4())})
     assert reopened.status_code == 200 and desk.get("/api/vhin/state").json()["roster"]["active_count"] == 2
+    # Stopping one member of a couple who share a phone/email suppresses BOTH from the active roster and batch exports.
+    assert post(desk, f"/referrals/{father['id']}/contact-events", {"event": "stop"}).status_code == 200
+    stopped_roster = desk.get("/api/vhin/state").json()["roster"]
+    assert stopped_roster["active_count"] == 0
+    assert all(card["active"] is False and card["contact_status"] == "stopped" for card in stopped_roster["residents"])
+    assert desk.get("/api/vhin/tour-sheets.pdf").status_code == 404
+    assert "No active residents yet" in desk.get("/api/vhin/tour-sheets").text
+
+
+def test_pre_upgrade_referral_retry_matches_legacy_digest(tmp_path, clock):
+    import hashlib
+
+    from vhin_placement.store import encode
+
+    app, service = build_test_app(tmp_path, service_config=BRAND)
+    legacy_payload = {
+        "name": "Legacy Caller",
+        "phone": "+1 (813) 555-0190",
+        "email": "legacy@example.test",
+        "responsible_contact": "Adult Child",
+        "location": "Valrico, FL",
+        "budget_cents": 500000,
+        "care_needs": "Assisted living",
+        "timing": "30 days",
+        "source_ref": "legacy-form:1",
+        "contact_preference": "email",
+        "attention": "routine",
+    }
+    idem_key = "legacy-retry-key-1"
+    store = service.store_for("owner")
+    existing_ref = {**legacy_payload, "id": "legacy-ref-1", "status": "New", "contact_status": "active", "version": 1, "created_at": BASE.isoformat()}
+    legacy_source_digest = hashlib.sha256(encode(legacy_payload).encode()).hexdigest()
+    legacy_retry_digest = hashlib.sha256(encode(["referral.create", legacy_payload]).encode()).hexdigest()
+    with store.transaction() as conn:
+        conn.execute("INSERT INTO records VALUES ('referral', ?, ?)", (existing_ref["id"], encode(existing_ref)))
+        conn.execute(
+            "INSERT INTO records VALUES ('source', ?, ?)",
+            (legacy_payload["source_ref"], encode({"id": legacy_payload["source_ref"], "digest": legacy_source_digest, "referral_id": existing_ref["id"]})),
+        )
+        conn.execute("INSERT INTO retries VALUES (?, ?, ?)", (encode(["owner", idem_key]), legacy_retry_digest, encode(existing_ref)))
+    with TestClient(app) as client:
+        # Exact retry with same Idempotency-Key succeeds (no false 409).
+        r1 = post(client, "/referrals", legacy_payload, key=idem_key)
+        assert r1.status_code == 201 and r1.json()["id"] == "legacy-ref-1"
+        # Exact retry with new Idempotency-Key hits source_ref dedupe and still succeeds (no false 409).
+        r2 = post(client, "/referrals", legacy_payload, key="fresh-key-2")
+        assert r2.status_code == 201 and r2.json()["id"] == "legacy-ref-1"
+        # Genuinely modified retry still fails with 409.
+        r3 = post(client, "/referrals", {**legacy_payload, "location": "Tampa, FL"}, key=idem_key)
+        assert r3.status_code == 409
+        r4 = post(client, "/referrals", {**legacy_payload, "resident_name": "Added Name"}, key="fresh-key-3")
+        assert r4.status_code == 409

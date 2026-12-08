@@ -21,7 +21,11 @@ SHEET = Template((TEMPLATES / "tour-sheet-page.html").read_text(encoding="utf-8"
 UNKNOWN = "To confirm"
 DEFAULT_FOCUS = "Confirm any outstanding care details with the placement advisor before the tour."
 CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|(?:\+?\d[\s().-]*){7,}")
-STREET = re.compile(r"^\s*\d+\s+\S+")
+STREET_SEGMENT = re.compile(
+    r"(?i)(?:^\s*\d+\s+\S+|#\s*\d+\b|\bp\.?\s*o\.?\s*box\b|\bbox\s+\d+\b|"
+    r"\b(?:street|st|avenue|ave|road|rd|drive|dr|lane|ln|boulevard|blvd|court|ct|circle|cir|"
+    r"way|place|pl|terrace|ter|parkway|pkwy|highway|hwy|trail|trl|apt|apartment|suite|ste|unit|building|bldg|lot|floor)\b\.?)"
+)
 WIDE = ' style="grid-column: 1 / -1;"'
 
 
@@ -32,11 +36,22 @@ def shareable(value):
 
 
 def shareable_area(value):
-    """City or region only: a street address is cut back to what follows its last comma."""
+    """City or region only: street, unit, and PO-box segments are dropped even without a leading number."""
     text = " ".join(str(value or "").split())
-    if STREET.match(text):
-        text = text.rsplit(",", 1)[1].strip() if "," in text else ""
-    return shareable(text)
+    if not text or CONTACT.search(text):
+        return UNKNOWN
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    safe = [part for part in parts if not STREET_SEGMENT.search(part)]
+    return shareable(", ".join(safe))
+
+
+def _resident_sheet_title(referral, include_first_name):
+    """Derive tour-sheet title strictly from resident_name; never fall back to the family caller's name."""
+    resident_name = " ".join(str(referral.get("resident_name") or "").split())
+    if not resident_name:
+        return "Resident"
+    only_resident = {"resident_name": resident_name}
+    return first_name_last_initial(only_resident) if include_first_name else f"Resident {initials(only_resident)}"
 
 
 def sheet_values(referral, brand, moment, include_first_name=False, tour=None, community_name=None):
@@ -48,7 +63,7 @@ def sheet_values(referral, brand, moment, include_first_name=False, tour=None, c
         chips = [("Community", shareable(community_name)), ("Tour time", when(tour["start_at"]))]
     today = moment.astimezone(EASTERN)
     return {
-        "title": first_name_last_initial(referral) if include_first_name else f"Resident {initials(referral)}",
+        "title": _resident_sheet_title(referral, include_first_name),
         "subline": " · ".join(part for part in (f"{age} years old" if age else "Age to confirm", area if area != UNKNOWN else "") if part),
         "chips": chips,
         "kpis": [

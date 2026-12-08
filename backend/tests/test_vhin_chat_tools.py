@@ -17,8 +17,16 @@ from vhin_placement.api import UNCONTRACTED_WARNING  # noqa: E402
 
 from deerflow.extensions.plugin_tools import build_plugin_tools, plugin_tool_name, scoped_plugin_tool_names  # noqa: E402
 from deerflow.extensions.registry import ExtensionRegistry  # noqa: E402
+from deerflow.runtime.user_context import PRIVATE_MCP_SESSION_CONTEXT_KEY, PRIVATE_MCP_SESSION_MARKER  # noqa: E402
 
-OWNER = {"organization_id": "placement", "actor_user_id": "owner", "user_id": "storage-user", "thread_id": "t1", "agent_name": "desk-assistant"}
+OWNER = {
+    "organization_id": "placement",
+    "actor_user_id": "owner",
+    "user_id": "storage-user",
+    "thread_id": "t1",
+    "agent_name": "desk-assistant",
+    PRIVATE_MCP_SESSION_CONTEXT_KEY: PRIVATE_MCP_SESSION_MARKER,
+}
 COORDINATOR = {**OWNER, "actor_user_id": "coordinator"}
 TOOLS = ("list_residents", "find_resident", "save_resident", "resident_tour_sheets", "list_facilities", "match_facilities", "rate_facility", "set_facility_contract", "save_facility")
 
@@ -50,12 +58,24 @@ def test_tools_exist_only_inside_the_configured_workspace(desk):
     names = [plugin_tool_name("vhin", name) for name in TOOLS]
     assert scoped_plugin_tool_names(loaded, OWNER, "desk-assistant") == names
     assert [tool.name for tool in build_plugin_tools(loaded, run_context=OWNER)] == names
-    for context in ({**OWNER, "organization_id": "another-client"}, {**OWNER, "actor_user_id": "unlisted"}, {**OWNER, "channel_name": "slack"}, {**OWNER, "is_subagent": True}, {}):
-        assert build_plugin_tools(loaded, run_context=context) == [] and scoped_plugin_tool_names(loaded, context, "desk-assistant") == []
-        assert call("list_residents", {}, context).status == "error"
-    # The owner running a different agent in the same workspace does not get the desk tools.
+    for context in (
+        {**OWNER, "organization_id": "another-client"},
+        {**OWNER, "actor_user_id": "unlisted"},
+        {**OWNER, "channel_name": "slack"},
+        {**OWNER, "is_subagent": True},
+        {**OWNER, "is_internal": True},
+        {**OWNER, "non_interactive": True},
+        {**OWNER, "no_phi": True},
+        {k: v for k, v in OWNER.items() if k != PRIVATE_MCP_SESSION_CONTEXT_KEY},
+        {**OWNER, PRIVATE_MCP_SESSION_CONTEXT_KEY: True},
+        {},
+    ):
+        assert build_plugin_tools(loaded, run_context=context) == [] and scoped_plugin_tool_names(loaded, context, "desk-assistant") == [], context
+        assert call("list_residents", {}, context).status == "error", context
+    # The owner running a different agent in the same workspace does not get the desk tools, and dispatch also refuses it.
     other_agent = {**OWNER, "agent_name": "web-research"}
     assert build_plugin_tools(loaded, run_context=other_agent) == [] and scoped_plugin_tool_names(loaded, other_agent, "web-research") == []
+    assert call("list_residents", {}, other_agent).status == "error"
 
 
 def test_a_tour_rating_saves_directly_on_an_uncontracted_home(desk):
@@ -72,12 +92,14 @@ def test_a_tour_rating_saves_directly_on_an_uncontracted_home(desk):
     assert denied["ok"] is False and "owner" in denied["problem"]
     listed = call("list_facilities", {"contract_status": "not_contracted", "category": "family care"})
     assert listed["counts"] == {"contracted": 0, "in_progress": 0, "not_contracted": 1} and listed["facilities"][0]["tour_rating_stars"] == 3
+    # Marking contracted from chat is refused (no model self-attestation); requires explicit human dashboard confirmation.
     unsigned = call("set_facility_contract", {"facility": "Synthetic Oaks", "status": "contracted"})
-    assert unsigned["ok"] is False and "who signed" in unsigned["problem"]  # the tool never invents an agreement note
+    assert unsigned["ok"] is False and unsigned["saved"] is False and unsigned["requires_human_confirmation"] is True
+    attempted = call("set_facility_contract", {"facility": "Synthetic Oaks", "status": "contracted", "agreement_ref": "Signed by the owner on Dec 2"})
+    assert attempted["ok"] is False and attempted["saved"] is False and attempted["requires_human_confirmation"] is True
     assert call("list_facilities", {"contract_status": "contracted"})["matching"] == 0
-    assert call("set_facility_contract", {"facility": "Synthetic Oaks", "status": "in_progress"})["contract_status"] == "in_progress"
-    contracted = call("set_facility_contract", {"facility": "Synthetic Oaks", "status": "contracted", "agreement_ref": "Signed by the owner on Dec 2"})
-    assert contracted["contract_status"] == "contracted" and contracted["contract_warning"] is None and contracted["tour_rating_stars"] == 3
+    in_prog = call("set_facility_contract", {"facility": "Synthetic Oaks", "status": "in_progress"})
+    assert in_prog["saved"] is True and in_prog["contract_status"] == "in_progress" and in_prog["contract_warning"] == UNCONTRACTED_WARNING
     assert call("list_facilities", {"contract_status": "not_contracted"})["matching"] == 0
     call("save_facility", {"name": "Synthetic Oaks North", "city": "Tampa"})
     assert call("save_facility", {"name": "Synthetic Oaks North", "city": "Tampa", "licensed_beds": 6})["licensed_beds"] == 6  # same name and city updates
@@ -125,8 +147,11 @@ def test_residents_are_saved_listed_found_and_printed_from_chat(desk):
 
 
 def test_a_host_that_cannot_scope_tools_gets_the_desk_without_chat_tools(tmp_path, monkeypatch):
+    from deerflow.extensions import plugin_tools
+
     config = {"data_dir": str(tmp_path), "organization_id": "placement", "allowed_user_ids": ["owner"], "placement_confirmer_user_ids": ["owner"]}
-    monkeypatch.setattr("vhin_placement.host_scopes_tools", lambda: False)  # an image from before PluginContribution.authorize
+    # Mixed-version host: new extension-api fields exist, but an older harness lacks SCOPED_PLUGIN_ENFORCEMENT_VERSION >= 2.
+    monkeypatch.setattr(plugin_tools, "SCOPED_PLUGIN_ENFORCEMENT_VERSION", 0, raising=False)
     registry = ExtensionRegistry()
     with registry.attributed_to("test"):
         install(registry, config)

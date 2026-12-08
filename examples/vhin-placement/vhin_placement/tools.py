@@ -93,6 +93,8 @@ def resolve_resident(connection, wanted):
 def build_plugin(service):
     def tool(name, description, properties, work, required=(), owner_only=False):
         async def handler(payload, context):
+            if getattr(context, "no_phi", False):
+                raise PermissionError("Placement desk tools are disabled in no-PHI runs")
             actor = getattr(context, "actor_user_id", None) or context.principal.user_id
             if not service.authorizes(getattr(context, "organization_id", None), actor):
                 raise PermissionError("Placement desk tools are limited to this workspace's listed users")
@@ -189,7 +191,7 @@ def build_plugin(service):
                 card = resolve_resident(connection, payload["resident"])
                 referrals = [get(connection, "referral", card["id"])]
             else:
-                referrals = [r for r in records(connection, "referral") if is_active(r)]
+                referrals = [r for r in records(connection, "referral") if is_active(r, connection)]
         if not referrals:
             raise Problem("No active residents are on the desk yet, so there is nothing to print. Save them with save_resident first.")
         sheets = []
@@ -267,8 +269,23 @@ def build_plugin(service):
 
     def set_facility_contract(payload, store):
         status, note = payload["status"], " ".join(str(payload.get("agreement_ref") or "").split())
-        if status == "contracted" and not note:
-            raise Problem("To mark a community contracted, say who signed the placement agreement and when. That is saved as the agreement note.")
+        if status == "contracted":
+            with store.transaction() as connection:
+                target = resolve_facility(connection, payload["facility"])
+            return {
+                "ok": False,
+                "saved": False,
+                "requires_human_confirmation": True,
+                "facility_id": target["id"],
+                "facility": target["name"],
+                "proposed_agreement_ref": note or None,
+                "dashboard_path": "/api/vhin/dashboard/",
+                "problem": (
+                    "Marking a community contracted removes the uncontracted warning and requires explicit human confirmation "
+                    "on the Placement Desk dashboard (/api/vhin/dashboard/). Chat can record in_progress or not_contracted, "
+                    "or prepare the agreement note for you to confirm on the desk."
+                ),
+            }
         update = ContractUpdate(status=status, agreement_ref=note or None, human_confirmed=True)
 
         def operation(connection):
@@ -300,7 +317,18 @@ def build_plugin(service):
             if not payload.get("name") or not payload.get("city"):
                 raise Problem("A new community needs its name and city.")
             return community_view(
-                put(connection, "community", create_record({**Community(**details).model_dump(mode="json"), "contract_status": "not_contracted"}))
+                put(
+                    connection,
+                    "community",
+                    create_record(
+                        {
+                            **Community(**details).model_dump(mode="json"),
+                            "contract_status": "not_contracted",
+                            "listing_source": "owner_added",
+                            "created_by": store.user_id,
+                        }
+                    ),
+                )
             )
 
         saved = store.mutate(str(uuid4()), "community.chat_save", payload, operation)
@@ -446,9 +474,15 @@ def build_plugin(service):
         "enabled": True,
         "tools": tools,
     }
-    return PluginContribution(**plugin, authorize=service.authorizes, agent_names=service.assistant_agents)
+    return PluginContribution(**plugin, authorize=service.authorizes, agent_names=service.assistant_agents, contains_phi=True)
 
 
 def host_scopes_tools():
-    """True when this host can keep the tools inside the workspace. An older host would offer them to every tenant."""
-    return {"authorize", "agent_names"} <= {field.name for field in dataclasses.fields(PluginContribution)}
+    """True only when both extension API and enforcing harness support scoped, session-bound, no-PHI-aware tools."""
+    if not ({"authorize", "agent_names", "contains_phi"} <= {field.name for field in dataclasses.fields(PluginContribution)}):
+        return False
+    try:
+        from deerflow.extensions import plugin_tools
+    except ImportError:
+        return False
+    return getattr(plugin_tools, "SCOPED_PLUGIN_ENFORCEMENT_VERSION", 0) >= 2

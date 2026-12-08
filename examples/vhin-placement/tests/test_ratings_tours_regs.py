@@ -105,10 +105,13 @@ def test_stars_stay_when_contract_status_changes(owner):
 
 
 def test_owner_adds_and_corrects_a_home_without_a_public_listing(owner, coordinator):
+    # Coordinators cannot create unsourced records labeled owner_added.
+    assert post(coordinator, "/communities", {"name": "Unauthorized Home", "city": "Valrico"}).status_code == 403
     created = post(owner, "/communities", {"name": "Synthetic Family Care Home", "city": "Valrico", "category": "Adult Family Care Home", "licensed_beds": 5})
     assert created.status_code == 201, created.text
     home = created.json()
-    assert home["listing"] == "owner_added" and home["source_url"] is None and home["contract_status"] == "not_contracted"
+    assert home["listing"] == "owner_added" and home["listing_source"] == "owner_added"
+    assert home["source_url"] is None and home["contract_status"] == "not_contracted"
     path = f"/api/vhin/communities/{home['id']}"
     key = {"Idempotency-Key": str(uuid4())}
     assert coordinator.patch(path, json={"notes": "x"}, headers=key).status_code == 403

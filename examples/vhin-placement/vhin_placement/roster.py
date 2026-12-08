@@ -7,7 +7,7 @@ advisor sees one answer wherever he asks.
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from vhin_placement.models import ACTIVE_STAGES, CARE_FIELDS, missing_info
+from vhin_placement.models import ACTIVE_STAGES, CARE_FIELDS, contacts, missing_info
 from vhin_placement.store import records
 
 EASTERN = ZoneInfo("America/New_York")
@@ -41,8 +41,25 @@ def first_name_last_initial(referral):
     return parts[0] if len(parts) == 1 else f"{parts[0]} {parts[-1][0].upper()}."
 
 
-def is_active(referral):
-    return referral.get("status") in ACTIVE_STAGES and referral.get("contact_status") != "stopped" and not referral.get("closed_reason")
+def effective_contact_status(referral, connection=None, *, suppressed_contacts=None):
+    """Honor both the row's own contact_status and shared-contact opt-outs in the suppressed table."""
+    if referral.get("contact_status") == "stopped":
+        return "stopped"
+    if suppressed_contacts is not None:
+        if any((kind, value) in suppressed_contacts for kind, value in contacts(referral).items()):
+            return "stopped"
+    elif connection is not None:
+        if any(connection.execute("SELECT 1 FROM suppressed WHERE kind=? AND value=?", (kind, value)).fetchone() for kind, value in contacts(referral).items()):
+            return "stopped"
+    return referral.get("contact_status", "active")
+
+
+def is_active(referral, connection=None, *, suppressed_contacts=None):
+    return (
+        referral.get("status") in ACTIVE_STAGES
+        and effective_contact_status(referral, connection, suppressed_contacts=suppressed_contacts) != "stopped"
+        and not referral.get("closed_reason")
+    )
 
 
 def when(value):
@@ -81,7 +98,10 @@ def next_step(referral, tours, plans, placements, communities, moment):
     return "Follow up after the tour, then confirm the placement at move-in."
 
 
-def resident_card(referral, tours, plans, placements, communities, moment):
+def resident_card(referral, tours, plans, placements, communities, moment, *, suppressed_contacts=None):
+    contact_status = effective_contact_status(referral, suppressed_contacts=suppressed_contacts)
+    effective_ref = {**referral, "contact_status": contact_status}
+    active = is_active(effective_ref)
     care = {key: referral.get(key) for key, _ in CARE_FIELDS}
     recorded = [f"{label}: {care[key]}" for key, label in CARE_FIELDS if care[key]]
     return {
@@ -94,9 +114,9 @@ def resident_card(referral, tours, plans, placements, communities, moment):
         if referral.get("closed_reason") and referral["status"] != "Placed"
         else STAGE_LABELS.get(referral["status"], referral["status"]),
         "closed_reason": referral.get("closed_reason"),
-        "active": is_active(referral),
+        "active": active,
         "attention": referral.get("attention", "routine"),
-        "contact_status": referral.get("contact_status", "active"),
+        "contact_status": contact_status,
         "age": referral.get("resident_age"),
         "area": referral.get("location"),
         "timeline": referral.get("timing"),
@@ -107,8 +127,8 @@ def resident_card(referral, tours, plans, placements, communities, moment):
         "care_needs": referral.get("care_needs"),
         "tour_focus": referral.get("tour_focus"),
         "missing_info": missing_info(referral),
-        "next_step": (referral.get("next_step") if is_active(referral) else None) or next_step(referral, tours, plans, placements, communities, moment),
-        "next_step_source": "advisor" if referral.get("next_step") and is_active(referral) else "records",
+        "next_step": (referral.get("next_step") if active else None) or next_step(effective_ref, tours, plans, placements, communities, moment),
+        "next_step_source": "advisor" if referral.get("next_step") and active else "records",
         "tour_sheet_path": f"/api/vhin/referrals/{referral['id']}/tour-sheet",
         "tour_sheet_pdf_path": f"/api/vhin/referrals/{referral['id']}/tour-sheet.pdf",
         "version": referral["version"],
@@ -118,7 +138,8 @@ def resident_card(referral, tours, plans, placements, communities, moment):
 def build_roster(connection, moment, only_active=False):
     tours, plans, placements = (records(connection, kind) for kind in ("tour", "tour_plan", "placement"))
     communities = {c["id"]: c["name"] for c in records(connection, "community")}
-    cards = [resident_card(r, tours, plans, placements, communities, moment) for r in records(connection, "referral")]
+    suppressed_contacts = {(row[0], row[1]) for row in connection.execute("SELECT kind, value FROM suppressed").fetchall()}
+    cards = [resident_card(r, tours, plans, placements, communities, moment, suppressed_contacts=suppressed_contacts) for r in records(connection, "referral")]
     order = {stage: index for index, stage in enumerate(("Touring", "Qualified", "New", "Placed"))}
     cards.sort(key=lambda card: (not card["active"], order.get(card["stage"], 9), card["resident"].casefold()))
     active = [card for card in cards if card["active"]]

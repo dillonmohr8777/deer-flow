@@ -9,6 +9,7 @@ import base64
 import hashlib
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote_plus
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -171,7 +172,7 @@ def community_view(community):
         "contract_status": community.get("contract_status", "not_contracted"),
         "contracted": contracted,
         "contract_warning": None if contracted else UNCONTRACTED_WARNING,
-        "listing": "directory" if community.get("source_url") else "owner_added",
+        "listing": community.get("listing_source") or ("directory" if community.get("source_url") else "owner_added"),
         "owner_rating": {**rating, "label": f"{rating['stars']} of 3 stars"} if rating else {"stars": None, "label": "Not yet rated by the owner"},
     }
 
@@ -266,13 +267,37 @@ def reserved_end(tour):
     return tour.get("reserved_end_at") or tour["end_at"]
 
 
+LEGACY_REFERRAL_FIELDS = (
+    "name",
+    "phone",
+    "email",
+    "responsible_contact",
+    "location",
+    "budget_cents",
+    "care_needs",
+    "timing",
+    "source_ref",
+    "contact_preference",
+    "attention",
+)
+
+
+def _legacy_referral_payload(data):
+    """Pre-upgrade 11-field referral payload when every newly added optional field is None."""
+    if all(value is None for key, value in data.items() if key not in LEGACY_REFERRAL_FIELDS):
+        return {key: data[key] for key in LEGACY_REFERRAL_FIELDS if key in data}
+    return None
+
+
 def save_new_referral(connection, data):
     """Shared by the form and the chat tool. A record entered by hand gets its own source reference."""
     data = {**data, "source_ref": data.get("source_ref") or f"manual:{uuid4()}"}
     source_hash = hashlib.sha256(encode(data).encode()).hexdigest()
+    legacy = _legacy_referral_payload(data)
+    valid_hashes = {source_hash} | ({hashlib.sha256(encode(legacy).encode()).hexdigest()} if legacy is not None else set())
     if connection.execute("SELECT 1 FROM records WHERE kind='source' AND id=?", (data["source_ref"],)).fetchone():
         prior = get(connection, "source", data["source_ref"])
-        if prior["digest"] != source_hash:
+        if prior["digest"] not in valid_hashes:
             raise HTTPException(409, "This source submission already exists with different information; review its referral")
         return referral_view(connection, get(connection, "referral", prior["referral_id"]))
     duplicates = duplicate_ids(connection, data)
@@ -405,7 +430,14 @@ def build_router(service):
     @router.post("/referrals", status_code=201)
     def create_referral(payload: Referral, store: Store = account, key: str = retry):
         data = payload.model_dump(mode="json")
-        return store.mutate(key, "referral.create", data, lambda connection: save_new_referral(connection, data))
+        legacy = _legacy_referral_payload(data)
+        return store.mutate(
+            key,
+            "referral.create",
+            data,
+            lambda connection: save_new_referral(connection, data),
+            legacy_payloads=(legacy,) if legacy is not None else (),
+        )
 
     @router.get("/referrals/{referral_id}")
     def read_referral(referral_id: str, store: Store = account):
@@ -424,9 +456,10 @@ def build_router(service):
             tour_sheet.render_pdf(sheets), media_type="application/pdf", headers={**SHEET_HEADERS, "Content-Disposition": f'inline; filename="{filename}"'}
         )
 
-    def html_response(sheets, base, name):
+    def html_response(sheets, base, name, tour_id=None):
         other = "initials" if name == "first" else "first"
-        page = tour_sheet.render_html(sheets, f"{base}.pdf?name={name}", f"{base}?name={other}", name == "first")
+        tour_q = f"&tour_id={quote_plus(tour_id)}" if tour_id else ""
+        page = tour_sheet.render_html(sheets, f"{base}.pdf?name={name}{tour_q}", f"{base}?name={other}{tour_q}", name == "first")
         csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         return HTMLResponse(page, headers={**SHEET_HEADERS, "Content-Security-Policy": csp})
 
@@ -437,26 +470,28 @@ def build_router(service):
     def resident_tour_sheet(referral_id: str, store: Store = account, name: str = NameChoice, tour_id: str | None = TourChoice):
         with store.transaction() as connection:
             sheets = sheets_for(connection, [get(connection, "referral", referral_id)], name, tour_id)
-        return html_response(sheets, f"/api/vhin/referrals/{referral_id}/tour-sheet", name)
+        return html_response(sheets, f"/api/vhin/referrals/{referral_id}/tour-sheet", name, tour_id=tour_id)
 
     @router.get("/referrals/{referral_id}/tour-sheet.pdf")
     def resident_tour_sheet_pdf(referral_id: str, store: Store = account, name: str = NameChoice, tour_id: str | None = TourChoice):
         with store.transaction() as connection:
             referral = get(connection, "referral", referral_id)
             sheets = sheets_for(connection, [referral], name, tour_id)
-        label = "".join(c for c in initials(referral) if c.isascii() and c.isalnum()) or "resident"  # a header value stays plain ASCII
+        resident_only = (referral.get("resident_name") or "").strip()
+        raw_label = initials({"resident_name": resident_only}) if resident_only else ""
+        label = "".join(c for c in raw_label if c.isascii() and c.isalnum()) or "resident"  # a header value stays plain ASCII
         return pdf_response(sheets, f"tour-sheet-{label}.pdf")
 
     @router.get("/tour-sheets", response_class=HTMLResponse)
     def all_tour_sheets(store: Store = account, name: str = NameChoice):
         with store.transaction() as connection:
-            sheets = sheets_for(connection, [r for r in records(connection, "referral") if is_active(r)], name)
+            sheets = sheets_for(connection, [r for r in records(connection, "referral") if is_active(r, connection)], name)
         return html_response(sheets, "/api/vhin/tour-sheets", name)
 
     @router.get("/tour-sheets.pdf")
     def all_tour_sheets_pdf(store: Store = account, name: str = NameChoice):
         with store.transaction() as connection:
-            sheets = sheets_for(connection, [r for r in records(connection, "referral") if is_active(r)], name)
+            sheets = sheets_for(connection, [r for r in records(connection, "referral") if is_active(r, connection)], name)
         if not sheets:
             raise HTTPException(404, "No active residents to print yet")
         return pdf_response(sheets, "tour-sheets-all-active.pdf")
@@ -517,17 +552,26 @@ def build_router(service):
 
     @router.post("/communities", status_code=201)
     def create_community(payload: Community, store: Store = account, key: str = retry):
+        if payload.source_url is None:
+            require_confirmer(service, store, "add an unsourced community record")
         if payload.observed_at is not None:
             try:
                 before_now(payload.observed_at, now())
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
         data = payload.model_dump(mode="json")
+        listing_source = "directory" if payload.source_url is not None else "owner_added"
         return store.mutate(
             key,
             "community.create",
             data,
-            lambda connection: community_view(put(connection, "community", create_record({**data, "contract_status": "not_contracted"}))),
+            lambda connection: community_view(
+                put(
+                    connection,
+                    "community",
+                    create_record({**data, "contract_status": "not_contracted", "listing_source": listing_source, "created_by": store.user_id}),
+                )
+            ),
         )
 
     @router.post("/communities/{community_id}/availability")

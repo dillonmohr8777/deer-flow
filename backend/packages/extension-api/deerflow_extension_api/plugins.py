@@ -39,6 +39,7 @@ class ToolContext(ActionContext):
     thread_id: str | None
     actor_user_id: str | None = None
     organization_id: str | None = None
+    no_phi: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ class PluginContribution:
     tools: tuple[ModelTool, ...] = ()
     authorize: Callable[[str | None, str | None], bool] | None = None
     agent_names: tuple[str, ...] = ()
+    contains_phi: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "fields", tuple(self.fields))
