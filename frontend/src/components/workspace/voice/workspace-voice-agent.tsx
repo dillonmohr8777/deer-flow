@@ -28,6 +28,8 @@ export type WorkspaceVoiceAccountIntro = {
   document_count: number;
   pending_approvals_count: number;
   buffer_connected: boolean;
+  integration_steps_total?: number;
+  integration_steps_ready?: number;
 };
 
 export type WorkspaceVoiceStatus = {
@@ -83,6 +85,24 @@ export type WorkspaceVoiceHandoff = {
   created_at: string;
 };
 
+export type WorkspaceVoiceIntegrationStep = {
+  id: string;
+  order: number;
+  title: string;
+  status: string;
+  summary: string;
+  owner_action: string;
+  momobot_prompt: string;
+  owner_note: string;
+};
+
+export type WorkspaceVoiceSetupAction = {
+  step_id: string;
+  title: string;
+  chat_prompt: string;
+  created_at: string;
+};
+
 export type WorkspaceVoiceState = {
   workspace_id: string;
   workspace_name: string;
@@ -93,6 +113,8 @@ export type WorkspaceVoiceState = {
   answers: WorkspaceVoiceAnswer[];
   weekly_preview: WorkspaceVoiceWeeklyPreview | null;
   handoffs: WorkspaceVoiceHandoff[];
+  integration_steps?: WorkspaceVoiceIntegrationStep[];
+  pending_setup_actions?: WorkspaceVoiceSetupAction[];
 };
 
 export type VoiceChatEntry = {
@@ -103,8 +125,130 @@ export type VoiceChatEntry = {
 };
 
 export type WorkspaceVoiceDisplayMode = "center" | "mini";
-type DrawerTab = "transcript" | "kickoff" | "buffer" | "workspace";
+type DrawerTab = "setup" | "transcript" | "kickoff" | "buffer" | "workspace";
 type ConnectionPhase = "idle" | "connecting" | "live" | "declined" | "error";
+
+function buildDefaultClientSteps(
+  accountIntro?: WorkspaceVoiceAccountIntro,
+): WorkspaceVoiceIntegrationStep[] {
+  const hasDocs = (accountIntro?.document_count ?? 0) > 0;
+  const gbpReady = Boolean(accountIntro?.buffer_connected);
+  return [
+    {
+      id: "brand_profile",
+      order: 1,
+      title: "Brand & Business Profile",
+      status: hasDocs ? "ready" : "pending",
+      summary: hasDocs
+        ? `${accountIntro?.document_count ?? 0} brand and launch files already loaded in MomoBot.`
+        : "Confirm your business name, services, neighborhoods, and logo kit.",
+      owner_action: "Confirm your service focus and logo kit with Maya.",
+      momobot_prompt:
+        "Review our uploaded brand kit and launch briefs in this workspace, confirm our business profile summary in plain English, and flag anything missing before we connect channels.",
+      owner_note: "",
+    },
+    {
+      id: "business_email",
+      order: 2,
+      title: "Business Email (Google Workspace)",
+      status: "needs_owner_signin",
+      summary:
+        "Connect your business mailbox and check email MX records before touching DNS.",
+      owner_action:
+        "Sign in to your business Google account once so MomoBot can verify it.",
+      momobot_prompt:
+        "Walk me step by step through connecting our business Google Workspace email to this workspace and verifying MX records so email never drops. Do not send external emails automatically.",
+      owner_note: "",
+    },
+    {
+      id: "domain_hosting",
+      order: 3,
+      title: "Domain & Website Hosting",
+      status: "held_for_approval",
+      summary:
+        "Connect GoDaddy domain to Cloudflare hosting and point to the staged preview site.",
+      owner_action:
+        "Review exact nameservers first; live DNS stays untouched until you approve.",
+      momobot_prompt:
+        "Show our exact GoDaddy to Cloudflare DNS and hosting plan from the workspace shelf in plain English, verify current DNS records read-only, and queue the cutover checklist for human approval without changing live DNS.",
+      owner_note: "",
+    },
+    {
+      id: "google_business_profile",
+      order: 4,
+      title: "Google Business Profile (via Buffer)",
+      status: gbpReady ? "connected" : "needs_owner_signin",
+      summary: gbpReady
+        ? "Connected via Buffer with unpublished drafts held safely for human approval."
+        : "Connect Google Business Profile via Buffer so posts wait for your approval.",
+      owner_action:
+        "Review staged drafts or ask Maya to draft a new local update (never auto-publishes).",
+      momobot_prompt:
+        "Check our connected Google Business Profile via Buffer in this workspace, list all staged unpublished drafts waiting for approval, and summarize our next recommended update without publishing anything live.",
+      owner_note: "",
+    },
+    {
+      id: "website_preview",
+      order: 5,
+      title: "Website Preview Launch Check",
+      status: hasDocs ? "ready" : "pending",
+      summary:
+        "Review staged pages, local service areas, and contact form before going live.",
+      owner_action: "Confirm copy, phone/email, and CTA before DNS cutover.",
+      momobot_prompt:
+        "Summarize our staged website preview pages, contact info, and pre-launch checklist from this workspace in plain English so we can approve go-live without deploying yet.",
+      owner_note: "",
+    },
+    {
+      id: "social_growth",
+      order: 6,
+      title: "Social Channels & Growth Accounts",
+      status: "pending",
+      summary:
+        "Finish Instagram, LinkedIn, Facebook, YouTube, X, TikTok, and analytics when ready.",
+      owner_action:
+        "Pick which channels to connect next; nothing posts without approval.",
+      momobot_prompt:
+        "Review our social account rollout brief in this workspace, show which profiles are live vs staged, and give us the simplest next-step order to connect them into Buffer without publishing anything.",
+      owner_note: "",
+    },
+  ];
+}
+
+function stepStatusLabel(status: string): { label: string; cls: string } {
+  switch (status) {
+    case "connected":
+      return {
+        label: "Connected",
+        cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+      };
+    case "ready":
+      return {
+        label: "Ready",
+        cls: "bg-[#3897CC]/15 text-[#155E86] dark:text-[#3897CC]",
+      };
+    case "in_progress":
+      return {
+        label: "In progress",
+        cls: "bg-[#E27113]/15 text-[#E27113]",
+      };
+    case "held_for_approval":
+      return {
+        label: "Approval held",
+        cls: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+      };
+    case "needs_owner_signin":
+      return {
+        label: "Sign-in needed",
+        cls: "bg-[#E27113]/15 text-[#E27113]",
+      };
+    default:
+      return {
+        label: "Next up",
+        cls: "bg-muted text-muted-foreground",
+      };
+  }
+}
 
 const EMPTY_STATE: WorkspaceVoiceState = {
   workspace_id: "",
@@ -116,6 +260,8 @@ const EMPTY_STATE: WorkspaceVoiceState = {
   answers: [],
   weekly_preview: null,
   handoffs: [],
+  integration_steps: [],
+  pending_setup_actions: [],
 };
 
 export function workspaceVoiceWsURL(): string {
@@ -218,6 +364,14 @@ export function buildWorkspaceVoiceChatBrief(
       lines.push(`- ${item.topic}: ${item.reason}`);
     }
   }
+  const steps = state.integration_steps ?? [];
+  if (steps.length > 0) {
+    lines.push("", "Integration setup progress:");
+    for (const step of steps) {
+      const note = step.owner_note ? ` (${step.owner_note})` : "";
+      lines.push(`- ${step.order}. ${step.title}: ${step.status}${note}`);
+    }
+  }
   const spoken = entries.filter((e) => e.speaker !== "tool").slice(-6);
   if (spoken.length > 0) {
     lines.push("", "Recent voice transcript:");
@@ -304,7 +458,7 @@ export function WorkspaceVoiceDrawer({
   const [speaking, setSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [latestCaption, setLatestCaption] = useState("");
-  const [activeTab, setActiveTab] = useState<DrawerTab>("transcript");
+  const [activeTab, setActiveTab] = useState<DrawerTab>("setup");
   const [textInput, setTextInput] = useState("");
   const [state, setState] = useState<WorkspaceVoiceState>({
     ...EMPTY_STATE,
@@ -434,6 +588,7 @@ export function WorkspaceVoiceDrawer({
         answers: [],
         weekly_preview: null,
         handoffs: [],
+        pending_setup_actions: [],
       }));
       setLatestCaption(
         createdLiveBufferDraftRef.current
@@ -847,11 +1002,31 @@ export function WorkspaceVoiceDrawer({
     onModeChange?.("mini");
   }, [canSendBrief, entries, onModeChange, onSendToChat, state, workspaceName]);
 
+  const resolvedName = state.workspace_name || workspaceName;
+
+  const handleRunSetupStepInChat = useCallback(
+    (step: { title: string; chat_prompt: string }) => {
+      if (!onSendToChat || chatBusy || phase === "declined") return;
+      onSendToChat(
+        `Setup step from Maya (${resolvedName}): ${step.title}\n\n${step.chat_prompt}`,
+      );
+      onModeChange?.("mini");
+    },
+    [chatBusy, onModeChange, onSendToChat, phase, resolvedName],
+  );
+
+  const visibleSteps = useMemo(
+    () =>
+      state.integration_steps && state.integration_steps.length > 0
+        ? state.integration_steps
+        : buildDefaultClientSteps(accountIntro),
+    [accountIntro, state.integration_steps],
+  );
+
   if (!open) {
     return null;
   }
 
-  const resolvedName = state.workspace_name || workspaceName;
   const projectCount =
     state.projects.length > 0
       ? state.projects.length
@@ -871,6 +1046,11 @@ export function WorkspaceVoiceDrawer({
       : (accountIntro?.pending_approvals_count ?? 0);
   const bufferReady =
     state.buffer_connected || Boolean(accountIntro?.buffer_connected);
+
+  const readyStepCount = visibleSteps.filter(
+    (s) => s.status === "connected" || s.status === "ready",
+  ).length;
+  const pendingSetupActions = state.pending_setup_actions ?? [];
 
   // Always-on living, breathing mini-person floating presence while chatting!
   if (mode === "mini") {
@@ -1109,16 +1289,16 @@ export function WorkspaceVoiceDrawer({
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             [
-              "Intro my account",
-              `Hi Maya, please introduce the ${resolvedName} account using get_workspace_overview and walk me through what is staged and ready inside MomoBot.`,
+              "Walk me through setup",
+              `Hi Maya, please welcome me to ${resolvedName}, call get_integration_checklist, and walk me step by step in plain English through what is already set up and what we should connect first.`,
+            ],
+            [
+              "Connect my integrations",
+              "Call get_integration_checklist and help me handle our next integration step right here inside MomoBot without publishing or flipping live DNS.",
             ],
             [
               "Buffer GBP drafts",
               "Check our Google Business Profile drafts in Buffer and summarize what is waiting for approval.",
-            ],
-            [
-              "Run kickoff",
-              "Walk me through our kickoff questions one by one and record my answers live.",
             ],
           ].map(([label, prompt]) => (
             <button
@@ -1158,9 +1338,10 @@ export function WorkspaceVoiceDrawer({
         />
 
         <div className="border-border bg-background flex min-h-60 flex-col rounded-xl border">
-          <div className="border-border flex items-center gap-1 border-b px-2 py-1.5 text-xs">
+          <div className="border-border flex flex-wrap items-center gap-1 border-b px-2 py-1.5 text-xs">
             {(
               [
+                ["setup", `Setup (${readyStepCount}/${visibleSteps.length})`],
                 ["transcript", `Transcript (${entries.length})`],
                 ["kickoff", `Kickoff (${state.answers.length})`],
                 ["buffer", `Buffer GBP (${state.buffer_drafts.length})`],
@@ -1184,6 +1365,97 @@ export function WorkspaceVoiceDrawer({
           </div>
 
           <div className="max-h-60 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
+            {activeTab === "setup" && (
+              <>
+                {pendingSetupActions.length > 0 && (
+                  <div
+                    data-testid="workspace-voice-pending-setup"
+                    className="rounded-lg border border-[#E27113]/50 bg-[#E27113]/10 p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#E27113]">
+                        Maya queued: {pendingSetupActions[0]!.title}
+                      </span>
+                      {onSendToChat && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={chatBusy}
+                          onClick={() =>
+                            handleRunSetupStepInChat(pendingSetupActions[0]!)
+                          }
+                          data-testid="workspace-voice-run-queued-setup"
+                          className="h-6 bg-[#E27113] px-2 text-[11px] text-white hover:bg-[#c8610e]"
+                        >
+                          Run in MomoBot
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {visibleSteps.map((step) => {
+                  const badge = stepStatusLabel(step.status);
+                  return (
+                    <div
+                      key={step.id}
+                      data-testid={`integration-step-${step.id}`}
+                      className="border-border rounded-lg border p-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold">
+                          {step.order}. {step.title}
+                        </span>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium",
+                            badge.cls,
+                          )}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+                      <p className="text-muted-foreground mt-0.5 text-[11px]">
+                        {step.summary}
+                      </p>
+                      {step.owner_note && (
+                        <p className="mt-1 text-[11px] font-medium text-[#155E86] dark:text-[#3897CC]">
+                          Note: {step.owner_note}
+                        </p>
+                      )}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            sendLivePrompt(
+                              `Walk me through step ${step.order} (${step.title}) in plain English and tell me what MomoBot can set up for me right now.`,
+                            )
+                          }
+                          className="rounded-md border border-[#3897CC]/40 px-2 py-0.5 text-[11px] font-medium hover:bg-[#3897CC]/10"
+                        >
+                          Ask Maya
+                        </button>
+                        {onSendToChat && (
+                          <button
+                            type="button"
+                            disabled={chatBusy}
+                            onClick={() =>
+                              handleRunSetupStepInChat({
+                                title: step.title,
+                                chat_prompt: step.momobot_prompt,
+                              })
+                            }
+                            data-testid={`integration-step-run-${step.id}`}
+                            className="rounded-md bg-[#155E86] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[#124e70] disabled:opacity-50"
+                          >
+                            Set up in MomoBot
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </>
+            )}
             {activeTab === "transcript" && (
               <>
                 {entries.length === 0 ? (

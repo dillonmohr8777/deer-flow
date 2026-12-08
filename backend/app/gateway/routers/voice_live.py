@@ -117,6 +117,118 @@ MAX_WS_FRAMES_PER_SESSION = 36_000
 
 _TEXT_DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv", ".html", ".xml"})
 _GBP_SERVICES = frozenset({"googlebusiness", "googlebusinessprofile", "gbp"})
+_ALLOWED_INTEGRATION_STATUSES = frozenset(
+    {"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready", "connected"}
+)
+# Per-step transitions allowed from voice/LLM tools (prevents forged "connected" state on unverified DNS/email/GBP).
+_STEP_ALLOWED_VOICE_STATUSES: dict[str, frozenset[str]] = {
+    "brand_profile": frozenset({"pending", "in_progress", "ready"}),
+    "business_email": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval"}),
+    "domain_hosting": frozenset({"pending", "in_progress", "held_for_approval"}),
+    "google_business_profile": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready", "connected"}),
+    "website_preview": frozenset({"pending", "in_progress", "held_for_approval", "ready"}),
+    "social_growth": frozenset({"pending", "in_progress", "needs_owner_signin", "held_for_approval", "ready"}),
+}
+
+
+def _build_default_integration_steps(
+    projects: list[dict[str, Any]],
+    bound_buffer_channels: list[str],
+    buffer_drafts: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Build the 6 plain-English business-owner integration steps from live workspace state."""
+    doc_count = sum(len(p.get("documents") or []) for p in projects)
+    has_docs = doc_count > 0
+    gbp_connected = bool(bound_buffer_channels)
+    draft_count = len(buffer_drafts)
+    return [
+        {
+            "id": "brand_profile",
+            "order": 1,
+            "title": "Brand & Business Profile",
+            "status": "ready" if has_docs else "pending",
+            "summary": (
+                f"{len(projects)} project(s) and {doc_count} brand/launch file(s) already loaded in MomoBot."
+                if has_docs
+                else "Confirm your business name, services, neighborhoods, and brand kit inside MomoBot."
+            ),
+            "owner_action": "Confirm your service focus and logo kit with Maya.",
+            "momobot_prompt": (
+                "Review our uploaded brand kit and launch briefs in this workspace, confirm our business profile "
+                "summary in plain English, and flag anything missing before we connect channels."
+            ),
+            "owner_note": "",
+        },
+        {
+            "id": "business_email",
+            "order": 2,
+            "title": "Business Email (Google Workspace)",
+            "status": "needs_owner_signin",
+            "summary": "Connect your business email account and verify MX email records before touching DNS.",
+            "owner_action": "Sign in to your business Google account once so MomoBot can verify the mailbox.",
+            "momobot_prompt": (
+                "Walk me step by step through connecting our business Google Workspace email to this workspace "
+                "and verifying our MX records so email never drops. Do not send external emails automatically."
+            ),
+            "owner_note": "",
+        },
+        {
+            "id": "domain_hosting",
+            "order": 3,
+            "title": "Domain & Website Hosting",
+            "status": "held_for_approval",
+            "summary": "Connect GoDaddy domain to Cloudflare hosting and point to the staged website preview.",
+            "owner_action": "Review exact nameserver records first; DNS stays untouched until you say go.",
+            "momobot_prompt": (
+                "Show our exact GoDaddy to Cloudflare DNS and hosting plan from the workspace shelf in plain English, "
+                "verify current DNS records read-only, and queue the cutover checklist for human approval without changing live DNS."
+            ),
+            "owner_note": "",
+        },
+        {
+            "id": "google_business_profile",
+            "order": 4,
+            "title": "Google Business Profile (via Buffer)",
+            "status": "connected" if gbp_connected else "needs_owner_signin",
+            "summary": (
+                f"Connected via Buffer with {draft_count} unpublished draft(s) waiting for approval (0 published live)."
+                if gbp_connected
+                else "Connect your Google Business Profile via Buffer so posts stay safely in draft approval."
+            ),
+            "owner_action": "Review the staged Map Pack drafts or ask Maya to draft a new one (never auto-publishes).",
+            "momobot_prompt": (
+                "Check our connected Google Business Profile via Buffer in this workspace, list all staged unpublished drafts "
+                "waiting for approval, and summarize our next recommended update without publishing anything live."
+            ),
+            "owner_note": "",
+        },
+        {
+            "id": "website_preview",
+            "order": 5,
+            "title": "Website Preview Launch Check",
+            "status": "ready" if has_docs else "pending",
+            "summary": "Review the staged preview site, services copy, local areas, and lead form before go-live.",
+            "owner_action": "Confirm pages, phone/email, and contact form look right before flipping live.",
+            "momobot_prompt": (
+                "Summarize our staged website preview pages, contact info, and pre-launch checklist from this workspace "
+                "in plain English so we can approve go-live without deploying yet."
+            ),
+            "owner_note": "",
+        },
+        {
+            "id": "social_growth",
+            "order": 6,
+            "title": "Social Channels & Growth Accounts",
+            "status": "pending",
+            "summary": "Connect Instagram and finish optional LinkedIn, Facebook, YouTube, X, TikTok, and analytics when ready.",
+            "owner_action": "Pick which social channels you want connected next; nothing posts without approval.",
+            "momobot_prompt": (
+                "Review our social account rollout brief in this workspace, show which profiles are live vs staged, "
+                "and give us the simplest next-step order to connect them into Buffer without publishing anything."
+            ),
+            "owner_note": "",
+        },
+    ]
 
 _session_times: dict[str, deque[float]] = {}
 _session_lock = threading.Lock()
@@ -656,8 +768,47 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
         "functionDeclarations": [
             {
                 "name": "get_workspace_overview",
-                "description": ("Read the current MomoBot workspace's live projects, uploaded shelf documents, pending approvals, bound Buffer GBP draft posts, and captured kickoff answers."),
+                "description": ("Read the current MomoBot workspace's live projects, uploaded shelf documents, pending approvals, bound Buffer GBP draft posts, live integration setup steps, and captured kickoff answers."),
                 "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "get_integration_checklist",
+                "description": (
+                    "Read the workspace's 6 step-by-step plain-English integration setup steps "
+                    "(Brand Profile, Business Email, Domain & Hosting, Google Business Profile, "
+                    "Website Preview, Social & Growth) and current completion status."
+                ),
+                "parameters": {"type": "OBJECT", "properties": {}},
+            },
+            {
+                "name": "update_integration_step",
+                "description": (
+                    "Update a workspace integration setup step's status and note as you walk the "
+                    "business owner through it, and optionally queue a 1-click setup handoff for "
+                    "MomoBot Max to execute inside the workspace. Never flips live DNS or publishes posts."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "step_id": {
+                            "type": "STRING",
+                            "description": "One of: brand_profile, business_email, domain_hosting, google_business_profile, website_preview, social_growth.",
+                        },
+                        "status": {
+                            "type": "STRING",
+                            "description": "One of: pending, in_progress, needs_owner_signin, held_for_approval, ready, connected.",
+                        },
+                        "owner_note": {
+                            "type": "STRING",
+                            "description": "Short plain-English note capturing what the business owner confirmed or wants MomoBot to handle.",
+                        },
+                        "send_to_momobot": {
+                            "type": "BOOLEAN",
+                            "description": "True when MomoBot Max should run the next safe setup check or draft directly inside chat.",
+                        },
+                    },
+                    "required": ["step_id", "status"],
+                },
             },
             {
                 "name": "record_kickoff_answer",
@@ -724,26 +875,33 @@ def _build_system_prompt(context: dict[str, Any]) -> str:
     pending_count = sum(1 for a in context["approvals"] if a["status"] == "pending")
 
     return (
-        f"You are Maya, the living human-presence AI Account Manager embedded right in the center "
+        f"You are Maya, the real-time living video AI Account Manager embedded right in the center "
         f"of MomoBot Max workspace chat for the business workspace '{workspace_name}'.\n"
         f"Live workspace snapshot:\n"
         f"Projects:\n{projects_summary}\n"
         f"Bound Buffer GBP drafts waiting for approval: {draft_count} (0 published automatically).\n"
         f"Pending approvals in inbox: {pending_count}.\n\n"
         "Strict rules:\n"
-        "1. Speak like a warm, sharp, real human Account Manager on a live kickoff call "
-        "(2 to 4 crisp sentences at a time). Zero corporate buzzwords. Zero em dashes.\n"
+        "1. Talk like a warm, sharp, real human Account Manager on a live FaceTime call with a busy "
+        "local business owner (2 to 4 crisp, plain-English sentences at a time). Zero tech jargon "
+        "(avoid words like OAuth, JSON-LD, headless browser, MX TTL, or API unless asked), zero "
+        "corporate buzzwords, zero em dashes.\n"
         f'2. On your very first greeting of a new session, naturally include: "{CONSENT_LINE}" '
-        f"Then briefly introduce the '{workspace_name}' account status (referencing its live projects and "
-        "staged Buffer GBP drafts) and ask what the business owner wants to tackle first.\n"
-        "3. Call `get_workspace_overview` before quoting project documents, social handles, preview URLs, "
-        "DNS staging status, or Buffer drafts. Never invent facts, numbers, or guarantees.\n"
-        "4. Whenever the user answers a kickoff question, IMMEDIATELY call `record_kickoff_answer` so it "
-        "appears live in the workspace voice panel ready to send into MomoBot Max chat.\n"
-        "5. Whenever asked to draft a Google Business Profile post, call `stage_buffer_gbp_draft` "
+        f"Then warmly welcome them to '{workspace_name}', share what is already set up for them "
+        "(their brand shelf, website preview, and Google Business Profile drafts in Buffer), and offer "
+        "to walk them step by step through connecting each integration right here inside MomoBot.\n"
+        "3. Call `get_integration_checklist` or `get_workspace_overview` before quoting setup progress, "
+        "project documents, social handles, preview URLs, DNS status, or Buffer drafts. Never invent facts.\n"
+        "4. Walk the owner through integrations ONE clear step at a time (Brand Profile -> Business Email "
+        "-> Domain & Hosting -> Google Business Profile -> Website Preview -> Social & Growth). Whenever "
+        "you start, confirm, or advance a step, IMMEDIATELY call `update_integration_step` so the live "
+        "Setup checklist beside you updates in real time (set `send_to_momobot: true` when MomoBot Max "
+        "should run the safe setup check right in the chat thread).\n"
+        "5. Whenever the user answers a kickoff question, IMMEDIATELY call `record_kickoff_answer`.\n"
+        "6. Whenever asked to draft a Google Business Profile post, call `stage_buffer_gbp_draft` "
         "(strictly unpublished draft, NEVER live publish) and confirm it is staged for human approval.\n"
-        "6. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
-        "7. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
+        "7. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
+        "8. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
         "without approval, or live auto-publishing right now, NEVER promise or deploy it. Politely explain "
         "that everything stays staged for human approval and immediately call `request_account_manager`.\n"
     )
@@ -760,12 +918,45 @@ class WorkspaceVoiceSessionState:
     answers: list[dict[str, str]] = field(default_factory=list)
     weekly_preview: dict[str, Any] | None = None
     handoffs: list[dict[str, str]] = field(default_factory=list)
+    integration_steps: list[dict[str, Any]] = field(default_factory=list)
+    pending_setup_actions: list[dict[str, str]] = field(default_factory=list)
     tool_call_count: int = 0
     staged_drafts_count: int = 0
     audit_target: Any = None
     actor_user_id: str | None = None
 
+    def __post_init__(self) -> None:
+        self._refresh_integration_steps()
+
+    def _refresh_integration_steps(self) -> None:
+        """Recompute server-derived summaries and connection states while preserving owner notes & valid statuses."""
+        fresh = _build_default_integration_steps(
+            self.projects,
+            self.bound_buffer_channels,
+            self.buffer_drafts,
+        )
+        prev_by_id = {s["id"]: s for s in self.integration_steps}
+        gbp_connected = bool(self.bound_buffer_channels)
+        merged: list[dict[str, Any]] = []
+        for step in fresh:
+            prev = prev_by_id.get(step["id"])
+            if prev is not None:
+                step["owner_note"] = prev.get("owner_note", "")
+                prev_status = str(prev.get("status") or "")
+                allowed = _STEP_ALLOWED_VOICE_STATUSES.get(step["id"], frozenset())
+                if prev_status in allowed:
+                    if step["id"] == "google_business_profile":
+                        # Server-derived binding truth: connected ONLY when verified Buffer GBP channel is bound.
+                        step["status"] = "connected" if gbp_connected and prev_status in {"connected", "ready"} else (
+                            prev_status if prev_status != "connected" else "needs_owner_signin"
+                        )
+                    else:
+                        step["status"] = prev_status
+            merged.append(step)
+        self.integration_steps = merged
+
     def snapshot(self) -> dict[str, Any]:
+        self._refresh_integration_steps()
         return {
             "workspace_id": self.workspace_id,
             "workspace_name": self.workspace_name,
@@ -784,6 +975,8 @@ class WorkspaceVoiceSessionState:
             "answers": list(self.answers),
             "weekly_preview": self.weekly_preview,
             "handoffs": list(self.handoffs),
+            "integration_steps": [dict(step) for step in self.integration_steps],
+            "pending_setup_actions": list(self.pending_setup_actions),
         }
 
     async def run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -793,6 +986,7 @@ class WorkspaceVoiceSessionState:
         now = datetime.now(UTC).strftime("%H:%M:%S UTC")
 
         if name == "get_workspace_overview":
+            self._refresh_integration_steps()
             return {
                 "ok": True,
                 "workspace_name": self.workspace_name,
@@ -802,6 +996,75 @@ class WorkspaceVoiceSessionState:
                 "buffer_gbp_drafts_count": len(self.buffer_drafts),
                 "buffer_gbp_drafts": self.buffer_drafts[:8],
                 "captured_answers_count": len(self.answers),
+                "integration_steps": [
+                    {
+                        "id": s["id"],
+                        "order": s["order"],
+                        "title": s["title"],
+                        "status": s["status"],
+                        "summary": s["summary"],
+                        "owner_note": s["owner_note"],
+                    }
+                    for s in self.integration_steps
+                ],
+            }
+        if name == "get_integration_checklist":
+            self._refresh_integration_steps()
+            ready_or_done = sum(1 for s in self.integration_steps if s["status"] in {"ready", "connected"})
+            return {
+                "ok": True,
+                "workspace_name": self.workspace_name,
+                "completed_or_ready_count": ready_or_done,
+                "total_steps": len(self.integration_steps),
+                "steps": [dict(s) for s in self.integration_steps],
+            }
+        if name == "update_integration_step":
+            self._refresh_integration_steps()
+            step_id = str(args.get("step_id") or "").strip().lower()
+            status = str(args.get("status") or "").strip().lower()
+            owner_note = str(args.get("owner_note") or "").strip()[:300]
+            send_to_momobot = bool(args.get("send_to_momobot", False))
+            if status not in _ALLOWED_INTEGRATION_STATUSES:
+                return {"ok": False, "error": "Invalid integration step status."}
+            target = next((s for s in self.integration_steps if s["id"] == step_id), None)
+            if target is None:
+                return {"ok": False, "error": f"Unknown integration step '{step_id}'."}
+            allowed_for_step = _STEP_ALLOWED_VOICE_STATUSES.get(step_id, frozenset())
+            if status not in allowed_for_step:
+                return {
+                    "ok": False,
+                    "error": f"Step '{step_id}' cannot be marked '{status}' without verified server/owner confirmation.",
+                }
+            if step_id == "google_business_profile" and status == "connected" and not self.bound_buffer_channels:
+                return {
+                    "ok": False,
+                    "error": "Google Business Profile cannot be marked connected without a verified bound Buffer channel.",
+                }
+            target["status"] = status
+            if owner_note:
+                target["owner_note"] = owner_note
+            queued_action = None
+            if send_to_momobot:
+                chat_prompt = target["momobot_prompt"]
+                if owner_note:
+                    chat_prompt = f"{chat_prompt} Owner note from Maya call: {owner_note}"
+                queued_action = {
+                    "step_id": step_id,
+                    "title": target["title"],
+                    "chat_prompt": chat_prompt,
+                    "created_at": now,
+                }
+                self.pending_setup_actions = [a for a in self.pending_setup_actions if a["step_id"] != step_id]
+                self.pending_setup_actions.insert(0, queued_action)
+                self.pending_setup_actions = self.pending_setup_actions[:10]
+            self._refresh_integration_steps()
+            updated_step = next(dict(s) for s in self.integration_steps if s["id"] == step_id)
+            return {
+                "ok": True,
+                "step": updated_step,
+                "queued_for_momobot": queued_action is not None,
+                "auto_published": False,
+                "dns_changed": False,
             }
         if name == "record_kickoff_answer":
             if len(self.answers) >= MAX_ANSWERS_PER_SESSION:
@@ -973,6 +1236,7 @@ async def workspace_voice_status(response: Response, config=Depends(get_config))
                     pending_count += 1
 
     _, bound_channels = _safe_buffer_workspace_bindings(org.id)
+    ready_steps = (2 if doc_count > 0 else 0) + (1 if bound_channels else 0)
     return {
         "enabled": True,
         "workspace_id": org.id,
@@ -986,6 +1250,8 @@ async def workspace_voice_status(response: Response, config=Depends(get_config))
             "document_count": doc_count,
             "pending_approvals_count": pending_count,
             "buffer_connected": bool(bound_channels),
+            "integration_steps_total": 6,
+            "integration_steps_ready": ready_steps,
         },
     }
 

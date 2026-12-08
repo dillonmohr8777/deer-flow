@@ -6,6 +6,9 @@ import { cn } from "@/lib/utils";
 
 const PORTRAIT_URL = "/momentum/voice/maya-account-manager.webp";
 const DEPTH_URL = "/momentum/voice/maya-depth.png";
+const IDLE_VIDEO_URL = "/momentum/voice/maya-idle-loop.mp4";
+const SPEAKING_VIDEO_URL = "/momentum/voice/maya-speaking-loop.mp4";
+const HALO_BAR_COUNT = 36;
 
 const COLS = 96;
 const ROWS = 72;
@@ -429,9 +432,14 @@ export function MayaLivingAvatar({
 }: MayaLivingAvatarProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const idleVideoRef = useRef<HTMLVideoElement | null>(null);
+  const speakingVideoRef = useRef<HTMLVideoElement | null>(null);
   const speakingRef = useRef(speaking);
   const audioLevelRef = useRef(audioLevel);
-  const [renderMode, setRenderMode] = useState<"poster" | "webgl">("poster");
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [renderMode, setRenderMode] = useState<"video" | "poster" | "webgl">(
+    "video",
+  );
 
   useEffect(() => {
     speakingRef.current = speaking;
@@ -443,7 +451,26 @@ export function MayaLivingAvatar({
       : 0;
   }, [audioLevel]);
 
+  const isActivelyTalking = speaking || audioLevel > 0.045;
+
   useEffect(() => {
+    if (videoFailed) return;
+    const idleEl = idleVideoRef.current;
+    const talkEl = speakingVideoRef.current;
+    if (idleEl) {
+      idleEl.muted = true;
+      void idleEl.play?.().catch(() => undefined);
+    }
+    if (talkEl) {
+      talkEl.muted = true;
+      const clamped = Number.isFinite(audioLevel) ? clamp(audioLevel, 0, 1) : 0;
+      talkEl.playbackRate = isActivelyTalking ? 0.94 + clamped * 0.24 : 0.95;
+      void talkEl.play?.().catch(() => undefined);
+    }
+  }, [audioLevel, isActivelyTalking, videoFailed]);
+
+  useEffect(() => {
+    if (!videoFailed) return;
     const stageEl = stageRef.current;
     const canvasEl = canvasRef.current;
     if (!stageEl || !canvasEl || typeof window === "undefined") return;
@@ -775,14 +802,18 @@ export function MayaLivingAvatar({
         }
       }
     };
-  }, []);
+  }, [videoFailed]);
+
+  const clampedEnergy = Number.isFinite(audioLevel)
+    ? clamp(audioLevel, 0, 1)
+    : 0;
 
   return (
     <div
       ref={stageRef}
       data-testid="maya-living-avatar"
-      data-render-mode={renderMode}
-      data-speaking={speaking ? "true" : "false"}
+      data-render-mode={videoFailed ? renderMode : "video"}
+      data-speaking={isActivelyTalking ? "true" : "false"}
       className={cn(
         "relative overflow-hidden bg-[#0E1417] select-none",
         variant === "mini"
@@ -796,17 +827,114 @@ export function MayaLivingAvatar({
         alt="Maya, your Momentum Digital AI Account Manager"
         className={cn(
           "h-full w-full object-cover object-top transition-opacity duration-300",
-          renderMode === "webgl" ? "opacity-0" : "opacity-100",
+          !videoFailed || renderMode === "webgl" ? "opacity-0" : "opacity-100",
         )}
       />
-      <canvas
-        ref={canvasRef}
+
+      {!videoFailed && (
+        <>
+          <video
+            ref={idleVideoRef}
+            data-testid="maya-video-idle"
+            src={IDLE_VIDEO_URL}
+            poster={PORTRAIT_URL}
+            autoPlay
+            loop
+            muted
+            playsInline
+            preload="auto"
+            onError={() => {
+              setVideoFailed(true);
+              setRenderMode("poster");
+            }}
+            className={cn(
+              "pointer-events-none absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-200",
+              isActivelyTalking ? "opacity-0" : "opacity-100",
+            )}
+          />
+          <video
+            ref={speakingVideoRef}
+            data-testid="maya-video-speaking"
+            src={SPEAKING_VIDEO_URL}
+            poster={PORTRAIT_URL}
+            autoPlay
+            loop
+            muted
+            playsInline
+            preload="auto"
+            onError={() => {
+              setVideoFailed(true);
+              setRenderMode("poster");
+            }}
+            className={cn(
+              "pointer-events-none absolute inset-0 h-full w-full object-cover object-top transition-opacity duration-200",
+              isActivelyTalking ? "opacity-100" : "opacity-0",
+            )}
+          />
+        </>
+      )}
+
+      {videoFailed && (
+        <canvas
+          ref={canvasRef}
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300",
+            renderMode === "webgl" ? "opacity-100" : "opacity-0",
+          )}
+        />
+      )}
+
+      {/* Signature Momentum radial voice-frequency ring when Maya speaks */}
+      <svg
         aria-hidden="true"
+        viewBox="0 0 240 240"
         className={cn(
-          "pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300",
-          renderMode === "webgl" ? "opacity-100" : "opacity-0",
+          "pointer-events-none absolute inset-0 m-auto transition-opacity duration-200",
+          variant === "mini" ? "h-[92%] w-[92%]" : "h-[94%] w-[94%]",
+          isActivelyTalking ? "opacity-80" : "opacity-25",
         )}
-      />
+      >
+        <circle
+          cx="120"
+          cy="120"
+          r="102"
+          fill="none"
+          stroke={isActivelyTalking ? "#E27113" : "#3897CC"}
+          strokeWidth={variant === "mini" ? 1.4 : 1.1}
+          strokeDasharray="4 7"
+          opacity={isActivelyTalking ? 0.55 : 0.35}
+        />
+        {Array.from({ length: HALO_BAR_COUNT }).map((_, i) => {
+          const angle = (i / HALO_BAR_COUNT) * TAU - Math.PI / 2;
+          const wave = isActivelyTalking
+            ? 0.35 +
+              0.65 *
+                Math.abs(Math.sin(i * 0.7 + clampedEnergy * 11.0)) *
+                Math.max(0.3, clampedEnergy)
+            : 0.12;
+          const r1 = 104;
+          const r2 = r1 + (variant === "mini" ? 7 : 12) * wave;
+          const x1 = 120 + r1 * Math.cos(angle);
+          const y1 = 120 + r1 * Math.sin(angle);
+          const x2 = 120 + r2 * Math.cos(angle);
+          const y2 = 120 + r2 * Math.sin(angle);
+          const accent = i % 6 === 0;
+          return (
+            <line
+              key={i}
+              x1={x1.toFixed(1)}
+              y1={y1.toFixed(1)}
+              x2={x2.toFixed(1)}
+              y2={y2.toFixed(1)}
+              stroke={accent ? "#E27113" : "#3897CC"}
+              strokeWidth={variant === "mini" ? 2.2 : 2.0}
+              strokeLinecap="round"
+              opacity={isActivelyTalking ? 0.85 : 0.35}
+            />
+          );
+        })}
+      </svg>
     </div>
   );
 }
