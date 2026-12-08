@@ -245,6 +245,30 @@ describe("WorkspaceVoiceAgent inside MomoBot Max chat", () => {
     ).toBeTruthy();
   });
 
+  it("renders always-on living mini avatar mode and expands back to center stage", () => {
+    const onModeChange = rs.fn();
+    render(
+      <WorkspaceVoiceDrawer
+        open={true}
+        mode="mini"
+        workspaceName="Synthetic Sandbox"
+        accountIntro={{
+          project_count: 2,
+          project_names: [],
+          document_count: 12,
+          pending_approvals_count: 3,
+          buffer_connected: true,
+        }}
+        onModeChange={onModeChange}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByTestId("workspace-voice-mini")).toBeTruthy();
+    expect(screen.getByTestId("maya-living-avatar")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("workspace-voice-expand"));
+    expect(onModeChange).toHaveBeenCalledWith("center");
+  });
+
   it("formats a plain-English workspace chat brief without em dashes", () => {
     const brief = buildWorkspaceVoiceChatBrief(
       "Synthetic Workspace",

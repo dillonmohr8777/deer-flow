@@ -157,6 +157,9 @@ async def test_status_fails_closed_without_key_or_explicit_org_allowlist(org_wor
         assert body["enabled"] is True
         assert body["workspace_id"] == ORG_S
         assert body["workspace_name"] == "Shared S"
+        assert body["persona_name"] == "Maya"
+        assert body["voice"] == "Aoede"
+        assert body["account_intro"]["project_count"] == 0
         assert SYNTHETIC_API_KEY not in allowed.text
 
 

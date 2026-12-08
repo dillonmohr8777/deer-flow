@@ -2,8 +2,10 @@
 
 import { useQuery } from "@tanstack/react-query";
 import {
+  Maximize2Icon,
   MicIcon,
   MicOffIcon,
+  Minimize2Icon,
   PhoneOffIcon,
   SendIcon,
   SparklesIcon,
@@ -13,18 +15,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/workspace/tooltip";
+import { MayaLivingAvatar } from "@/components/workspace/voice/maya-living-avatar";
 import { MomoVideoStage } from "@/components/workspace/voice/momo-video-stage";
 import { isVerbalConsentDecline } from "@/components/workspace/voice/talk-to-momo-panel";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 import { cn } from "@/lib/utils";
 
+export type WorkspaceVoiceAccountIntro = {
+  project_count: number;
+  project_names: string[];
+  document_count: number;
+  pending_approvals_count: number;
+  buffer_connected: boolean;
+};
+
 export type WorkspaceVoiceStatus = {
   enabled: boolean;
   workspace_id?: string;
   workspace_name?: string;
+  persona_name?: string;
   voice?: string;
   consent?: string;
+  account_intro?: WorkspaceVoiceAccountIntro;
 };
 
 export type WorkspaceVoiceProject = {
@@ -89,6 +102,7 @@ export type VoiceChatEntry = {
   toolName?: string;
 };
 
+export type WorkspaceVoiceDisplayMode = "center" | "mini";
 type DrawerTab = "transcript" | "kickoff" | "buffer" | "workspace";
 type ConnectionPhase = "idle" | "connecting" | "live" | "declined" | "error";
 
@@ -208,7 +222,7 @@ export function buildWorkspaceVoiceChatBrief(
   if (spoken.length > 0) {
     lines.push("", "Recent voice transcript:");
     for (const item of spoken) {
-      const label = item.speaker === "person" ? "User" : "Momo";
+      const label = item.speaker === "person" ? "User" : "Maya";
       lines.push(`- ${label}: ${item.text}`);
     }
   }
@@ -228,7 +242,7 @@ export function WorkspaceVoiceTrigger({
   live: boolean;
   onToggle: () => void;
 }) {
-  const label = open ? "Close Voice Agent" : "Open Live Voice Agent";
+  const label = open ? "Hide Maya Live Agent" : "Show Maya Live Agent";
   return (
     <Tooltip content={label}>
       <Button
@@ -247,15 +261,16 @@ export function WorkspaceVoiceTrigger({
       >
         <span className="relative flex items-center">
           <MicIcon className="size-4" />
-          {live && (
-            <span
-              className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[#E27113]"
-              aria-hidden="true"
-            />
-          )}
+          <span
+            className={cn(
+              "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+              live ? "bg-[#E27113]" : "bg-emerald-400",
+            )}
+            aria-hidden="true"
+          />
         </span>
         <span className="hidden sm:inline">
-          {live ? "Voice Live" : "Voice Agent"}
+          {live ? "Maya Live" : "Maya AM"}
         </span>
       </Button>
     </Tooltip>
@@ -264,14 +279,20 @@ export function WorkspaceVoiceTrigger({
 
 export function WorkspaceVoiceDrawer({
   open,
+  mode = "center",
   workspaceName,
+  accountIntro,
+  onModeChange,
   onClose,
   onLiveChange,
   onSendToChat,
   chatBusy = false,
 }: {
   open: boolean;
+  mode?: WorkspaceVoiceDisplayMode;
   workspaceName: string;
+  accountIntro?: WorkspaceVoiceAccountIntro;
+  onModeChange?: (next: WorkspaceVoiceDisplayMode) => void;
   onClose: () => void;
   onLiveChange?: (live: boolean) => void;
   onSendToChat?: (summary: string) => void;
@@ -288,6 +309,7 @@ export function WorkspaceVoiceDrawer({
   const [state, setState] = useState<WorkspaceVoiceState>({
     ...EMPTY_STATE,
     workspace_name: workspaceName,
+    buffer_connected: accountIntro?.buffer_connected ?? false,
   });
   const [entries, setEntries] = useState<VoiceChatEntry[]>([]);
   const [micWarning, setMicWarning] = useState<string | null>(null);
@@ -296,6 +318,7 @@ export function WorkspaceVoiceDrawer({
   const mutedRef = useRef(false);
   const consentDeclinedRef = useRef(false);
   const createdLiveBufferDraftRef = useRef(false);
+  const queuedPromptRef = useRef<string | null>(null);
   const priorPersonLinesRef = useRef(0);
   const pendingInputRef = useRef("");
   const pendingOutputRef = useRef("");
@@ -402,6 +425,7 @@ export function WorkspaceVoiceDrawer({
 
   const applyConsentWithdrawal = useCallback(() => {
     consentDeclinedRef.current = true;
+    queuedPromptRef.current = null;
     stopAudioAndSocket();
     if (mountedRef.current) {
       setEntries([]);
@@ -549,7 +573,7 @@ export function WorkspaceVoiceDrawer({
       !navigator.mediaDevices?.getUserMedia
     ) {
       setMicWarning(
-        "Microphone unavailable in this browser. You can still type below to talk to Momo.",
+        "Microphone unavailable in this browser. You can still type below to talk to Maya.",
       );
       return;
     }
@@ -595,123 +619,148 @@ export function WorkspaceVoiceDrawer({
     } catch {
       if (mountedRef.current) {
         setMicWarning(
-          "Microphone access was skipped. Type below to talk to Momo with live audio replies.",
+          "Microphone access was skipped. Type below to talk to Maya with live voice replies.",
         );
       }
     }
   }, []);
 
-  const startSession = useCallback(() => {
-    stopAudioAndSocket();
-    consentDeclinedRef.current = false;
-    createdLiveBufferDraftRef.current = false;
-    priorPersonLinesRef.current = 0;
-    pendingInputRef.current = "";
-    pendingOutputRef.current = "";
-    setErrorMessage(null);
-    setMicWarning(null);
-    setPhase("connecting");
+  const startSession = useCallback(
+    (initialPrompt?: string) => {
+      stopAudioAndSocket();
+      consentDeclinedRef.current = false;
+      createdLiveBufferDraftRef.current = false;
+      const trimmedInit = initialPrompt?.trim();
+      queuedPromptRef.current =
+        trimmedInit && trimmedInit.length > 0 ? trimmedInit : null;
+      priorPersonLinesRef.current = 0;
+      pendingInputRef.current = "";
+      pendingOutputRef.current = "";
+      setErrorMessage(null);
+      setMicWarning(null);
+      setPhase("connecting");
 
-    const sock = new WebSocket(workspaceVoiceWsURL());
-    wsRef.current = sock;
+      const sock = new WebSocket(workspaceVoiceWsURL());
+      wsRef.current = sock;
 
-    sock.onmessage = (event) => {
-      if (!mountedRef.current || consentDeclinedRef.current) return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const kind = msg.type;
-      if (
-        kind === "state_update" &&
-        msg.state &&
-        typeof msg.state === "object"
-      ) {
-        setState(msg.state as WorkspaceVoiceState);
-      } else if (kind === "ready") {
-        setPhase("live");
-        if (typeof msg.consent === "string") {
-          setLatestCaption(msg.consent);
+      sock.onmessage = (event) => {
+        if (!mountedRef.current || consentDeclinedRef.current) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          return;
         }
-        void startMicCapture(sock);
-      } else if (kind === "input_transcript" && typeof msg.text === "string") {
-        pendingInputRef.current += msg.text;
-        const preview = pendingInputRef.current.trim();
+        const kind = msg.type;
         if (
-          preview &&
-          isVerbalConsentDecline(
-            { id: "live-in", speaker: "person", text: preview, final: true },
-            priorPersonLinesRef.current,
-          )
+          kind === "state_update" &&
+          msg.state &&
+          typeof msg.state === "object"
         ) {
+          setState(msg.state as WorkspaceVoiceState);
+        } else if (kind === "ready") {
+          setPhase("live");
+          if (typeof msg.consent === "string") {
+            setLatestCaption(msg.consent);
+          }
+          void startMicCapture(sock);
+          const pendingPrompt = queuedPromptRef.current;
+          if (pendingPrompt && sock.readyState === WebSocket.OPEN) {
+            queuedPromptRef.current = null;
+            setEntries((prev) => [
+              ...prev,
+              {
+                id: `person-${Date.now()}`,
+                speaker: "person",
+                text: pendingPrompt,
+              },
+            ]);
+            sock.send(JSON.stringify({ type: "text", text: pendingPrompt }));
+          }
+        } else if (
+          kind === "input_transcript" &&
+          typeof msg.text === "string"
+        ) {
+          pendingInputRef.current += msg.text;
+          const preview = pendingInputRef.current.trim();
+          if (
+            preview &&
+            isVerbalConsentDecline(
+              { id: "live-in", speaker: "person", text: preview, final: true },
+              priorPersonLinesRef.current,
+            )
+          ) {
+            flushPendingTranscript("person");
+          }
+        } else if (
+          kind === "output_transcript" &&
+          typeof msg.text === "string"
+        ) {
+          if (pendingInputRef.current.trim()) {
+            flushPendingTranscript("person");
+          }
+          pendingOutputRef.current += msg.text;
+          setLatestCaption(pendingOutputRef.current.trim());
+        } else if (kind === "audio" && typeof msg.data === "string") {
+          schedulePcm24kAudio(msg.data);
+        } else if (kind === "interrupted") {
+          stopPlaybackNodes();
+          if (pendingOutputRef.current.trim()) {
+            flushPendingTranscript("momo");
+          }
+        } else if (kind === "turn_complete") {
           flushPendingTranscript("person");
-        }
-      } else if (kind === "output_transcript" && typeof msg.text === "string") {
-        if (pendingInputRef.current.trim()) {
-          flushPendingTranscript("person");
-        }
-        pendingOutputRef.current += msg.text;
-        setLatestCaption(pendingOutputRef.current.trim());
-      } else if (kind === "audio" && typeof msg.data === "string") {
-        schedulePcm24kAudio(msg.data);
-      } else if (kind === "interrupted") {
-        stopPlaybackNodes();
-        if (pendingOutputRef.current.trim()) {
           flushPendingTranscript("momo");
+        } else if (kind === "tool_event" && typeof msg.name === "string") {
+          const toolResult =
+            msg.result && typeof msg.result === "object"
+              ? (msg.result as Record<string, unknown>)
+              : null;
+          if (
+            msg.name === "stage_buffer_gbp_draft" &&
+            toolResult?.live_buffer === true
+          ) {
+            createdLiveBufferDraftRef.current = true;
+          }
+          setEntries((prev) => [
+            ...prev,
+            {
+              id: `tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              speaker: "tool",
+              toolName: msg.name as string,
+              text: `Ran ${msg.name as string}`,
+            },
+          ]);
+        } else if (kind === "error" && typeof msg.message === "string") {
+          setErrorMessage(msg.message);
+          setPhase("error");
         }
-      } else if (kind === "turn_complete") {
-        flushPendingTranscript("person");
-        flushPendingTranscript("momo");
-      } else if (kind === "tool_event" && typeof msg.name === "string") {
-        const toolResult =
-          msg.result && typeof msg.result === "object"
-            ? (msg.result as Record<string, unknown>)
-            : null;
-        if (
-          msg.name === "stage_buffer_gbp_draft" &&
-          toolResult?.live_buffer === true
-        ) {
-          createdLiveBufferDraftRef.current = true;
-        }
-        setEntries((prev) => [
-          ...prev,
-          {
-            id: `tool-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            speaker: "tool",
-            toolName: msg.name as string,
-            text: `Ran ${msg.name as string}`,
-          },
-        ]);
-      } else if (kind === "error" && typeof msg.message === "string") {
-        setErrorMessage(msg.message);
+      };
+
+      sock.onerror = () => {
+        if (!mountedRef.current || consentDeclinedRef.current) return;
+        setErrorMessage("Could not connect to live workspace voice.");
         setPhase("error");
-      }
-    };
+      };
 
-    sock.onerror = () => {
-      if (!mountedRef.current || consentDeclinedRef.current) return;
-      setErrorMessage("Could not connect to live workspace voice.");
-      setPhase("error");
-    };
-
-    sock.onclose = () => {
-      if (!mountedRef.current || consentDeclinedRef.current) return;
-      if (wsRef.current === sock) {
-        wsRef.current = null;
-        setPhase((prev) =>
-          prev === "error" || prev === "declined" ? prev : "idle",
-        );
-      }
-    };
-  }, [
-    flushPendingTranscript,
-    schedulePcm24kAudio,
-    startMicCapture,
-    stopAudioAndSocket,
-    stopPlaybackNodes,
-  ]);
+      sock.onclose = () => {
+        if (!mountedRef.current || consentDeclinedRef.current) return;
+        if (wsRef.current === sock) {
+          wsRef.current = null;
+          setPhase((prev) =>
+            prev === "error" || prev === "declined" ? prev : "idle",
+          );
+        }
+      };
+    },
+    [
+      flushPendingTranscript,
+      schedulePcm24kAudio,
+      startMicCapture,
+      stopAudioAndSocket,
+      stopPlaybackNodes,
+    ],
+  );
 
   const endSession = useCallback(() => {
     flushPendingTranscript("person");
@@ -720,19 +769,21 @@ export function WorkspaceVoiceDrawer({
     setPhase("idle");
   }, [flushPendingTranscript, stopAudioAndSocket]);
 
-  const handleSendText = useCallback(
-    (event: React.FormEvent) => {
-      event.preventDefault();
-      const text = textInput.trim();
+  const sendLivePrompt = useCallback(
+    (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
       const sock = wsRef.current;
-      if (!text || sock?.readyState !== WebSocket.OPEN) return;
+      if (sock?.readyState !== WebSocket.OPEN) {
+        startSession(text);
+        return;
+      }
 
       const declined = isVerbalConsentDecline(
         { id: "typed-person", speaker: "person", text, final: true },
         priorPersonLinesRef.current,
       );
       priorPersonLinesRef.current += 1;
-      setTextInput("");
 
       if (declined) {
         applyConsentWithdrawal();
@@ -749,7 +800,20 @@ export function WorkspaceVoiceDrawer({
       ]);
       sock.send(JSON.stringify({ type: "text", text }));
     },
-    [applyConsentWithdrawal, textInput],
+    [applyConsentWithdrawal, startSession],
+  );
+
+  const handleSendText = useCallback(
+    (event: React.FormEvent) => {
+      event.preventDefault();
+      const text = textInput.trim();
+      if (!text) return;
+      const sock = wsRef.current;
+      if (sock?.readyState !== WebSocket.OPEN) return;
+      setTextInput("");
+      sendLivePrompt(text);
+    },
+    [sendLivePrompt, textInput],
   );
 
   const canSendBrief = useMemo(
@@ -780,28 +844,129 @@ export function WorkspaceVoiceDrawer({
       entries,
     );
     onSendToChat(summary);
-  }, [canSendBrief, entries, onSendToChat, state, workspaceName]);
+    onModeChange?.("mini");
+  }, [canSendBrief, entries, onModeChange, onSendToChat, state, workspaceName]);
 
   if (!open) {
     return null;
   }
 
+  const resolvedName = state.workspace_name || workspaceName;
+  const projectCount =
+    state.projects.length > 0
+      ? state.projects.length
+      : (accountIntro?.project_count ?? 0);
+  const liveDocCount = state.projects.reduce(
+    (acc, p) => acc + p.document_count,
+    0,
+  );
+  const docCount =
+    liveDocCount > 0 ? liveDocCount : (accountIntro?.document_count ?? 0);
   const pendingApprovals = state.approvals.filter(
     (item) => item.status === "pending",
   );
+  const pendingCount =
+    pendingApprovals.length > 0
+      ? pendingApprovals.length
+      : (accountIntro?.pending_approvals_count ?? 0);
+  const bufferReady =
+    state.buffer_connected || Boolean(accountIntro?.buffer_connected);
+
+  // Always-on living, breathing mini-person floating presence while chatting!
+  if (mode === "mini") {
+    return (
+      <aside
+        aria-label="Maya always-on mini account manager"
+        data-testid="workspace-voice-mini"
+        className="fixed right-4 bottom-24 z-40 w-44 overflow-hidden rounded-2xl border border-[#2B373E] bg-[#0E1417] text-[#F4F1EC] shadow-2xl"
+      >
+        <div className="relative h-36 w-full">
+          <MayaLivingAvatar
+            speaking={speaking}
+            audioLevel={audioLevel}
+            variant="mini"
+            className="rounded-none"
+          />
+          <div className="absolute top-2 left-2 flex items-center gap-1.5 rounded-full bg-[#0E1417]/85 px-2 py-0.5 text-[10px] font-semibold backdrop-blur-sm">
+            <span
+              className={cn(
+                "size-2 rounded-full",
+                phase === "live" ? "bg-[#E27113]" : "bg-emerald-400",
+              )}
+              aria-hidden="true"
+            />
+            <span>{phase === "live" ? "Maya Live" : "Maya Online"}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Expand Maya to center stage"
+            data-testid="workspace-voice-expand"
+            onClick={() => onModeChange?.("center")}
+            className="absolute top-2 right-2 rounded-full bg-[#0E1417]/85 p-1 text-[#F4F1EC] hover:bg-[#1A2226]"
+          >
+            <Maximize2Icon className="size-3.5" />
+          </button>
+        </div>
+        <div className="flex items-center justify-between gap-1 border-t border-[#1F2A30] px-2.5 py-2">
+          {phase === "live" ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setMuted((prev) => !prev)}
+                data-testid="workspace-voice-mute"
+                className="h-6 flex-1 border-[#2B373E] bg-[#1A2226] px-2 text-[11px] text-[#F4F1EC]"
+              >
+                {muted ? "Unmute" : "Mute"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={endSession}
+                data-testid="workspace-voice-end"
+                className="h-6 px-2 text-[11px]"
+              >
+                End
+              </Button>
+            </>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                onModeChange?.("center");
+                startSession(
+                  `Hi Maya, please introduce the ${resolvedName} account and our live status inside MomoBot.`,
+                );
+              }}
+              data-testid="workspace-voice-mini-talk"
+              className="h-6 w-full gap-1 bg-[#E27113] px-2 text-[11px] text-white hover:bg-[#c8610e]"
+            >
+              <MicIcon className="size-3" />
+              Talk to Maya
+            </Button>
+          )}
+        </div>
+      </aside>
+    );
+  }
 
   return (
     <section
       aria-label="MomoBot Max Live Voice Agent"
       data-testid="workspace-voice-drawer"
-      className="border-border bg-card/95 mx-auto w-full max-w-(--container-width-md) shrink-0 border-b px-3 py-3 shadow-sm sm:px-4"
+      className="border-border bg-card/95 mx-auto my-2 w-full max-w-4xl shrink-0 rounded-2xl border px-3.5 py-3.5 shadow-md sm:px-5"
     >
-      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <SparklesIcon className="size-4 text-[#E27113]" />
-          <span className="text-sm font-semibold">Momo Live Voice Agent</span>
+          <span className="text-sm font-semibold">
+            Maya · Live AI Account Manager
+          </span>
           <span className="text-muted-foreground text-xs">
-            · {state.workspace_name || workspaceName}
+            · {resolvedName}
           </span>
           <span
             className={cn(
@@ -812,7 +977,7 @@ export function WorkspaceVoiceDrawer({
                   ? "bg-[#3897CC]/15 text-[#3897CC]"
                   : phase === "error" || phase === "declined"
                     ? "bg-destructive/15 text-destructive"
-                    : "bg-muted text-muted-foreground",
+                    : "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
             )}
             data-testid="workspace-voice-phase"
           >
@@ -824,7 +989,7 @@ export function WorkspaceVoiceDrawer({
                   ? "Consent withdrawn"
                   : phase === "error"
                     ? "Disconnected"
-                    : "Ready"}
+                    : "Always On"}
           </span>
         </div>
 
@@ -863,7 +1028,7 @@ export function WorkspaceVoiceDrawer({
               type="button"
               size="sm"
               disabled={phase === "connecting"}
-              onClick={startSession}
+              onClick={() => startSession()}
               data-testid="workspace-voice-start"
               className="h-7 gap-1 bg-[#E27113] px-3 text-xs text-white hover:bg-[#c8610e]"
             >
@@ -885,6 +1050,20 @@ export function WorkspaceVoiceDrawer({
               Send brief to chat
             </Button>
           )}
+          {onModeChange && (
+            <Tooltip content="Dock Maya as mini living avatar">
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Minimize Maya to mini avatar"
+                data-testid="workspace-voice-minimize"
+                onClick={() => onModeChange("mini")}
+              >
+                <Minimize2Icon className="size-4" />
+              </Button>
+            </Tooltip>
+          )}
           <Button
             type="button"
             size="icon-sm"
@@ -897,6 +1076,60 @@ export function WorkspaceVoiceDrawer({
           >
             <XIcon className="size-4" />
           </Button>
+        </div>
+      </div>
+
+      {/* Live Account Intro strip right inside MomoBot Max center stage */}
+      <div className="bg-muted/40 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2B373E]/20 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span>
+            <strong>{projectCount}</strong> project
+            {projectCount === 1 ? "" : "s"}
+          </span>
+          <span>
+            <strong>{docCount}</strong> shelf doc{docCount === 1 ? "" : "s"}
+          </span>
+          <span>
+            <strong>{pendingCount}</strong> pending approval
+            {pendingCount === 1 ? "" : "s"}
+          </span>
+          <span
+            className={cn(
+              "rounded-full px-2 py-0.5 text-[11px] font-medium",
+              bufferReady
+                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                : "bg-muted text-muted-foreground",
+            )}
+          >
+            {bufferReady
+              ? "Buffer GBP Connected (Drafts Held)"
+              : "Buffer GBP Ready to Bind"}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            [
+              "Intro my account",
+              `Hi Maya, please introduce the ${resolvedName} account using get_workspace_overview and walk me through what is staged and ready inside MomoBot.`,
+            ],
+            [
+              "Buffer GBP drafts",
+              "Check our Google Business Profile drafts in Buffer and summarize what is waiting for approval.",
+            ],
+            [
+              "Run kickoff",
+              "Walk me through our kickoff questions one by one and record my answers live.",
+            ],
+          ].map(([label, prompt]) => (
+            <button
+              key={label}
+              type="button"
+              onClick={() => sendLivePrompt(prompt!)}
+              className="bg-background rounded-full border border-[#3897CC]/40 px-2.5 py-0.5 text-[11px] font-medium hover:bg-[#3897CC]/10"
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -914,9 +1147,9 @@ export function WorkspaceVoiceDrawer({
         </div>
       )}
 
-      <div className="grid gap-3 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
+      <div className="grid gap-3 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
         <MomoVideoStage
-          clientName={state.workspace_name || workspaceName}
+          clientName={resolvedName}
           speaking={speaking}
           audioLevel={audioLevel}
           muted={muted}
@@ -950,14 +1183,15 @@ export function WorkspaceVoiceDrawer({
             ))}
           </div>
 
-          <div className="max-h-56 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
+          <div className="max-h-60 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
             {activeTab === "transcript" && (
               <>
                 {entries.length === 0 ? (
                   <p className="text-muted-foreground">
-                    Click &quot;Start live voice&quot; to talk with Momo inside
-                    this workspace. Nothing publishes or changes live DNS
-                    without human approval.
+                    Maya is online and ready to introduce {resolvedName}. Click
+                    &quot;Start live voice&quot; or pick a quick intro prompt
+                    above. Nothing publishes or changes live DNS without human
+                    approval.
                   </p>
                 ) : (
                   entries.map((entry) => (
@@ -974,7 +1208,7 @@ export function WorkspaceVoiceDrawer({
                     >
                       {entry.speaker !== "tool" && (
                         <span className="mr-1.5 font-semibold">
-                          {entry.speaker === "person" ? "You:" : "Momo:"}
+                          {entry.speaker === "person" ? "You:" : "Maya:"}
                         </span>
                       )}
                       {entry.text}
@@ -989,7 +1223,7 @@ export function WorkspaceVoiceDrawer({
                 {state.answers.length === 0 && !state.weekly_preview ? (
                   <p className="text-muted-foreground">
                     Spoken kickoff answers and weekly update previews appear
-                    here live as Momo captures them.
+                    here live as Maya captures them.
                   </p>
                 ) : (
                   <>
@@ -1024,7 +1258,7 @@ export function WorkspaceVoiceDrawer({
               <>
                 <div className="flex items-center justify-between">
                   <span className="font-semibold">
-                    {state.buffer_connected
+                    {bufferReady
                       ? "Buffer GBP Connected"
                       : "Buffer GBP Not Bound"}
                   </span>
@@ -1034,8 +1268,8 @@ export function WorkspaceVoiceDrawer({
                 </div>
                 {state.buffer_drafts.length === 0 ? (
                   <p className="text-muted-foreground">
-                    Ask Momo to stage a Google Business Profile draft and it
-                    will land here strictly as an unpublished draft.
+                    Start live voice to inspect live Buffer GBP drafts or ask
+                    Maya to stage a new unpublished draft.
                   </p>
                 ) : (
                   state.buffer_drafts.map((draft) => (
@@ -1061,8 +1295,7 @@ export function WorkspaceVoiceDrawer({
             {activeTab === "workspace" && (
               <>
                 <div className="font-semibold">
-                  Projects ({state.projects.length}) · Pending Approvals (
-                  {pendingApprovals.length})
+                  Projects ({projectCount}) · Pending Approvals ({pendingCount})
                 </div>
                 {state.projects.map((proj) => (
                   <div
@@ -1110,8 +1343,8 @@ export function WorkspaceVoiceDrawer({
               disabled={phase !== "live"}
               placeholder={
                 phase === "live"
-                  ? "Speak or type to Momo inside this workspace..."
-                  : "Start live voice first to talk or type..."
+                  ? "Speak or type to Maya inside this workspace..."
+                  : "Start live voice or click a prompt above..."
               }
               data-testid="workspace-voice-text-input"
               className="border-input bg-background flex-1 rounded-md border px-2.5 py-1.5 text-xs outline-none focus:border-[#3897CC] disabled:opacity-50"

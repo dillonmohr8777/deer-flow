@@ -42,6 +42,7 @@ import { Tooltip } from "@/components/workspace/tooltip";
 import { useActiveGoal } from "@/components/workspace/use-active-goal";
 import {
   useWorkspaceVoiceStatus,
+  type WorkspaceVoiceDisplayMode,
   WorkspaceVoiceDrawer,
   WorkspaceVoiceTrigger,
 } from "@/components/workspace/voice/workspace-voice-agent";
@@ -198,9 +199,20 @@ export default function ChatPage() {
   const workspaceVoiceEnabled = workspaceVoiceQuery.data?.enabled === true;
   const workspaceVoiceName =
     workspaceVoiceQuery.data?.workspace_name ?? "Workspace";
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(true);
+  const [voiceMode, setVoiceMode] =
+    useState<WorkspaceVoiceDisplayMode>("center");
   const [voiceLive, setVoiceLive] = useState(false);
-  const centeredWelcome = isWelcomeMode && !voiceOpen;
+
+  useEffect(() => {
+    if (!isWelcomeMode) {
+      setVoiceMode("mini");
+    }
+  }, [isWelcomeMode]);
+
+  const centeredWelcome =
+    isWelcomeMode &&
+    !(workspaceVoiceEnabled && voiceOpen && voiceMode === "center");
 
   const {
     thread,
@@ -603,7 +615,10 @@ export default function ChatPage() {
               {workspaceVoiceEnabled && voiceOpen && (
                 <WorkspaceVoiceDrawer
                   open={voiceOpen}
+                  mode={voiceMode}
                   workspaceName={workspaceVoiceName}
+                  accountIntro={workspaceVoiceQuery.data?.account_intro}
+                  onModeChange={setVoiceMode}
                   onClose={() => {
                     setVoiceOpen(false);
                     setVoiceLive(false);
