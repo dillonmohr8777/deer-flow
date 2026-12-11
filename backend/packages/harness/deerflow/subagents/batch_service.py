@@ -258,10 +258,14 @@ class SubagentBatchService:
             app_config = self._app_config or get_app_config()
             from deerflow.tools import get_available_tools
 
+            # Old durable specs may lack the actor; their workspace storage ID is never a human principal.
+            model_authz_context = {key: spec.get(key) for key in ("user_role", "oauth_provider", "oauth_id", "channel_user_id", "is_internal", "authz_attributes")}
+            model_authz_context["user_id"] = spec.get("actor_user_id")
             effective_model = resolve_subagent_model_name(
                 config,
                 spec.get("parent_model"),
                 app_config=app_config,
+                authz_context=model_authz_context,
             )
             # Assemble off-loop: tool assembly may block on MCP cache
             # initialization, which must not stall the calling event loop (issue #5172).
@@ -311,6 +315,8 @@ class SubagentBatchService:
                 tools=tools,
                 app_config=app_config,
                 parent_model=spec.get("parent_model"),
+                model_authz_context=model_authz_context,
+                expected_model_name=effective_model,
                 thread_id=batch["thread_id"],
                 user_id=batch["user_id"],
                 organization_id=batch_org_id,

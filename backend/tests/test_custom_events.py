@@ -116,6 +116,10 @@ class _TaskCallingModel(BaseChatModel):
 async def test_real_task_tool_events_reach_astream_events(monkeypatch):
     """Exercise the real ToolNode/runtime callback context used by task_tool."""
 
+    # task_tool resolves the app config to enforce model permissions; no
+    # config.yaml exists in the test sandbox, so supply an authz-disabled one.
+    monkeypatch.setattr(task_tool_module, "get_app_config", lambda: SimpleNamespace(authorization=SimpleNamespace(enabled=False)))
+
     class _SubagentStatus(Enum):
         COMPLETED = "completed"
 

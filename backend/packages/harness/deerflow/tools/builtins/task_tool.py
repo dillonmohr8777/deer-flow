@@ -910,9 +910,21 @@ async def task_tool(
     # Inherit parent agent's tool_groups so subagents respect the same restrictions
     parent_tool_groups = metadata.get("tool_groups")
     resolved_app_config = runtime_app_config
-    if config.model == "inherit" and parent_model is None and resolved_app_config is None:
+    if resolved_app_config is None:
         resolved_app_config = get_app_config()
-    effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config)
+    model_authz_context = {
+        "user_id": parent_context.get("actor_user_id") or parent_context.get("user_id"),
+        "user_role": user_role,
+        "oauth_provider": oauth_provider,
+        "oauth_id": oauth_id,
+        "channel_user_id": channel_user_id,
+        "is_internal": is_internal,
+        "authz_attributes": authz_attributes,
+    }
+    try:
+        effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config, authz_context=model_authz_context)
+    except ValueError:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error="No authorized model is available for this subagent.")
 
     # Subagents should not have subagent tools enabled (prevent recursive
     # nesting). Ordinary task subagents receive a snapshot of the parent's
@@ -959,6 +971,8 @@ async def task_tool(
         "config": config,
         "tools": tools,
         "parent_model": parent_model,
+        "model_authz_context": model_authz_context,
+        "expected_model_name": effective_model,
         "sandbox_state": sandbox_state,
         "thread_data": thread_data,
         "uploaded_files": uploaded_files,
@@ -1006,7 +1020,10 @@ async def task_tool(
     explicit_capacity = _explicit_execution_capacity.get()
     if explicit_capacity is not None:
         executor_kwargs["execution_capacity"] = explicit_capacity
-    executor = SubagentExecutor(**executor_kwargs)
+    try:
+        executor = SubagentExecutor(**executor_kwargs)
+    except ValueError:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error="Subagent configuration or model permission changed before dispatch.")
 
     from deerflow.runtime.user_context import WorkspaceStorageContext, get_storage_context, reset_storage_context, resolve_organization_id, set_storage_context
 

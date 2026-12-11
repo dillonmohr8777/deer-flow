@@ -3593,7 +3593,9 @@ def test_update_thread_state_preserves_agent_binding_for_manual_compaction(monke
         return SimpleNamespace(model=None, memory_enabled=False)
 
     monkeypatch.setattr(agents_config, "load_agent_config", load_agent_config)
-    monkeypatch.setattr(context_compaction, "get_app_config", lambda: SimpleNamespace(models=[]))
+    from deerflow.config.authorization_config import AuthorizationConfig
+
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(models=[], authorization=AuthorizationConfig()))
     captured: dict[str, object] = {}
 
     class CompactionMiddleware:

@@ -137,6 +137,14 @@ class FakeSubagentStatus(Enum):
     TIMED_OUT = "timed_out"
 
 
+_IMPLICIT_CONFIG = SimpleNamespace(authorization=SimpleNamespace(enabled=False))
+
+
+@pytest.fixture(autouse=True)
+def _default_task_config(monkeypatch):
+    monkeypatch.setattr(task_tool_module, "get_app_config", lambda: _IMPLICIT_CONFIG)
+
+
 def _make_runtime(*, app_config=None) -> SimpleNamespace:
     # Minimal ToolRuntime-like object; task_tool only reads these three attributes.
     context = {"thread_id": "thread-1"}
@@ -1005,7 +1013,7 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     # by SubagentExecutor and injected as conversation items (Codex pattern).
     assert captured["executor_kwargs"]["config"].system_prompt == "Base system prompt"
 
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True)
+    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=True, app_config=_IMPLICIT_CONFIG)
 
     event_types = [e["type"] for e in events]
     assert event_types == ["task_started", "task_running", "task_running", "task_completed"]
@@ -1202,7 +1210,67 @@ def test_task_tool_propagates_tool_groups_to_subagent(monkeypatch, mcp_plugins):
     assert _task_tool_message(output).content == "Task Succeeded. Result: done"
     assert captured["uploaded_files"] == []
     # The key assertion: groups should be propagated from parent metadata
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=parent_tool_groups, subagent_enabled=False, include_upload_tool=True, **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}))
+    get_available_tools.assert_called_once_with(
+        model_name="ark-model",
+        groups=parent_tool_groups,
+        subagent_enabled=False,
+        include_upload_tool=True,
+        app_config=_IMPLICIT_CONFIG,
+        **({"mcp_plugins": mcp_plugins} if mcp_plugins is not None else {}),
+    )
+
+
+def _limited_model_config(allowed):
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    return SimpleNamespace(
+        models=[SimpleNamespace(name=name) for name in ("restricted-worker", "allowed-parent")],
+        authorization=AuthorizationConfig(
+            enabled=True,
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"models": {"allow": allowed}}}},
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("allowed", [["allowed-parent"], []])
+def test_task_tool_checks_named_worker_before_tool_assembly(monkeypatch, allowed):
+    config = _make_subagent_config()
+    config.model = "restricted-worker"
+    app_config = _limited_model_config(allowed)
+    runtime = _make_runtime(app_config=app_config)
+    runtime.context.update(user_role="user", user_id="actor", storage_user_id="shared")
+    runtime.config["metadata"]["model_name"] = "allowed-parent"
+    load_tools = MagicMock(return_value=[])
+    workers = []
+
+    class CapturingExecutor:
+        def __init__(self, **kwargs):
+            workers.append(kwargs)
+
+        def execute_async(self, prompt, task_id=None):
+            return "test-id"
+
+    monkeypatch.setattr(task_tool_module, "get_available_subagent_names", lambda **kwargs: ["general-purpose"])
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: config)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", load_tools)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", CapturingExecutor)
+    monkeypatch.setattr(task_tool_module, "get_background_task_result", lambda *_: _make_result(FakeSubagentStatus.COMPLETED, result="done"))
+    monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda *_: None)
+    monkeypatch.setattr(task_tool_module, "get_stream_writer", lambda: lambda event: None)
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    result = _run_task_tool(runtime=runtime, description="Check", prompt="Example", subagent_type="general-purpose", tool_call_id="test")
+    if allowed:
+        assert _task_tool_message(result).content == "Task Succeeded. Result: done"
+        assert load_tools.call_args.kwargs["model_name"] == workers[0]["expected_model_name"] == "allowed-parent"
+        assert workers[0]["model_authz_context"]["user_id"] == "actor"
+        assert workers[0]["user_id"] == "shared"
+    else:
+        assert "No authorized model" in _task_tool_message(result).content
+        load_tools.assert_not_called()
+        assert not workers
 
 
 def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
@@ -1256,6 +1324,7 @@ def test_task_tool_uses_subagent_model_override_for_tool_loading(monkeypatch):
         groups=None,
         subagent_enabled=False,
         include_upload_tool=False,
+        app_config=_IMPLICIT_CONFIG,
     )
 
 
@@ -1410,7 +1479,7 @@ def test_task_tool_no_tool_groups_passes_none(monkeypatch):
 
     assert _task_tool_message(output).content == "Task Succeeded. Result: ok"
     # No tool_groups in metadata → groups=None (default behavior preserved)
-    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False)
+    get_available_tools.assert_called_once_with(model_name="ark-model", groups=None, subagent_enabled=False, include_upload_tool=False, app_config=_IMPLICIT_CONFIG)
 
 
 def test_task_tool_runtime_none_passes_groups_none(monkeypatch):

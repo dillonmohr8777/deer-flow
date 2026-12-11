@@ -451,6 +451,41 @@ def model_use_allowed(user: User, model_name: str, *, is_internal: bool, fail_cl
         return not fail_closed
 
 
+async def authorize_side_model(
+    request: Request,
+    config: AppConfig,
+    preferred: str | None,
+    *,
+    allow_config_fallback: bool = False,
+) -> str | None:
+    """Resolve an authenticated side request's model before preparing its provider call."""
+    if not config.authorization.enabled:
+        return preferred
+
+    may_use = await request_model_use_check(request, config)
+    candidates = [preferred] if preferred is not None else []
+    if preferred is None or allow_config_fallback:
+        candidates.extend(model.name for model in config.models if model.name != preferred)
+
+    for name in candidates:
+        if config.get_model_config(name) is not None and may_use(name):
+            return name
+    raise HTTPException(status_code=403, detail="No authorized model for this request")
+
+
+async def request_model_use_check(request: Request, config: AppConfig) -> Callable[[str], bool]:
+    """Bind the model action check to the request's authenticated actor."""
+    from app.gateway.deps import get_current_user_from_request
+
+    user = await get_current_user_from_request(request)
+    is_internal = _is_internal_caller(request, user)
+
+    def may_use(name: str) -> bool:
+        return model_use_allowed(user, name, is_internal=is_internal, fail_closed=config.authorization.fail_closed)
+
+    return may_use
+
+
 def resolve_skill_authorization(user: User, *, is_internal: bool) -> tuple[AuthorizationProvider | None, Principal | None]:
     """Return ``(provider, principal)`` for skill-route authorization.
 

@@ -1,7 +1,7 @@
 import asyncio
 from enum import Enum
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -113,6 +113,49 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
 
     kwargs = repository.create_batch.await_args.kwargs
     assert (kwargs["max_live_items"], kwargs["max_running_items"]) == (live, running)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", ["original-actor", None])
+async def test_batch_model_uses_saved_actor_and_closes_before_inference(monkeypatch, actor):
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    spec = _request().execution_spec
+    spec["user_role"] = "user"
+    spec["subagent_config"]["model"] = "restricted"
+    if actor is not None:
+        spec["actor_user_id"] = actor
+    config = SimpleNamespace(
+        models=[SimpleNamespace(name="restricted")],
+        authorization=AuthorizationConfig(
+            enabled=True,
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"models": {"allow": []}}}},
+            ),
+        ),
+    )
+    repository = SimpleNamespace(finalize_item=AsyncMock())
+    load_tools = MagicMock()
+    monkeypatch.setattr("deerflow.tools.get_available_tools", load_tools)
+    instantiate = MagicMock()
+    monkeypatch.setattr(service_module, "SubagentExecutor", instantiate)
+    from deerflow.agents.lead_agent import agent
+
+    captured_users = []
+    original = agent._authorize_model_name
+
+    def authorize(model_name, *, context, app_config):
+        captured_users.append(context["user_id"])
+        return original(model_name, context=context, app_config=app_config)
+
+    monkeypatch.setattr(agent, "_authorize_model_name", authorize)
+    service = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=config)
+    await service._execute_item({"id": "item", "batch": {"id": "batch", "thread_id": "thread", "user_id": "workspace", "execution_spec": spec}})
+    assert repository.finalize_item.await_args.kwargs["succeeded"] is False
+    assert captured_users == [actor]
+    load_tools.assert_not_called()
+    instantiate.assert_not_called()
 
 
 @pytest.mark.asyncio

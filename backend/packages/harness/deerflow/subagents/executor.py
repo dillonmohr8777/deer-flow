@@ -832,6 +832,8 @@ class SubagentExecutor:
         tool_promotion_recorder: Any | None = None,
         tool_progress_recorder: Any | None = None,
         context_snapshot: ParentContextSnapshot | None = None,
+        model_authz_context: Mapping[str, Any] | None = None,
+        expected_model_name: str | None = None,
     ):
         """Initialize the executor.
 
@@ -899,11 +901,25 @@ class SubagentExecutor:
         self.app_config = app_config
         self._resolved_app_config = app_config
         self.parent_model = parent_model
+        self._model_authz_context = (
+            dict(model_authz_context)
+            if model_authz_context is not None
+            else {
+                "user_id": user_id,
+                "user_role": user_role,
+                "oauth_provider": oauth_provider,
+                "oauth_id": oauth_id,
+                "channel_user_id": channel_user_id,
+                "is_internal": is_internal,
+                "authz_attributes": normalize_authz_attributes(authz_attributes),
+            }
+        )
+        self._expected_model_name = expected_model_name
         # Resolve eagerly only when it does not require loading config.yaml; otherwise defer
         # to _create_agent (which already loads app_config) so unit tests can construct
         # executors without a config file present.
         if config.model != "inherit" or parent_model is not None or app_config is not None:
-            self.model_name: str | None = resolve_subagent_model_name(config, parent_model, app_config=app_config)
+            self.model_name: str | None = self._admit_model(app_config) if app_config is not None else resolve_subagent_model_name(config, parent_model)
         else:
             self.model_name = None
         self.sandbox_state = sandbox_state
@@ -986,10 +1002,19 @@ class SubagentExecutor:
 
         logger.info(f"[trace={self.trace_id}] SubagentExecutor initialized: {config.name} with {len(self.tools)} tools")
 
+    def _admit_model(self, app_config: AppConfig) -> str:
+        name = resolve_subagent_model_name(self.config, self.parent_model, app_config=app_config, authz_context=self._model_authz_context)
+        if self._expected_model_name is not None and name != self._expected_model_name:
+            raise ValueError("Subagent model permission changed after tool assembly.")
+        return name
+
     def _get_resolved_app_config(self) -> AppConfig:
         """Return the one AppConfig snapshot used throughout this execution."""
         if self._resolved_app_config is None:
-            self._resolved_app_config = get_app_config()
+            app_config = get_app_config()
+            if getattr(getattr(app_config, "authorization", None), "enabled", False) is True:
+                self.model_name = self._admit_model(app_config)
+            self._resolved_app_config = app_config
         return self._resolved_app_config
 
     def _create_agent(
@@ -1007,7 +1032,7 @@ class SubagentExecutor:
         """
         app_config = self._get_resolved_app_config()
         if self.model_name is None:
-            self.model_name = resolve_subagent_model_name(self.config, self.parent_model, app_config=app_config)
+            self.model_name = self._admit_model(app_config)
         model = create_chat_model(name=self.model_name, thinking_enabled=False, app_config=app_config, attach_tracing=False)
 
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
@@ -1985,6 +2010,7 @@ class SubagentExecutor:
         Returns:
             Unique execution ID that can be used to check status later.
         """
+        self._get_resolved_app_config()  # Authorize before registering or scheduling any child.
         execution_id = str(uuid.uuid4())
 
         # Create initial pending result
