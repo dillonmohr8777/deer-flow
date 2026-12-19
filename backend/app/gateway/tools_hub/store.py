@@ -9,17 +9,22 @@ import os
 import secrets
 import sqlite3
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 from cryptography.fernet import Fernet, InvalidToken
 
 _KEY_DOMAIN_PREFIX = b"momobot-tools-hub-fernet-v1:"
 _KEY_FILENAME = ".tools_hub.key"
+_KEY_LOCK_FILENAME = ".tools_hub.key.lock"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tools_secrets (
@@ -225,69 +230,82 @@ def _default_db_path() -> Path:
         return (Path.cwd() / ".deer-flow" / "tools_hub.sqlite3").resolve()
 
 
+def _read_key_file_safe(key_file: Path) -> str:
+    try:
+        return key_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ToolsError(
+            "vault_key_unreadable",
+            "Local Tools Hub vault key file exists but is unreadable",
+            status_code=500,
+        ) from exc
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _load_or_create_local_key(key_dir: Path) -> str:
     key_dir.mkdir(parents=True, exist_ok=True)
     key_file = key_dir / _KEY_FILENAME
+
+    # Fast path when key file already exists and is non-empty.
     if key_file.exists():
-        content = key_file.read_text(encoding="utf-8").strip()
+        content = _read_key_file_safe(key_file)
         if content:
             return content
 
-    generated = secrets.token_urlsafe(48)
-    tmp_file = key_dir / f"{_KEY_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Serialize create and 0-byte crash recovery under an exclusive file lock so
+    # concurrent multi-worker boots never fork or clobber the vault key.
+    lock_file = key_dir / _KEY_LOCK_FILENAME
+    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        try:
-            os.write(fd, (generated + "\n").encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
+        # Re-read under lock: if another worker finished first, adopt its key.
+        if key_file.exists():
+            content = _read_key_file_safe(key_file)
+            if content:
+                return content
+
+        generated = secrets.token_urlsafe(48)
+        tmp_file = key_dir / f"{_KEY_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.link(str(tmp_file), str(key_file))
-            return generated
-        except FileExistsError:
-            pass
-        except OSError:
-            # Filesystems that disallow hard links (EPERM/ENOTSUP/EXDEV): fall back cleanly
             try:
-                fallback_fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    os.write(fallback_fd, (generated + "\n").encode("utf-8"))
-                    os.fsync(fallback_fd)
-                finally:
-                    os.close(fallback_fd)
-                return generated
-            except FileExistsError:
-                pass
-
-        # Another worker created the key file concurrently; retry reading without clobbering non-empty keys.
-        for _ in range(5):
-            if key_file.exists():
-                content = key_file.read_text(encoding="utf-8").strip()
-                if content:
-                    return content
-            time.sleep(0.01)
-
-        # Recover cleanly if a stale 0-byte key file was left behind before a crash.
-        if not key_file.exists() or key_file.stat().st_size == 0:
+                os.write(fd, (generated + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             os.replace(str(tmp_file), str(key_file))
             try:
                 os.chmod(key_file, 0o600)
             except OSError:
                 pass
+            _fsync_dir_best_effort(key_dir)
             return generated
+        finally:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     finally:
-        try:
-            tmp_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    raise ToolsError(
-        "vault_key_unreadable",
-        "Local Tools Hub vault key file exists but is unreadable",
-        status_code=500,
-    )
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(lock_fd)
 
 
 def _derive_fernet(db_path: Path, explicit_key: str | None = None) -> Fernet:

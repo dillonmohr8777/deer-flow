@@ -1003,32 +1003,42 @@ async def test_p2_masked_secret_roundtrip_and_malformed_expires_in_safe(tmp_path
         assert timedelta(days=59) <= (exp_bad - before_bad) <= timedelta(days=61)
 
 
-def test_p2_local_key_recovers_zero_byte_file_and_handles_os_link_unsupported(
+def _mp_load_key_worker(dir_str: str) -> str:
+    from app.gateway.tools_hub.store import _load_or_create_local_key
+
+    return _load_or_create_local_key(Path(dir_str))
+
+
+def test_p2_local_key_recovers_zero_byte_file_and_serializes_concurrent_workers(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ):
+    from concurrent.futures import ProcessPoolExecutor
+
     from app.gateway.tools_hub.store import _KEY_FILENAME, _load_or_create_local_key
 
-    # Pre-existing 0-byte key file recovers atomically instead of permanent error
-    dir_empty = tmp_path / "zero_byte"
+    # Pre-existing 0-byte key file recovers atomically under flock across 6 concurrent processes
+    dir_empty = tmp_path / "zero_byte_concurrent"
     dir_empty.mkdir()
     empty_file = dir_empty / _KEY_FILENAME
     empty_file.write_text("", encoding="utf-8")
-    recovered = _load_or_create_local_key(dir_empty)
-    assert len(recovered) >= 32
-    assert empty_file.read_text(encoding="utf-8").strip() == recovered
 
-    # Non-hardlink filesystem (os.link raises OSError) falls back cleanly
-    dir_nolink = tmp_path / "nolink"
-    dir_nolink.mkdir()
+    with ProcessPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_mp_load_key_worker, [str(dir_empty)] * 6))
 
-    def _fail_link(_src: str, _dst: str) -> None:
-        raise OSError("Operation not supported")
+    assert len(set(results)) == 1
+    on_disk = empty_file.read_text(encoding="utf-8").strip()
+    assert results[0] == on_disk
+    assert len(on_disk) >= 32
+    assert (empty_file.stat().st_mode & 0o777) == 0o600
 
-    monkeypatch.setattr(os, "link", _fail_link)
-    created = _load_or_create_local_key(dir_nolink)
-    assert len(created) >= 32
-    assert (dir_nolink / _KEY_FILENAME).read_text(encoding="utf-8").strip() == created
+    # Corrupt non-UTF-8 key file raises structured ToolsError(vault_key_unreadable, 500)
+    dir_corrupt = tmp_path / "corrupt"
+    dir_corrupt.mkdir()
+    (dir_corrupt / _KEY_FILENAME).write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(ToolsError) as err:
+        _load_or_create_local_key(dir_corrupt)
+    assert err.value.code == "vault_key_unreadable"
+    assert err.value.status_code == 500
 
 
 def test_p2_rfp_html_export_sets_sandbox_csp_and_nosniff_headers(tools_test_app):

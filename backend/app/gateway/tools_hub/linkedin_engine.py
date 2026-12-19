@@ -525,16 +525,18 @@ class LinkedInEngine:
             refresh_token = str(token_data.get("refresh_token") or "").strip() or None
             raw_expires = token_data.get("expires_in")
             default_ttl_seconds = 5184000
+            max_ttl_seconds = 365 * 86400
             if raw_expires is None or isinstance(raw_expires, bool):
                 expires_in = default_ttl_seconds
             else:
                 try:
                     parsed_exp = float(raw_expires)
-                    expires_in = int(parsed_exp) if math.isfinite(parsed_exp) else default_ttl_seconds
-                except (TypeError, ValueError):
+                    if not math.isfinite(parsed_exp) or parsed_exp < 60:
+                        expires_in = default_ttl_seconds
+                    else:
+                        expires_in = min(int(parsed_exp), max_ttl_seconds)
+                except (TypeError, ValueError, OverflowError):
                     expires_in = default_ttl_seconds
-            if expires_in < 60:
-                expires_in = default_ttl_seconds
             granted_scope = str(token_data.get("scope") or " ".join(cfg["scopes"]))
 
             self.store.set_secret(owner_scope, _NAMESPACE, "access_token", access_token)
