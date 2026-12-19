@@ -1,4 +1,4 @@
-export type ToolTab = "linkedin" | "ghl" | "rfp" | "upwork";
+export type ToolTab = "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks";
 
 export const TOOL_TABS: readonly {
   id: ToolTab;
@@ -34,6 +34,13 @@ export const TOOL_TABS: readonly {
     description:
       "Hard $50/hr rate floor gig engine, land-and-expand MRR proposals, and AMA-branded Momentum AI profile kit.",
   },
+  {
+    id: "playbooks",
+    label: "Playbook Studio",
+    shortLabel: "Playbooks",
+    description:
+      "Push-button Whale Briefs, Deal & SOP Grill Me wizards, Max Showrunner preflight, Account Pulse, and blunt Ship Gate QA.",
+  },
 ];
 
 export function isToolTab(value: string | null | undefined): value is ToolTab {
@@ -41,7 +48,8 @@ export function isToolTab(value: string | null | undefined): value is ToolTab {
     value === "linkedin" ||
     value === "ghl" ||
     value === "rfp" ||
-    value === "upwork"
+    value === "upwork" ||
+    value === "playbooks"
   );
 }
 
@@ -120,11 +128,27 @@ export interface UpworkMetrics {
   connects_spent: number;
 }
 
+export interface PlaybooksMetrics {
+  total_runs: number;
+  whale_briefs_count: number;
+  grill_sessions_count: number;
+  quotes_count: number;
+  showrunner_preflights_count: number;
+  showrunner_pass_rate_pct: number;
+  sandbox_isolation_locked: boolean;
+  ops_accounts_count: number;
+  ops_red_count: number;
+  ops_yellow_count: number;
+  ship_gate_runs_count: number;
+  ship_gate_catches_count: number;
+}
+
 export interface ToolsOverview {
   linkedin: LinkedInMetrics;
   ghl: GhlMetrics;
   rfp: RfpMetrics;
   upwork: UpworkMetrics;
+  playbooks?: PlaybooksMetrics;
   connected_apis_count?: number;
   total_apis_count?: number;
   we_connect_monthly_savings_usd?: number;
@@ -1026,4 +1050,299 @@ export interface UpworkPushGhlResponse {
   opportunity_id?: string;
   gig?: UpworkGig;
   detail?: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Playbook Studio (Whale Brief, Max Showrunner, Ops Desk)                    */
+/* -------------------------------------------------------------------------- */
+
+export type PlaybookRoleTab = "sales" | "showrunner" | "ops";
+
+export interface WhaleTrackMeta {
+  id: string;
+  label: string;
+  clock: string;
+  acv_range: string;
+  proof_angle: string;
+  research_tracks: string[];
+  talk_tracks: string[];
+  objections: { objection: string; counter: string }[];
+}
+
+export interface WhaleBriefRecord {
+  id: string;
+  target_name: string;
+  website_url: string;
+  contact_name: string;
+  contact_role: string;
+  track_id: string;
+  track_label: string;
+  clock: string;
+  acv_range: string;
+  proof_angle: string;
+  summary: string;
+  research_tracks: string[];
+  talk_tracks: string[];
+  objections: { objection: string; counter: string }[];
+  pass2_upgrades: string[];
+  unverified_gaps: string[];
+  observed_notes: string;
+  holds_preflight: string;
+  export_html: string;
+  created_at: string;
+}
+
+export interface WhaleBriefPayload {
+  target_name: string;
+  website_url?: string;
+  track_id?: string;
+  contact_name?: string;
+  contact_role?: string;
+  observed_notes?: string;
+}
+
+export interface GrillQuestionOption {
+  id: string;
+  label: string;
+  recommended: boolean;
+  score: number;
+  gap: string | null;
+}
+
+export interface GrillQuestion {
+  id: string;
+  prompt: string;
+  why: string;
+  options: GrillQuestionOption[];
+}
+
+export interface GrillSessionRecord {
+  id: string;
+  mode: "deal" | "sop";
+  subject: string;
+  score: number;
+  verdict: "READY" | "FIX_GAPS" | "HOLD";
+  locked_decisions: {
+    question_id: string;
+    prompt: string;
+    choice_id: string | null;
+    choice_label: string;
+    score: number;
+  }[];
+  missing_answers: string[];
+  next_actions: string[];
+  custom_notes: string;
+  created_at: string;
+}
+
+export interface GrillMePayload {
+  mode: "deal" | "sop";
+  subject: string;
+  answers: Record<string, string>;
+  custom_notes?: string;
+}
+
+export interface QuoteTierMeta {
+  id: string;
+  label: string;
+  min_monthly_usd: number;
+  default_monthly_usd: number;
+  min_setup_usd: number;
+  default_setup_usd: number;
+  min_seats: number;
+  deliverables: string[];
+}
+
+export interface FastQuoteRecord {
+  id: string;
+  prospect_name: string;
+  tier_id: string;
+  tier_label: string;
+  seats: number;
+  term_months: number;
+  monthly_usd: number;
+  setup_usd: number;
+  total_contract_value_usd: number;
+  core_trigger: string;
+  custom_scope: string;
+  approval_status: "ON_SHEET_READY" | "NEEDS_LEADERSHIP_APPROVAL";
+  escalation_reasons: string[];
+  deliverables: string[];
+  ama_liability_gate_required: boolean;
+  never_hold_client_money: boolean;
+  export_html: string;
+  created_at: string;
+}
+
+export interface FastQuotePayload {
+  prospect_name: string;
+  tier_id: string;
+  seats?: number;
+  term_months?: number;
+  monthly_usd?: number;
+  setup_usd?: number;
+  core_trigger?: string;
+  custom_scope?: string;
+}
+
+export interface GoldenDemoItem {
+  id: string;
+  hotkey: string;
+  title: string;
+  duration_label: string;
+  sandbox_prompt: string;
+  cached_replay: {
+    summary: string;
+    highlights: string[];
+  };
+}
+
+export interface ShowrunnerCheckRow {
+  id: string;
+  label: string;
+  status: "PASS" | "FAIL";
+  detail: string;
+}
+
+export interface ShowrunnerPreflightReport {
+  id: string;
+  session_name: string;
+  verdict: "GREEN_READY_TO_PRESENT" | "RED_FIX_BEFORE_SHOW";
+  sandbox_isolation_locked: boolean;
+  checks: ShowrunnerCheckRow[];
+  checked_at: string;
+}
+
+export interface ShowrunnerState {
+  sandbox_isolation_locked: boolean;
+  preflight_runs: number;
+  preflight_passes: number;
+  last_preflight: ShowrunnerPreflightReport | null;
+}
+
+export interface TeardownSowRecord {
+  id: string;
+  prospect_name: string;
+  website_url: string;
+  workflow_summary: string;
+  sprint_fee_usd: number;
+  teardown_checks: string[];
+  sow_deliverables: string[];
+  prerequisites: string[];
+  scope_flags: { trigger: string; risk: string; impact: string }[];
+  requires_engineering_signoff: boolean;
+  export_html: string;
+  created_at: string;
+}
+
+export interface TeardownSowPayload {
+  prospect_name: string;
+  website_url?: string;
+  workflow_summary: string;
+  sprint_fee_usd?: number;
+}
+
+export interface OpsAccountRecord {
+  id: string;
+  name: string;
+  owner: string;
+  monthly_retainer_usd: number | null;
+  slack_response_hours: number | null;
+  overdue_tasks: number | null;
+  revision_loops: number | null;
+  renewal_days: number | null;
+  onboarding_complete: boolean | null;
+  kpi_report_sent: boolean | null;
+  required_cc: string;
+  notes: string;
+  updated_at: string;
+  risk_points: number;
+  status: "RED" | "YELLOW" | "DATA_MISSING" | "GREEN";
+  risk_reasons: string[];
+  missing_fields: string[];
+  intervention_48h: string;
+}
+
+export interface OpsAccountPayload {
+  id?: string;
+  name: string;
+  owner?: string;
+  monthly_retainer_usd?: number | null;
+  slack_response_hours?: number | null;
+  overdue_tasks?: number | null;
+  revision_loops?: number | null;
+  renewal_days?: number | null;
+  onboarding_complete?: boolean | null;
+  kpi_report_sent?: boolean | null;
+  required_cc?: string;
+  notes?: string;
+}
+
+export interface AccountPulseReport {
+  accounts: OpsAccountRecord[];
+  counts: { red: number; yellow: number; data_missing: number; green: number };
+  total_accounts: number;
+  total_mrr_usd: number;
+  revenue_at_risk_usd: number;
+  generated_at: string;
+}
+
+export interface ShipGateRow {
+  id: string;
+  gate: string;
+  status: "PASS" | "WARN" | "FAIL";
+  detail: string;
+  requires_human_tick: boolean;
+}
+
+export interface ShipGateReport {
+  id: string;
+  target_client: string;
+  deliverable_title: string;
+  verdict: "PASS" | "FIX_REQUIRED" | "BLOCKED";
+  catches: number;
+  human_signoff_required: number;
+  rows: ShipGateRow[];
+  checked_at: string;
+}
+
+export interface ShipGatePayload {
+  target_client: string;
+  deliverable_title?: string;
+  draft_text: string;
+  cc_list?: string;
+  other_client_names?: string[];
+}
+
+export interface PartnerPulseRecord {
+  id: string;
+  week_label: string;
+  summary_lines: string[];
+  revenue_at_risk_usd: number;
+  counts: { red: number; yellow: number; data_missing: number; green: number };
+  missing_data_accounts: string[];
+  export_html: string;
+  created_at: string;
+}
+
+export interface PartnerPulsePayload {
+  week_label?: string;
+  decisions_needed?: string;
+  capacity_note?: string;
+}
+
+export interface PlaybooksStudioState {
+  metrics: PlaybooksMetrics;
+  tracks: WhaleTrackMeta[];
+  quote_tiers: QuoteTierMeta[];
+  grill_questions: { deal: GrillQuestion[]; sop: GrillQuestion[] };
+  golden_demos: GoldenDemoItem[];
+  whale_briefs: WhaleBriefRecord[];
+  grill_sessions: GrillSessionRecord[];
+  quotes: FastQuoteRecord[];
+  showrunner: ShowrunnerState;
+  teardowns: TeardownSowRecord[];
+  account_pulse: AccountPulseReport;
+  ship_gate_runs: ShipGateReport[];
+  partner_pulses: PartnerPulseRecord[];
 }

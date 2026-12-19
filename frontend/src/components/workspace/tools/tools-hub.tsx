@@ -5,6 +5,7 @@ import {
   Briefcase,
   DollarSign,
   FileText,
+  Layers,
   Linkedin,
   Plug,
   RefreshCw,
@@ -37,6 +38,7 @@ import { cn } from "@/lib/utils";
 
 import { GhlToolPanel } from "./ghl-tool-panel";
 import { LinkedInToolPanel } from "./linkedin-tool-panel";
+import { PlaybooksToolPanel } from "./playbooks-tool-panel";
 import { RfpToolPanel } from "./rfp-tool-panel";
 import { UpworkToolPanel } from "./upwork-tool-panel";
 
@@ -59,6 +61,8 @@ function tabIcon(tab: ToolTab) {
       return <FileText className="size-4 shrink-0" aria-hidden="true" />;
     case "upwork":
       return <Briefcase className="size-4 shrink-0" aria-hidden="true" />;
+    case "playbooks":
+      return <Layers className="size-4 shrink-0" aria-hidden="true" />;
   }
 }
 
@@ -73,6 +77,7 @@ export function ToolsHub() {
     ghl: null,
     rfp: null,
     upwork: null,
+    playbooks: null,
   });
 
   const urlTabParam = searchParams.get("tab");
@@ -227,7 +232,7 @@ export function ToolsHub() {
                 </h1>
                 <p className="text-muted-foreground text-sm">
                   LinkedIn Dev API and outreach, GoHighLevel API v2, RFP
-                  builder, and Upwork MRR engine.
+                  builder, Upwork MRR engine, and Playbook Studio.
                 </p>
               </div>
             </div>
@@ -465,6 +470,12 @@ export function ToolsHub() {
               )}
               {activeTab === "upwork" && (
                 <UpworkToolPanel
+                  onNotify={handleNotify}
+                  onOpenTab={handleOpenTab}
+                />
+              )}
+              {activeTab === "playbooks" && (
+                <PlaybooksToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}
                 />

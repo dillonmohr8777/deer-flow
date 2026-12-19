@@ -122,6 +122,14 @@ def get_upwork_engine() -> Any:
     return UpworkEngine(store=get_tools_store())
 
 
+def get_playbooks_engine() -> Any:
+    try:
+        from app.gateway.tools_hub.playbooks_engine import PlaybooksEngine
+    except ImportError as exc:
+        raise ToolsError("playbooks_engine_unavailable", "Playbooks engine module is not installed yet", 503) from exc
+    return PlaybooksEngine(store=get_tools_store())
+
+
 def _safe_filename(filename: str, fallback: str) -> str:
     cleaned = _SAFE_FILENAME_RE.sub("-", (filename or "").strip()).strip("-.")
     return cleaned or fallback
@@ -163,6 +171,24 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
             "connects_spent": 0,
         }
 
+    try:
+        playbooks_metrics = dict(get_playbooks_engine().get_metrics(owner_scope))
+    except ToolsError:
+        playbooks_metrics = {
+            "total_runs": 0,
+            "whale_briefs_count": 0,
+            "grill_sessions_count": 0,
+            "quotes_count": 0,
+            "showrunner_preflights_count": 0,
+            "showrunner_pass_rate_pct": 100.0,
+            "sandbox_isolation_locked": True,
+            "ops_accounts_count": 0,
+            "ops_red_count": 0,
+            "ops_yellow_count": 0,
+            "ship_gate_runs_count": 0,
+            "ship_gate_catches_count": 0,
+        }
+
     connected_apis = (1 if linkedin_metrics.get("connected") else 0) + (1 if ghl_metrics.get("connected") else 0)
     rfp_pipeline = float(rfp_metrics.get("pipeline_value_usd", rfp_metrics.get("total_value_usd", 0.0)) or 0.0)
     projected_mrr = float(upwork_metrics.get("projected_monthly_mrr_usd", 0.0) or 0.0)
@@ -173,6 +199,7 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
         "ghl": ghl_metrics,
         "rfp": rfp_metrics,
         "upwork": upwork_metrics,
+        "playbooks": playbooks_metrics,
         "connected_apis_count": connected_apis,
         "total_apis_count": 2,
         "we_connect_monthly_savings_usd": linkedin_metrics.get(
@@ -907,5 +934,145 @@ async def upwork_push_to_ghl(
             stage_id=body.get("stage_id"),
         )
         return {"ok": True, **result}
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+# ---------------------------------------------------------------------------
+# Playbook Studio (Whale Brief, Max Showrunner, Ops Desk)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/playbooks/state")
+async def playbooks_get_state(request: Request) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().get_state(owner_scope)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/whale-brief")
+async def playbooks_create_whale_brief(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().create_whale_brief(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.delete("/playbooks/whale-brief/{brief_id}")
+async def playbooks_delete_whale_brief(brief_id: str, request: Request) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().delete_whale_brief(owner_scope, brief_id)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/grill-me")
+async def playbooks_evaluate_grill_me(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().evaluate_grill_me(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/fast-quote")
+async def playbooks_create_fast_quote(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().create_fast_quote(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/showrunner/preflight")
+async def playbooks_showrunner_preflight(
+    request: Request,
+    payload: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().run_showrunner_preflight(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.put("/playbooks/showrunner/sandbox-lock")
+async def playbooks_showrunner_sandbox_lock(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().set_sandbox_isolation(owner_scope, bool(payload.get("locked", True)))
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/teardown-sow")
+async def playbooks_create_teardown_sow(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().create_teardown_sow(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/ops/accounts")
+async def playbooks_upsert_ops_account(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().upsert_ops_account(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.delete("/playbooks/ops/accounts/{account_id}")
+async def playbooks_delete_ops_account(account_id: str, request: Request) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().delete_ops_account(owner_scope, account_id)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/ops/ship-gate")
+async def playbooks_run_ship_gate(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().run_ship_gate(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/ops/partner-pulse")
+async def playbooks_generate_partner_pulse(
+    request: Request,
+    payload: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    owner_scope = await _resolve_owner_scope(request)
+    try:
+        return get_playbooks_engine().generate_partner_pulse(owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)

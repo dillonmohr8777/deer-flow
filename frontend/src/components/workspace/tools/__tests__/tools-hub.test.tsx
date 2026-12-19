@@ -156,12 +156,27 @@ rs.mock("@/components/workspace/tools/upwork-tool-panel", () => ({
   UpworkToolPanel: ({
     onOpenTab,
   }: {
-    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork") => void;
+    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks") => void;
   }) => (
     <div data-testid="upwork-panel-stub">
       <span>Upwork MRR Panel</span>
       <button type="button" onClick={() => onOpenTab?.("rfp")}>
         Promote To RFP Tab
+      </button>
+    </div>
+  ),
+}));
+
+rs.mock("@/components/workspace/tools/playbooks-tool-panel", () => ({
+  PlaybooksToolPanel: ({
+    onOpenTab,
+  }: {
+    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks") => void;
+  }) => (
+    <div data-testid="playbooks-panel-stub">
+      <span>Playbook Studio Panel</span>
+      <button type="button" onClick={() => onOpenTab?.("rfp")}>
+        Open RFP From Playbooks
       </button>
     </div>
   ),
