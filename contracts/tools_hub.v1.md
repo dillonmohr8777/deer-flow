@@ -202,3 +202,21 @@ class UpworkEngine:
 - `RfpToolPanel` from `./rfp-tool-panel` -> props `{ onNotify?: (msg: string) => void; onOpenTab?: (tab: ToolTab) => void }`
 - `UpworkToolPanel` from `./upwork-tool-panel` -> props `{ onNotify?: (msg: string) => void; onOpenTab?: (tab: ToolTab) => void }`
 where `export type ToolTab = "linkedin" | "ghl" | "rfp" | "upwork";` lives in `frontend/src/core/tools/types.ts`.
+
+
+## 6. Playbook Studio Amendment (Staff-Only Internal Extension, Dec 19, 2026)
+
+- **Section 4 Amendment (`ToolTab` & `onOpenTab`):** Widens `export type ToolTab = "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks"` and `onOpenTab?: (tab: ToolTab) => void` in `frontend/src/core/tools/types.ts`. The `"playbooks"` tab is staff-only: `ToolsHub` omits it from the rendered tablist and clamps `?tab=playbooks` to `"linkedin"` whenever `useIsClient()` or `useIsRoleUnresolved()` is true.
+- **Access Boundary (Default-Deny Staff Allowlist):** Unlike the four customer-safe Tools Hub tabs (`linkedin`, `ghl`, `rfp`, `upwork`), Playbook Studio (`/api/tools/playbooks/*`) is **strictly excluded** from `client_boundary.py` (all 13 routes pinned in `INTERNAL_CALLS` of `test_client_route_boundary.py`), gated by default-deny allowlist `_PLAYBOOKS_STAFF_ROLES = {"admin", "exec", "user"}` in `_require_staff_owner_scope` (returning HTTP `403 staff_only` for `client`, missing, or unrecognized roles), and omitted from `GET /api/tools/overview` for non-staff principals.
+- **Private Agency Config Overlay:** Public source ships generic configurable template defaults only (no confidential internal pricing sheet or named third-party channel). Private deployments supply live pricing tiers, tracks, sprint floors, and banned-brand tokens via server-local untracked `TOOLS_PLAYBOOKS_CONFIG_PATH` (or `TOOLS_PLAYBOOKS_CONFIG_JSON`) and `TOOLS_SHIP_GATE_BANNED_BRANDS`.
+- **Endpoints (13 routes):**
+  - `GET /api/tools/playbooks/state`
+  - `POST /api/tools/playbooks/whale-brief`, `DELETE /api/tools/playbooks/whale-brief/{brief_id}`
+  - `POST /api/tools/playbooks/grill-me`
+  - `POST /api/tools/playbooks/fast-quote`
+  - `POST /api/tools/playbooks/showrunner/preflight`, `PUT /api/tools/playbooks/showrunner/sandbox-lock`
+  - `POST /api/tools/playbooks/teardown-sow`
+  - `POST /api/tools/playbooks/ops/accounts`, `DELETE /api/tools/playbooks/ops/accounts/{account_id}`
+  - `POST /api/tools/playbooks/ops/ship-gate`, `POST /api/tools/playbooks/ops/ship-gate/{run_id}/signoff`
+  - `POST /api/tools/playbooks/ops/partner-pulse`
+- **Hard Invariants:** Atomic `BEGIN IMMEDIATE` KV updates (`store.mutate_kv`, `allow_nan=False`); single-read atomic `get_state`; regex scanning outside the SQLite write lock; strict finite/bounded numeric parsing (`422` on `NaN`/`Infinity`/overflow/negatives/hex/exponent); strict boolean validation on `sandbox-lock`; server-persisted lock read during preflight (never client-attested); fail-closed overview fallback (`sandbox_isolation_locked: None`, `showrunner_pass_rate_pct: None`, `status: "unavailable"`); server-persisted Ship Gate sign-off (refuses `BLOCKED` reports); `application/octet-stream` downloads with sanitized filenames.

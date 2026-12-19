@@ -4,18 +4,26 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   analyzeRfp,
+  createFastQuote,
   createGhlOpportunity,
   createLinkedInCampaign,
   createRfp,
+  createTeardownSow,
+  createWhaleBrief,
   deleteLinkedInCampaign,
+  deleteOpsAccount,
   deleteRfp,
   deleteUpworkGig,
+  deleteWhaleBrief,
   disconnectGhl,
   disconnectLinkedIn,
   draftRfpSection,
+  evaluateGrillMe,
+  generatePartnerPulse,
   generateUpworkProposal,
   getGhlStatus,
   getLinkedInStatus,
+  getPlaybooksState,
   getRfp,
   getToolsOverview,
   getUpworkProfile,
@@ -38,7 +46,11 @@ import {
   pushRfpToGhl,
   pushUpworkGigToGhl,
   recordLinkedInIntentOutcome,
+  recordShipGateSignoff,
   renderLinkedInPreview,
+  runShipGate,
+  runShowrunnerPreflight,
+  setSandboxIsolation,
   stageLinkedInCampaign,
   startLinkedInOAuth,
   testGhlConnection,
@@ -50,30 +62,39 @@ import {
   updateUpworkGig,
   updateUpworkProfile,
   upsertGhlContact,
+  upsertOpsAccount,
   verifyLinkedInConnection,
 } from "./api";
 import type {
+  FastQuotePayload,
   GhlConfigUpdate,
   GhlContactUpsertPayload,
   GhlOpportunityPayload,
   GhlPullToLinkedInPayload,
   GhlPushLinkedInPayload,
   GhlWorkflowTriggerPayload,
+  GrillMePayload,
   LinkedInCampaignPayload,
   LinkedInConfigUpdate,
   LinkedInIntentOutcome,
   LinkedInPostPayload,
   LinkedInProspectImportPayload,
   LinkedInRenderPreviewPayload,
+  OpsAccountPayload,
+  PartnerPulsePayload,
+  PlaybooksStudioState,
   RfpCreatePayload,
   RfpDraftSectionPayload,
   RfpPushGhlPayload,
   RfpUpdatePayload,
+  ShipGatePayload,
+  TeardownSowPayload,
   UpworkGigImportPayload,
   UpworkGigUpdatePayload,
   UpworkProfileUpdatePayload,
   UpworkProposalPayload,
   UpworkPushGhlPayload,
+  WhaleBriefPayload,
 } from "./types";
 
 export const toolsQueryKeys = {
@@ -104,6 +125,7 @@ export const toolsQueryKeys = {
       stage ?? "all",
       qualifiedOnly ? "qualified" : "all",
     ] as const,
+  playbooksState: () => ["tools", "playbooks", "state"] as const,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -756,6 +778,173 @@ export function usePushUpworkGigToGhl() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["tools", "upwork", "gigs"] });
       void qc.invalidateQueries({ queryKey: ["tools", "ghl"] });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Playbook Studio                                                            */
+/* -------------------------------------------------------------------------- */
+
+export function usePlaybooksState(enabled = true) {
+  return useQuery({
+    queryKey: toolsQueryKeys.playbooksState(),
+    queryFn: ({ signal }) => getPlaybooksState(signal),
+    enabled,
+    retry: false,
+  });
+}
+
+export function useCreateWhaleBrief() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: WhaleBriefPayload) => createWhaleBrief(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useDeleteWhaleBrief() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (briefId: string) => deleteWhaleBrief(briefId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useEvaluateGrillMe() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: GrillMePayload) => evaluateGrillMe(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useCreateFastQuote() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: FastQuotePayload) => createFastQuote(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useRunShowrunnerPreflight() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload?: { session_name?: string }) =>
+      runShowrunnerPreflight(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useSetSandboxIsolation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (locked: boolean) => setSandboxIsolation(locked),
+    onSuccess: (updated) => {
+      qc.setQueryData<PlaybooksStudioState>(
+        toolsQueryKeys.playbooksState(),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                showrunner: updated,
+                metrics: {
+                  ...prev.metrics,
+                  sandbox_isolation_locked: updated.sandbox_isolation_locked,
+                },
+              }
+            : prev,
+      );
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useCreateTeardownSow() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: TeardownSowPayload) => createTeardownSow(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useUpsertOpsAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: OpsAccountPayload) => upsertOpsAccount(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useDeleteOpsAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: string) => deleteOpsAccount(accountId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useRunShipGate() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ShipGatePayload) => runShipGate(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useRecordShipGateSignoff() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      runId,
+      checkedRowIds,
+    }: {
+      runId: string;
+      checkedRowIds: string[];
+    }) => recordShipGateSignoff(runId, checkedRowIds),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useGeneratePartnerPulse() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload?: PartnerPulsePayload) =>
+      generatePartnerPulse(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
     },
   });

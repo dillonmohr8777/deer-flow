@@ -156,12 +156,27 @@ rs.mock("@/components/workspace/tools/upwork-tool-panel", () => ({
   UpworkToolPanel: ({
     onOpenTab,
   }: {
-    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork") => void;
+    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks") => void;
   }) => (
     <div data-testid="upwork-panel-stub">
       <span>Upwork MRR Panel</span>
       <button type="button" onClick={() => onOpenTab?.("rfp")}>
         Promote To RFP Tab
+      </button>
+    </div>
+  ),
+}));
+
+rs.mock("@/components/workspace/tools/playbooks-tool-panel", () => ({
+  PlaybooksToolPanel: ({
+    onOpenTab,
+  }: {
+    onOpenTab?: (tab: "linkedin" | "ghl" | "rfp" | "upwork" | "playbooks") => void;
+  }) => (
+    <div data-testid="playbooks-panel-stub">
+      <span>Playbook Studio Panel</span>
+      <button type="button" onClick={() => onOpenTab?.("rfp")}>
+        Open RFP From Playbooks
       </button>
     </div>
   ),
@@ -550,9 +565,26 @@ describe("ToolsHub shell, KPIs, and URL tab sync", () => {
     );
     expect(screen.getByTestId("upwork-panel-stub")).toBeDefined();
 
+    // Client role must NOT see Playbook Studio tab even if ?tab=playbooks is in URL
+    expect(screen.queryByRole("tab", { name: "Playbook Studio" })).toBeNull();
+
     // Brand and punctuation hygiene: zero banned brand token, zero em dashes
     expect(container.textContent).not.toContain(BANNED_BRAND_TOKEN);
     expect(container.textContent).not.toContain("\u2014");
+  });
+
+  it("blocks ?tab=playbooks for client role and exposes Playbook Studio for internal staff", async () => {
+    navMocks.search = "tab=playbooks";
+    renderWithProviders(<ToolsHub />, "client");
+    expect(screen.queryByRole("tab", { name: "Playbook Studio" })).toBeNull();
+    expect(screen.queryByTestId("playbooks-panel-stub")).toBeNull();
+    cleanup();
+
+    navMocks.search = "tab=playbooks";
+    renderWithProviders(<ToolsHub />, "admin");
+    const playbooksTab = screen.getByRole("tab", { name: "Playbook Studio" });
+    expect(playbooksTab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("playbooks-panel-stub")).toBeDefined();
   });
 });
 

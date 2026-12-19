@@ -1,7 +1,8 @@
 """MomoBot Tools Hub backend package.
 
 Provides encrypted secret storage and engines for LinkedIn Developer + Outreach,
-GoHighLevel API v2, RFP & Proposal Builder, and Upwork MRR Gig Engine.
+GoHighLevel API v2, RFP & Proposal Builder, Upwork MRR Gig Engine, and Playbook
+Studio (Whale Brief, Max Showrunner, and Ops Desk).
 """
 
 from app.gateway.tools_hub.store import (

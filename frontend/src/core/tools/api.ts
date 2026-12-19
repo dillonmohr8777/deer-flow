@@ -2,6 +2,8 @@ import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
 import type {
+  FastQuotePayload,
+  FastQuoteRecord,
   GhlConfigUpdate,
   GhlContact,
   GhlContactUpsertPayload,
@@ -19,6 +21,8 @@ import type {
   GhlWorkflow,
   GhlWorkflowTriggerPayload,
   GhlWorkflowTriggerResult,
+  GrillMePayload,
+  GrillSessionRecord,
   LinkedInCampaign,
   LinkedInCampaignPayload,
   LinkedInConfigUpdate,
@@ -35,6 +39,11 @@ import type {
   LinkedInStageResult,
   LinkedInStatus,
   LinkedInVerifyResponse,
+  OpsAccountPayload,
+  OpsAccountRecord,
+  PartnerPulsePayload,
+  PartnerPulseRecord,
+  PlaybooksStudioState,
   RfpCreatePayload,
   RfpDocument,
   RfpDraftSectionPayload,
@@ -42,6 +51,12 @@ import type {
   RfpPushGhlPayload,
   RfpPushGhlResponse,
   RfpUpdatePayload,
+  ShipGatePayload,
+  ShipGateReport,
+  ShowrunnerPreflightReport,
+  ShowrunnerState,
+  TeardownSowPayload,
+  TeardownSowRecord,
   ToolsOverview,
   UpworkGig,
   UpworkGigImportPayload,
@@ -55,6 +70,8 @@ import type {
   UpworkProposalResponse,
   UpworkPushGhlPayload,
   UpworkPushGhlResponse,
+  WhaleBriefPayload,
+  WhaleBriefRecord,
 } from "./types";
 
 export class ToolsApiError extends Error {
@@ -658,4 +675,126 @@ export function pushUpworkGigToGhl(
       body: JSON.stringify(payload),
     },
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Playbook Studio                                                            */
+/* -------------------------------------------------------------------------- */
+
+export function getPlaybooksState(
+  signal?: AbortSignal,
+): Promise<PlaybooksStudioState> {
+  return toolsJson<PlaybooksStudioState>("/playbooks/state", {
+    method: "GET",
+    signal,
+  });
+}
+
+export function createWhaleBrief(
+  payload: WhaleBriefPayload,
+): Promise<WhaleBriefRecord> {
+  return toolsJson<WhaleBriefRecord>("/playbooks/whale-brief", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteWhaleBrief(
+  briefId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return toolsJson(`/playbooks/whale-brief/${encodeURIComponent(briefId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function evaluateGrillMe(
+  payload: GrillMePayload,
+): Promise<GrillSessionRecord> {
+  return toolsJson<GrillSessionRecord>("/playbooks/grill-me", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createFastQuote(
+  payload: FastQuotePayload,
+): Promise<FastQuoteRecord> {
+  return toolsJson<FastQuoteRecord>("/playbooks/fast-quote", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runShowrunnerPreflight(payload?: {
+  session_name?: string;
+}): Promise<ShowrunnerPreflightReport> {
+  return toolsJson<ShowrunnerPreflightReport>(
+    "/playbooks/showrunner/preflight",
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export function setSandboxIsolation(locked: boolean): Promise<ShowrunnerState> {
+  return toolsJson<ShowrunnerState>("/playbooks/showrunner/sandbox-lock", {
+    method: "PUT",
+    body: JSON.stringify({ locked }),
+  });
+}
+
+export function createTeardownSow(
+  payload: TeardownSowPayload,
+): Promise<TeardownSowRecord> {
+  return toolsJson<TeardownSowRecord>("/playbooks/teardown-sow", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function upsertOpsAccount(
+  payload: OpsAccountPayload,
+): Promise<OpsAccountRecord> {
+  return toolsJson<OpsAccountRecord>("/playbooks/ops/accounts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteOpsAccount(
+  accountId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return toolsJson(`/playbooks/ops/accounts/${encodeURIComponent(accountId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function runShipGate(payload: ShipGatePayload): Promise<ShipGateReport> {
+  return toolsJson<ShipGateReport>("/playbooks/ops/ship-gate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function recordShipGateSignoff(
+  runId: string,
+  checkedRowIds: string[],
+): Promise<ShipGateReport> {
+  return toolsJson<ShipGateReport>(
+    `/playbooks/ops/ship-gate/${encodeURIComponent(runId)}/signoff`,
+    {
+      method: "POST",
+      body: JSON.stringify({ checked_row_ids: checkedRowIds }),
+    },
+  );
+}
+
+export function generatePartnerPulse(
+  payload: PartnerPulsePayload = {},
+): Promise<PartnerPulseRecord> {
+  return toolsJson<PartnerPulseRecord>("/playbooks/ops/partner-pulse", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
