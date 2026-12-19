@@ -67,6 +67,7 @@ from app.gateway.routers import (
     team_board,
     thread_runs,
     threads,
+    tools,
     trash,
     uploads,
     user_preferences,
@@ -1396,6 +1397,9 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # First-party integrations API is mounted at /api/integrations
     app.include_router(integrations.router)
     app.include_router(composio_connect.router)
+
+    # MomoBot Tools Hub API (LinkedIn Dev, GHL APIs, RFP Builder, Upwork MRR)
+    app.include_router(tools.router)
 
     # Read-only RAGFlow catalog for chat knowledge-scope selection.
     app.include_router(knowledge.router)

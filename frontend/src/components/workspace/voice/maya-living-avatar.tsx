@@ -543,6 +543,7 @@ function compileProgram(
 export type MayaLivingAvatarProps = {
   speaking: boolean;
   audioLevel: number;
+  turnState?: "idle" | "listening" | "thinking" | "speaking";
   lipSyncDriver?: LipSyncDriver | null;
   getAudioTime?: () => number | null;
   variant?: "stage" | "mini";
@@ -562,6 +563,7 @@ export type MayaLivingAvatarProps = {
 export function MayaLivingAvatar({
   speaking,
   audioLevel,
+  turnState,
   lipSyncDriver = null,
   getAudioTime,
   variant = "stage",
@@ -604,6 +606,19 @@ export function MayaLivingAvatar({
   }, [variant]);
 
   const isActivelyTalking = speaking || audioLevel > 0.045;
+  const resolvedTurnState =
+    turnState ?? (isActivelyTalking ? "speaking" : "idle");
+
+  // Sync DOM speaking/viseme attributes immediately on stop or barge-in (<1 ms)
+  // rather than waiting for the next requestAnimationFrame paint cycle.
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    if (!isActivelyTalking) {
+      stageEl.dataset.speaking = "false";
+      stageEl.dataset.viseme = "SIL";
+    }
+  }, [isActivelyTalking]);
 
   useEffect(() => {
     if (videoFailed) return;
@@ -976,7 +991,7 @@ export function MayaLivingAvatar({
         const alphaTarget = talkingNow ? 1 : 0;
         fallbackOverlay +=
           (alphaTarget - fallbackOverlay) *
-          (1 - Math.exp(-dt * (talkingNow ? 22 : 5)));
+          (1 - Math.exp(-dt * (talkingNow ? 26 : 28)));
         overlayAlpha = fallbackOverlay;
         if (talkingNow) {
           fallbackPhase += dt * (7.5 + energy * 4.5);
@@ -1446,7 +1461,8 @@ export function MayaLivingAvatar({
               1,
             )
           : 0;
-        smoothedJaw += (targetJaw - smoothedJaw) * Math.min(1, dt * 16);
+        const jawRate = isSpeaking ? 20 : 30;
+        smoothedJaw += (targetJaw - smoothedJaw) * Math.min(1, dt * jawRate);
         frame.jaw = smoothedJaw;
         frame.nod = isSpeaking
           ? smoothedJaw *
@@ -1531,11 +1547,14 @@ export function MayaLivingAvatar({
       data-lipsync-mode={videoFailed ? "fallback" : "studio-flow-viseme"}
       data-viseme="SIL"
       data-speaking={isActivelyTalking ? "true" : "false"}
+      data-turn-state={resolvedTurnState}
       className={cn(
-        "relative overflow-hidden bg-[#0E1417] select-none transition-shadow duration-200",
+        "relative overflow-hidden bg-[#0E1417] select-none transition-shadow duration-75",
         isActivelyTalking
           ? "ring-2 ring-[#E27113]/75 ring-inset"
-          : "ring-1 ring-[#3897CC]/30 ring-inset",
+          : resolvedTurnState === "thinking"
+            ? "ring-2 ring-[#3897CC]/75 ring-inset"
+            : "ring-1 ring-[#3897CC]/30 ring-inset",
         variant === "mini"
           ? "h-full w-full rounded-xl"
           : "aspect-[4/3] w-full rounded-lg",

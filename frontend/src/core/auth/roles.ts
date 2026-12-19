@@ -52,6 +52,8 @@ const CLIENT_PATHS: readonly RegExp[] = [
   /^\/workspace\/about$/,
   // The client's own read-only report summary (`/api/client-reports/{id}/summary`).
   /^\/workspace\/my-report$/,
+  // MomoBot Tools Hub (LinkedIn Dev, GHL APIs, RFP Builder, Upwork MRR) - open to every signed-in role.
+  /^\/workspace\/tools$/,
 ];
 
 export function isClientPath(pathname: string) {

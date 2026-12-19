@@ -56,6 +56,7 @@ describe("client pages", () => {
       "/workspace/lineup",
       "/workspace/about",
       "/workspace/my-report",
+      "/workspace/tools",
     ]) {
       expect(isClientPath(path), path).toBe(true);
     }

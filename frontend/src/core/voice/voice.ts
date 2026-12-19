@@ -441,3 +441,380 @@ export function rpcEntry(
     return JSON.stringify(await handler(payload as Record<string, unknown>));
   };
 }
+
+/* ------------------------------------------------------------------ */
+/* Live voice responsiveness: framing, barge-in, telemetry, reconnect  */
+/* ------------------------------------------------------------------ */
+
+export type VoiceTurnState = "idle" | "listening" | "thinking" | "speaking";
+
+/** Target capture frame duration in ms (32 ms = 512 samples @ 16 kHz). */
+export const VOICE_TARGET_FRAME_MS = 32;
+export const VOICE_CAPTURE_SAMPLE_RATE = 16_000;
+export const VOICE_FRAME_SAMPLES_16K = 512;
+/** Initial playback lookahead in seconds for a fresh speaking turn (4 ms). */
+export const VOICE_PLAYBACK_LOOKAHEAD_SEC = 0.004;
+/** Trailing hold after the last scheduled speaker source ends before flipping idle (45 ms). */
+export const VOICE_SPEAKING_TAIL_MS = 45;
+/** Local speech detection thresholds for <50 ms barge-in while assistant is speaking. */
+export const VOICE_BARGE_IN_MIN_RMS = 0.045;
+export const VOICE_BARGE_IN_NOISE_MULTIPLIER = 3.2;
+export const VOICE_BARGE_IN_CONSECUTIVE_FRAMES = 2;
+export const VOICE_BARGE_IN_SUPPRESS_MS = 350;
+export const VOICE_BARGE_IN_COOLDOWN_MS = 450;
+/** Local silence threshold (matches backend VAD 320 ms) for instant Thinking transition. */
+export const VOICE_LOCAL_END_OF_SPEECH_MS = 320;
+/** Bounded fast reconnect backoff for transient abnormal socket drops. */
+export const VOICE_RECONNECT_DELAYS_MS = [250, 750] as const;
+
+export const AUDIO_CAPTURE_WORKLET_NAME = "momobot-pcm16-capture";
+
+/**
+ * Self-contained AudioWorkletProcessor that captures microphone audio off the
+ * main UI thread, box-averages to 16 kHz PCM16 LE in 32 ms (512-sample) frames,
+ * and transfers zero-copy ArrayBuffers with per-frame RMS and ZCR telemetry.
+ */
+export const AUDIO_CAPTURE_WORKLET_SOURCE = `
+class MomobotPcm16CaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._targetRate = ${VOICE_CAPTURE_SAMPLE_RATE};
+    this._frameSamples = ${VOICE_FRAME_SAMPLES_16K};
+    this._out = new Int16Array(this._frameSamples);
+    this._outPos = 0;
+    this._ratio = Math.max(1, sampleRate / this._targetRate);
+    this._acc = 0;
+    this._accCount = 0;
+    this._phase = 0;
+    this._sumSq = 0;
+    this._crossings = 0;
+    this._prevSign = 0;
+  }
+
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (!channel || channel.length === 0) return true;
+    const ratio = this._ratio;
+    for (let i = 0; i < channel.length; i++) {
+      this._acc += channel[i];
+      this._accCount += 1;
+      this._phase += 1;
+      if (this._phase >= ratio) {
+        this._phase -= ratio;
+        let sample = this._acc / Math.max(1, this._accCount);
+        this._acc = 0;
+        this._accCount = 0;
+        if (sample > 1) sample = 1;
+        else if (sample < -1) sample = -1;
+        const int16 = sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
+        this._out[this._outPos++] = int16;
+        this._sumSq += sample * sample;
+        const sign = sample >= 0 ? 1 : -1;
+        if (this._prevSign !== 0 && sign !== this._prevSign) {
+          this._crossings += 1;
+        }
+        this._prevSign = sign;
+        if (this._outPos >= this._frameSamples) {
+          const rms = Math.sqrt(this._sumSq / this._frameSamples);
+          const zcr = this._crossings / this._frameSamples;
+          const transfer = this._out;
+          this.port.postMessage({ pcm: transfer.buffer, rms, zcr }, [transfer.buffer]);
+          this._out = new Int16Array(this._frameSamples);
+          this._outPos = 0;
+          this._sumSq = 0;
+          this._crossings = 0;
+          this._prevSign = 0;
+        }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("${AUDIO_CAPTURE_WORKLET_NAME}", MomobotPcm16CaptureProcessor);
+`;
+
+/**
+ * Pick the smallest Web Audio ScriptProcessorNode power-of-two buffer size that
+ * yields ~21-32 ms capture frames (replaces sluggish 4096-sample buffering).
+ */
+export function pickLowLatencyScriptBufferSize(
+  inputSampleRate: number,
+): number {
+  const safeRate =
+    Number.isFinite(inputSampleRate) && inputSampleRate > 0
+      ? inputSampleRate
+      : 48_000;
+  if (safeRate <= 24_000) return 512;
+  if (safeRate <= 52_000) return 1024;
+  return 2048;
+}
+
+export type DownsampledPcmFrame = {
+  pcm: Uint8Array;
+  rms: number;
+  zcr: number;
+};
+
+/**
+ * Box-filtered anti-aliasing downsampler to 16 kHz signed 16-bit LE PCM plus
+ * single-pass RMS amplitude and zero-crossing rate for instant local barge-in.
+ */
+export function downsampleTo16kPcm16WithRms(
+  input: Float32Array,
+  inputSampleRate: number,
+): DownsampledPcmFrame {
+  const safeRate =
+    Number.isFinite(inputSampleRate) && inputSampleRate > 0
+      ? inputSampleRate
+      : VOICE_CAPTURE_SAMPLE_RATE;
+  const ratio = Math.max(1, safeRate / VOICE_CAPTURE_SAMPLE_RATE);
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const pcm = new Int16Array(outLength);
+
+  let sumSq = 0;
+  let crossings = 0;
+  let prevSign = 0;
+
+  for (let i = 0; i < outLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(
+      input.length,
+      Math.max(start + 1, Math.floor((i + 1) * ratio)),
+    );
+    let acc = 0;
+    for (let j = start; j < end; j++) {
+      acc += input[j] ?? 0;
+    }
+    const raw = acc / Math.max(1, end - start);
+    const sample = Math.max(-1, Math.min(1, raw));
+    pcm[i] = sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
+    sumSq += sample * sample;
+    const sign = sample >= 0 ? 1 : -1;
+    if (prevSign !== 0 && sign !== prevSign) {
+      crossings += 1;
+    }
+    prevSign = sign;
+  }
+
+  return {
+    pcm: new Uint8Array(pcm.buffer),
+    rms: Math.sqrt(sumSq / outLength),
+    zcr: crossings / outLength,
+  };
+}
+
+export type BargeInFrameResult = {
+  bargeIn: boolean;
+  userSpeaking: boolean;
+  speechEnded: boolean;
+  threshold: number;
+};
+
+/**
+ * Adaptive local speech-activity & <50 ms barge-in detector.
+ *
+ * Uses a bounded ambient noise floor plus a 2-frame (~32-48 ms) voiced-band
+ * confirmation while the assistant is speaking, so Maya stops talking the
+ * instant the user interrupts without false-triggering on room noise or clicks.
+ */
+export class LocalBargeInDetector {
+  private noiseFloor = 0.005;
+  private bargeInFrames = 0;
+  private userSpeaking = false;
+  private lastUserSpeechAtMs = 0;
+  private lastBargeInAtMs = -Infinity;
+
+  constructor(
+    private readonly options: {
+      minRms?: number;
+      noiseMultiplier?: number;
+      consecutiveFrames?: number;
+      cooldownMs?: number;
+      endOfSpeechMs?: number;
+    } = {},
+  ) {}
+
+  reset(): void {
+    this.bargeInFrames = 0;
+    this.userSpeaking = false;
+    this.lastUserSpeechAtMs = 0;
+    this.lastBargeInAtMs = -Infinity;
+  }
+
+  processFrame(
+    rms: number,
+    zcr: number,
+    assistantSpeaking: boolean,
+    nowMs: number,
+  ): BargeInFrameResult {
+    const minRms = this.options.minRms ?? VOICE_BARGE_IN_MIN_RMS;
+    const multiplier =
+      this.options.noiseMultiplier ?? VOICE_BARGE_IN_NOISE_MULTIPLIER;
+    const requiredFrames =
+      this.options.consecutiveFrames ?? VOICE_BARGE_IN_CONSECUTIVE_FRAMES;
+    const cooldownMs = this.options.cooldownMs ?? VOICE_BARGE_IN_COOLDOWN_MS;
+    const endOfSpeechMs =
+      this.options.endOfSpeechMs ?? VOICE_LOCAL_END_OF_SPEECH_MS;
+
+    const bargeInThreshold = Math.max(minRms, this.noiseFloor * multiplier);
+    const listenThreshold = Math.max(minRms * 0.65, this.noiseFloor * 2.5);
+    const speechBand = zcr >= 0.004 && zcr <= 0.5;
+
+    if (assistantSpeaking) {
+      if (rms >= bargeInThreshold && speechBand) {
+        this.bargeInFrames += 1;
+        if (
+          this.bargeInFrames >= requiredFrames &&
+          nowMs - this.lastBargeInAtMs >= cooldownMs
+        ) {
+          this.bargeInFrames = 0;
+          this.lastBargeInAtMs = nowMs;
+          this.userSpeaking = true;
+          this.lastUserSpeechAtMs = nowMs;
+          return {
+            bargeIn: true,
+            userSpeaking: true,
+            speechEnded: false,
+            threshold: bargeInThreshold,
+          };
+        }
+      } else {
+        this.bargeInFrames = 0;
+      }
+      return {
+        bargeIn: false,
+        userSpeaking: this.userSpeaking,
+        speechEnded: false,
+        threshold: bargeInThreshold,
+      };
+    }
+
+    this.bargeInFrames = 0;
+    if (rms >= listenThreshold && speechBand) {
+      this.userSpeaking = true;
+      this.lastUserSpeechAtMs = nowMs;
+      return {
+        bargeIn: false,
+        userSpeaking: true,
+        speechEnded: false,
+        threshold: listenThreshold,
+      };
+    }
+
+    // Track ambient room noise floor smoothly during quiet non-speech frames.
+    if (rms < listenThreshold) {
+      this.noiseFloor = Math.max(
+        0.002,
+        Math.min(0.035, this.noiseFloor * 0.92 + rms * 0.08),
+      );
+    }
+
+    if (this.userSpeaking && nowMs - this.lastUserSpeechAtMs >= endOfSpeechMs) {
+      this.userSpeaking = false;
+      return {
+        bargeIn: false,
+        userSpeaking: false,
+        speechEnded: true,
+        threshold: listenThreshold,
+      };
+    }
+
+    return {
+      bargeIn: false,
+      userSpeaking: this.userSpeaking,
+      speechEnded: false,
+      threshold: listenThreshold,
+    };
+  }
+}
+
+export type TurnTelemetrySnapshot = {
+  turnState: VoiceTurnState;
+  lastTurnLatencyMs: number | null;
+  lastBargeInStopMs: number | null;
+};
+
+/**
+ * Tracks live Listening / Thinking / Speaking transitions and measures
+ * perceived end-to-first-audio turn latency and barge-in stop latency in ms.
+ */
+export class TurnLatencyTracker {
+  private turnState: VoiceTurnState = "idle";
+  private pendingTurnStartMs: number | null = null;
+  private lastTurnLatencyMs: number | null = null;
+  private lastBargeInStopMs: number | null = null;
+
+  reset(): TurnTelemetrySnapshot {
+    this.turnState = "idle";
+    this.pendingTurnStartMs = null;
+    this.lastTurnLatencyMs = null;
+    this.lastBargeInStopMs = null;
+    return this.snapshot();
+  }
+
+  markLiveListening(): TurnTelemetrySnapshot {
+    this.turnState = "listening";
+    return this.snapshot();
+  }
+
+  markUserTurnSubmitted(nowMs: number): TurnTelemetrySnapshot {
+    this.pendingTurnStartMs = nowMs;
+    this.turnState = "thinking";
+    return this.snapshot();
+  }
+
+  markFirstAudioFrame(nowMs: number): TurnTelemetrySnapshot {
+    if (this.pendingTurnStartMs !== null) {
+      const elapsed = Math.max(0, Math.round(nowMs - this.pendingTurnStartMs));
+      if (elapsed <= 30_000) {
+        this.lastTurnLatencyMs = elapsed;
+      }
+      this.pendingTurnStartMs = null;
+    }
+    this.turnState = "speaking";
+    return this.snapshot();
+  }
+
+  markAssistantSpeakingStopped(): TurnTelemetrySnapshot {
+    if (this.turnState === "speaking") {
+      this.turnState = "listening";
+    }
+    return this.snapshot();
+  }
+
+  markBargeInStopped(elapsedMs: number): TurnTelemetrySnapshot {
+    this.lastBargeInStopMs = Math.max(0, Math.round(elapsedMs));
+    this.pendingTurnStartMs = null;
+    this.turnState = "listening";
+    return this.snapshot();
+  }
+
+  snapshot(): TurnTelemetrySnapshot {
+    return {
+      turnState: this.turnState,
+      lastTurnLatencyMs: this.lastTurnLatencyMs,
+      lastBargeInStopMs: this.lastBargeInStopMs,
+    };
+  }
+}
+
+const TRANSIENT_RECONNECT_CLOSE_CODES = new Set([1006, 1011, 1012, 1013]);
+
+/**
+ * Decide whether a WebSocket close event merits a fast automatic reconnect.
+ * Never reconnects on normal closes (1000), missing codes, policy/auth errors
+ * (1008, 4401, 4403, 4429), explicit user stops, consent declines, or past the
+ * bounded retry budget.
+ */
+export function shouldAutoReconnectVoiceClose(
+  code: number | undefined,
+  attempt: number,
+  userStopped: boolean,
+  consentDeclined: boolean,
+): number | null {
+  if (userStopped || consentDeclined) return null;
+  if (typeof code !== "number" || !TRANSIENT_RECONNECT_CLOSE_CODES.has(code)) {
+    return null;
+  }
+  return VOICE_RECONNECT_DELAYS_MS[attempt] ?? null;
+}

@@ -26,6 +26,19 @@ import { isVerbalConsentDecline } from "@/components/workspace/voice/talk-to-mom
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 import { LipSyncDriver } from "@/core/voice/lipsync-engine";
+import {
+  AUDIO_CAPTURE_WORKLET_NAME,
+  AUDIO_CAPTURE_WORKLET_SOURCE,
+  downsampleTo16kPcm16WithRms,
+  LocalBargeInDetector,
+  pickLowLatencyScriptBufferSize,
+  shouldAutoReconnectVoiceClose,
+  TurnLatencyTracker,
+  VOICE_BARGE_IN_SUPPRESS_MS,
+  VOICE_PLAYBACK_LOOKAHEAD_SEC,
+  VOICE_SPEAKING_TAIL_MS,
+  type VoiceTurnState,
+} from "@/core/voice/voice";
 import { cn } from "@/lib/utils";
 
 export type WorkspaceVoiceAccountIntro = {
@@ -403,7 +416,10 @@ const EMPTY_STATE: WorkspaceVoiceState = {
   pending_setup_actions: [],
 };
 
-export function workspaceVoiceWsURL(autoGreet = true): string {
+export function workspaceVoiceWsURL(
+  autoGreet = true,
+  binaryAudio = true,
+): string {
   const base = getBackendBaseURL();
   const origin =
     base && base.length > 0
@@ -412,9 +428,13 @@ export function workspaceVoiceWsURL(autoGreet = true): string {
         ? window.location.origin
         : "";
   const wsOrigin = origin.replace(/^http/i, "ws");
-  return autoGreet
-    ? `${wsOrigin}/api/workspace-voice/live`
-    : `${wsOrigin}/api/workspace-voice/live?auto_greet=0`;
+  const params = new URLSearchParams();
+  if (!autoGreet) params.set("auto_greet", "0");
+  if (binaryAudio) params.set("binary_audio", "1");
+  const query = params.toString();
+  return query
+    ? `${wsOrigin}/api/workspace-voice/live?${query}`
+    : `${wsOrigin}/api/workspace-voice/live`;
 }
 
 export function useWorkspaceVoiceStatus(enabled: boolean) {
@@ -436,15 +456,6 @@ export function useWorkspaceVoiceStatus(enabled: boolean) {
   });
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
 function decodeBase64(b64: string): Uint8Array {
   const binary = atob(b64);
   const out = new Uint8Array(binary.length);
@@ -452,22 +463,6 @@ function decodeBase64(b64: string): Uint8Array {
     out[i] = binary.charCodeAt(i);
   }
   return out;
-}
-
-function downsampleTo16kPcm16(
-  input: Float32Array,
-  inputSampleRate: number,
-): Uint8Array {
-  const targetRate = 16_000;
-  const ratio = inputSampleRate / targetRate;
-  const outLength = Math.max(1, Math.floor(input.length / ratio));
-  const pcm = new Int16Array(outLength);
-  for (let i = 0; i < outLength; i++) {
-    const idx = Math.min(input.length - 1, Math.floor(i * ratio));
-    const sample = Math.max(-1, Math.min(1, input[idx] ?? 0));
-    pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-  }
-  return new Uint8Array(pcm.buffer);
 }
 
 export function buildWorkspaceVoiceChatBrief(
@@ -596,6 +591,14 @@ export function WorkspaceVoiceDrawer({
   chatBusy?: boolean;
 }) {
   const [phase, setPhase] = useState<ConnectionPhase>("idle");
+  const [turnState, setTurnState] = useState<VoiceTurnState>("idle");
+  const [lastTurnLatencyMs, setLastTurnLatencyMs] = useState<number | null>(
+    null,
+  );
+  const [lastBargeInStopMs, setLastBargeInStopMs] = useState<number | null>(
+    null,
+  );
+  const [liveUserPreview, setLiveUserPreview] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -629,6 +632,9 @@ export function WorkspaceVoiceDrawer({
 
   const wsRef = useRef<WebSocket | null>(null);
   const mutedRef = useRef(false);
+  const speakingRef = useRef(false);
+  const phaseRef = useRef<ConnectionPhase>("idle");
+  const sessionReadyRef = useRef(false);
   const userStoppedRef = useRef(false);
   const autoStartedForOpenRef = useRef(false);
   const consentDeclinedRef = useRef(false);
@@ -637,15 +643,31 @@ export function WorkspaceVoiceDrawer({
   const priorPersonLinesRef = useRef(0);
   const pendingInputRef = useRef("");
   const pendingOutputRef = useRef("");
-  const pendingAudioChunksRef = useRef<string[]>([]);
+  const pendingAudioChunksRef = useRef<Uint8Array[]>([]);
   const pendingAudioBytesRef = useRef(0);
   const pendingTurnCompleteRef = useRef(false);
+  const turnCompleteReceivedRef = useRef(false);
+  const awaitingBargeInClearRef = useRef(false);
+  const bargeInSuppressUntilRef = useRef(0);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
-  const micNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const micNodeRef = useRef<AudioNode | null>(null);
+  const micSinkRef = useRef<GainNode | null>(null);
+  const workletUrlRef = useRef<string | null>(null);
   const playCtxRef = useRef<AudioContext | null>(null);
   const playAnalyserRef = useRef<AnalyserNode | null>(null);
   const lipSyncDriverRef = useRef<LipSyncDriver | null>(null);
+  const bargeInDetectorRef = useRef<LocalBargeInDetector | null>(null);
+  const latencyTrackerRef = useRef<TurnLatencyTracker | null>(null);
+  const startSessionRef = useRef<
+    | ((
+        initialPrompt?: string,
+        options?: { autoGreet?: boolean; preserveReconnectAttempt?: boolean },
+      ) => void)
+    | null
+  >(null);
   const lastMeterReactUpdateRef = useRef(0);
   const nextPlayTimeRef = useRef(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
@@ -654,6 +676,22 @@ export function WorkspaceVoiceDrawer({
   const mountedRef = useRef(true);
 
   lipSyncDriverRef.current ??= new LipSyncDriver();
+  bargeInDetectorRef.current ??= new LocalBargeInDetector();
+  latencyTrackerRef.current ??= new TurnLatencyTracker();
+
+  const syncTelemetry = useCallback(
+    (snap: {
+      turnState: VoiceTurnState;
+      lastTurnLatencyMs: number | null;
+      lastBargeInStopMs: number | null;
+    }) => {
+      if (!mountedRef.current) return;
+      setTurnState(snap.turnState);
+      setLastTurnLatencyMs(snap.lastTurnLatencyMs);
+      setLastBargeInStopMs(snap.lastBargeInStopMs);
+    },
+    [],
+  );
 
   const getAudioTime = useCallback(() => {
     const ctx = playCtxRef.current;
@@ -671,6 +709,7 @@ export function WorkspaceVoiceDrawer({
   }, [muted]);
 
   useEffect(() => {
+    phaseRef.current = phase;
     onLiveChange?.(phase === "live");
   }, [phase, onLiveChange]);
 
@@ -678,8 +717,11 @@ export function WorkspaceVoiceDrawer({
     pendingAudioChunksRef.current = [];
     pendingAudioBytesRef.current = 0;
     pendingTurnCompleteRef.current = false;
+    turnCompleteReceivedRef.current = false;
+    speakingRef.current = false;
     for (const src of activeSourcesRef.current) {
       try {
+        src.onended = null;
         src.stop();
       } catch {
         // Already stopped.
@@ -702,6 +744,14 @@ export function WorkspaceVoiceDrawer({
   }, []);
 
   const stopAudioAndSocket = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    sessionReadyRef.current = false;
+    awaitingBargeInClearRef.current = false;
+    bargeInSuppressUntilRef.current = 0;
+    bargeInDetectorRef.current?.reset();
     if (meterRafRef.current !== null) {
       cancelAnimationFrame(meterRafRef.current);
       meterRafRef.current = null;
@@ -718,6 +768,22 @@ export function WorkspaceVoiceDrawer({
         // Ignore teardown race.
       }
       micNodeRef.current = null;
+    }
+    if (micSinkRef.current) {
+      try {
+        micSinkRef.current.disconnect();
+      } catch {
+        // Ignore teardown race.
+      }
+      micSinkRef.current = null;
+    }
+    if (workletUrlRef.current) {
+      try {
+        URL.revokeObjectURL(workletUrlRef.current);
+      } catch {
+        // Ignore revoke errors.
+      }
+      workletUrlRef.current = null;
     }
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -744,7 +810,13 @@ export function WorkspaceVoiceDrawer({
         // Ignore already-closed socket.
       }
     }
-  }, [stopPlaybackNodes]);
+    if (mountedRef.current) {
+      setLiveUserPreview("");
+      if (latencyTrackerRef.current) {
+        syncTelemetry(latencyTrackerRef.current.reset());
+      }
+    }
+  }, [stopPlaybackNodes, syncTelemetry]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -825,9 +897,8 @@ export function WorkspaceVoiceDrawer({
     [applyConsentWithdrawal],
   );
 
-  const playDecodedPcm24kAudio = useCallback(
-    (ctx: AudioContext, b64: string) => {
-      const bytes = decodeBase64(b64);
+  const playDecodedPcm24kBytes = useCallback(
+    (ctx: AudioContext, bytes: Uint8Array) => {
       const sampleCount = Math.floor(bytes.byteLength / 2);
       if (sampleCount <= 0) return;
 
@@ -853,13 +924,29 @@ export function WorkspaceVoiceDrawer({
       } else {
         source.connect(ctx.destination);
       }
-      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+      const isFreshTurn = activeSourcesRef.current.size === 0;
+      const lookahead = isFreshTurn ? VOICE_PLAYBACK_LOOKAHEAD_SEC : 0;
+      const startAt = Math.max(
+        ctx.currentTime + lookahead,
+        nextPlayTimeRef.current,
+      );
       // Feed exact PCM samples + scheduled speaker timestamp into the 0 ms lip-sync driver
       lipSyncDriverRef.current?.pushAudioBuffer(channel, 24_000, startAt);
       source.start(startAt);
       nextPlayTimeRef.current = startAt + buffer.duration;
       activeSourcesRef.current.add(source);
+      turnCompleteReceivedRef.current = false;
+      speakingRef.current = true;
 
+      if (speakingTimerRef.current !== null) {
+        window.clearTimeout(speakingTimerRef.current);
+        speakingTimerRef.current = null;
+      }
+      if (latencyTrackerRef.current) {
+        syncTelemetry(
+          latencyTrackerRef.current.markFirstAudioFrame(performance.now()),
+        );
+      }
       if (mountedRef.current) {
         setSpeaking(true);
         if (peak > 0.02) {
@@ -871,17 +958,32 @@ export function WorkspaceVoiceDrawer({
         if (activeSourcesRef.current.size === 0 && mountedRef.current) {
           if (speakingTimerRef.current !== null) {
             window.clearTimeout(speakingTimerRef.current);
+            speakingTimerRef.current = null;
           }
-          speakingTimerRef.current = window.setTimeout(() => {
+          const finishSpeaking = () => {
             if (activeSourcesRef.current.size === 0 && mountedRef.current) {
+              speakingRef.current = false;
               setSpeaking(false);
               setAudioLevel(0);
+              if (latencyTrackerRef.current) {
+                syncTelemetry(
+                  latencyTrackerRef.current.markAssistantSpeakingStopped(),
+                );
+              }
             }
-          }, 180);
+          };
+          if (turnCompleteReceivedRef.current) {
+            finishSpeaking();
+          } else {
+            speakingTimerRef.current = window.setTimeout(
+              finishSpeaking,
+              VOICE_SPEAKING_TAIL_MS,
+            );
+          }
         }
       };
     },
-    [],
+    [syncTelemetry],
   );
 
   const ensurePlaybackContext = useCallback((): AudioContext | null => {
@@ -894,7 +996,10 @@ export function WorkspaceVoiceDrawer({
     if (!AudioCtx) return null;
 
     if (!playCtxRef.current) {
-      const ctx = new AudioCtx({ sampleRate: 24_000 });
+      const ctx = new AudioCtx({
+        sampleRate: 24_000,
+        latencyHint: "interactive",
+      });
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       analyser.connect(ctx.destination);
@@ -905,11 +1010,11 @@ export function WorkspaceVoiceDrawer({
       const data = new Uint8Array(analyser.frequencyBinCount);
       const tick = (now: number) => {
         if (!mountedRef.current || !playAnalyserRef.current) return;
-        // Throttle React meter updates to ~10 Hz (only when active) so Maya's
+        // Keep React meter updates around ~16 Hz (only while active) so Maya's
         // 60 FPS lip-sync canvas never competes with React reconciliation lag.
         if (
           activeSourcesRef.current.size > 0 &&
-          now - lastMeterReactUpdateRef.current >= 95
+          now - lastMeterReactUpdateRef.current >= 60
         ) {
           lastMeterReactUpdateRef.current = now;
           playAnalyserRef.current.getByteTimeDomainData(data);
@@ -936,22 +1041,23 @@ export function WorkspaceVoiceDrawer({
         pendingAudioChunksRef.current = [];
         pendingAudioBytesRef.current = 0;
         nextPlayTimeRef.current = Math.max(
-          ctx.currentTime + 0.01,
+          ctx.currentTime + VOICE_PLAYBACK_LOOKAHEAD_SEC,
           nextPlayTimeRef.current,
         );
         for (const chunk of queued) {
-          playDecodedPcm24kAudio(ctx, chunk);
+          playDecodedPcm24kBytes(ctx, chunk);
         }
       }
       if (pendingTurnCompleteRef.current) {
         pendingTurnCompleteRef.current = false;
+        turnCompleteReceivedRef.current = true;
         lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
       }
       if (mountedRef.current) {
         setAudioBlocked(false);
       }
     },
-    [playDecodedPcm24kAudio],
+    [playDecodedPcm24kBytes],
   );
 
   const unlockAudio = useCallback(() => {
@@ -977,16 +1083,28 @@ export function WorkspaceVoiceDrawer({
     }
   }, [drainBufferedAudio, ensurePlaybackContext]);
 
-  const schedulePcm24kAudio = useCallback(
-    (b64: string) => {
+  const schedulePcm24kBytes = useCallback(
+    (bytes: Uint8Array) => {
+      if (bytes.byteLength < 2) return;
+      if (awaitingBargeInClearRef.current) {
+        if (performance.now() < bargeInSuppressUntilRef.current) {
+          // Drop stale in-flight audio from the interrupted assistant turn.
+          return;
+        }
+        awaitingBargeInClearRef.current = false;
+      }
+
       const ctx = ensurePlaybackContext();
       if (!ctx) return;
 
       if (ctx.state === "suspended") {
         // Buffer opening greeting chunks cleanly (bounded by byte budget) so nothing is lost while browser unlocks audio.
-        if (pendingAudioBytesRef.current + b64.length <= MAX_BUFFERED_AUDIO_BYTES) {
-          pendingAudioChunksRef.current.push(b64);
-          pendingAudioBytesRef.current += b64.length;
+        if (
+          pendingAudioBytesRef.current + bytes.byteLength <=
+          MAX_BUFFERED_AUDIO_BYTES
+        ) {
+          pendingAudioChunksRef.current.push(bytes);
+          pendingAudioBytesRef.current += bytes.byteLength;
         }
         void ctx
           .resume()
@@ -1013,9 +1131,41 @@ export function WorkspaceVoiceDrawer({
       if (pendingAudioChunksRef.current.length > 0) {
         drainBufferedAudio(ctx);
       }
-      playDecodedPcm24kAudio(ctx, b64);
+      playDecodedPcm24kBytes(ctx, bytes);
     },
-    [drainBufferedAudio, ensurePlaybackContext, playDecodedPcm24kAudio],
+    [drainBufferedAudio, ensurePlaybackContext, playDecodedPcm24kBytes],
+  );
+
+  const schedulePcm24kAudio = useCallback(
+    (b64: string) => {
+      schedulePcm24kBytes(decodeBase64(b64));
+    },
+    [schedulePcm24kBytes],
+  );
+
+  const triggerLocalBargeIn = useCallback(
+    (sock: WebSocket) => {
+      const t0 = performance.now();
+      stopPlaybackNodes();
+      awaitingBargeInClearRef.current = true;
+      bargeInSuppressUntilRef.current = t0 + VOICE_BARGE_IN_SUPPRESS_MS;
+      lipSyncDriverRef.current?.beginNextTurn();
+      if (pendingOutputRef.current.trim()) {
+        flushPendingTranscript("momo");
+      }
+      const elapsed = performance.now() - t0;
+      if (latencyTrackerRef.current) {
+        syncTelemetry(latencyTrackerRef.current.markBargeInStopped(elapsed));
+      }
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send(JSON.stringify({ type: "barge_in" }));
+        } catch {
+          // Ignore transient socket send error during barge-in.
+        }
+      }
+    },
+    [flushPendingTranscript, stopPlaybackNodes, syncTelemetry],
   );
 
   useEffect(() => {
@@ -1139,67 +1289,191 @@ export function WorkspaceVoiceDrawer({
     }
   }, []);
 
-  const startMicCapture = useCallback(async (sock: WebSocket) => {
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia
-    ) {
-      setMicWarning(
-        "Microphone unavailable in this browser. You can still type below to talk to Maya.",
-      );
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      if (!mountedRef.current || wsRef.current !== sock) {
-        stream.getTracks().forEach((t) => t.stop());
+  const startMicCapture = useCallback(
+    async (sock: WebSocket) => {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices?.getUserMedia
+      ) {
+        setMicWarning(
+          "Microphone unavailable in this browser. You can still type below to talk to Maya.",
+        );
         return;
       }
-      micStreamRef.current = stream;
-      const AudioCtx =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext })
-          .webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      micCtxRef.current = ctx;
-      if (ctx.state === "suspended") {
-        void ctx.resume().catch(() => undefined);
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: { ideal: 16_000 },
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        if (!mountedRef.current || wsRef.current !== sock) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        micStreamRef.current = stream;
+        const AudioCtx =
+          window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx({ latencyHint: "interactive" });
+        micCtxRef.current = ctx;
+        if (ctx.state === "suspended") {
+          void ctx.resume().catch(() => undefined);
+        }
+        const source = ctx.createMediaStreamSource(stream);
+
+        const handleCapturedFrame = (
+          pcmBuffer: ArrayBuffer,
+          rms: number,
+          zcr: number,
+        ) => {
+          if (
+            mutedRef.current ||
+            !sessionReadyRef.current ||
+            sock.readyState !== WebSocket.OPEN
+          ) {
+            return;
+          }
+          const nowMs = performance.now();
+          const vad = bargeInDetectorRef.current?.processFrame(
+            rms,
+            zcr,
+            speakingRef.current,
+            nowMs,
+          );
+          if (vad?.bargeIn) {
+            triggerLocalBargeIn(sock);
+          } else if (vad?.speechEnded && !speakingRef.current) {
+            if (latencyTrackerRef.current) {
+              syncTelemetry(
+                latencyTrackerRef.current.markUserTurnSubmitted(nowMs),
+              );
+            }
+          }
+          // Stream raw binary 16 kHz PCM16 LE frames directly (zero base64/JSON overhead).
+          sock.send(pcmBuffer);
+        };
+
+        let attachedWorklet = false;
+        if (
+          ctx.audioWorklet &&
+          typeof AudioWorkletNode !== "undefined" &&
+          typeof Blob !== "undefined" &&
+          typeof URL !== "undefined" &&
+          typeof URL.createObjectURL === "function"
+        ) {
+          const blob = new Blob([AUDIO_CAPTURE_WORKLET_SOURCE], {
+            type: "application/javascript",
+          });
+          const workletUrl = URL.createObjectURL(blob);
+          workletUrlRef.current = workletUrl;
+          try {
+            await ctx.audioWorklet.addModule(workletUrl);
+            URL.revokeObjectURL(workletUrl);
+            if (workletUrlRef.current === workletUrl) {
+              workletUrlRef.current = null;
+            }
+            if (!mountedRef.current || wsRef.current !== sock) {
+              return;
+            }
+            const workletNode = new AudioWorkletNode(
+              ctx,
+              AUDIO_CAPTURE_WORKLET_NAME,
+              {
+                numberOfInputs: 1,
+                numberOfOutputs: 0,
+                channelCount: 1,
+              },
+            );
+            workletNode.port.onmessage = (
+              ev: MessageEvent<{
+                pcm?: ArrayBuffer;
+                rms?: number;
+                zcr?: number;
+              }>,
+            ) => {
+              const payload = ev.data;
+              if (payload?.pcm instanceof ArrayBuffer) {
+                handleCapturedFrame(
+                  payload.pcm,
+                  payload.rms ?? 0,
+                  payload.zcr ?? 0,
+                );
+              }
+            };
+            source.connect(workletNode);
+            micNodeRef.current = workletNode;
+            attachedWorklet = true;
+          } catch {
+            URL.revokeObjectURL(workletUrl);
+            if (workletUrlRef.current === workletUrl) {
+              workletUrlRef.current = null;
+            }
+          }
+        }
+
+        if (!attachedWorklet) {
+          const bufferSize = pickLowLatencyScriptBufferSize(ctx.sampleRate);
+          const processor = ctx.createScriptProcessor(bufferSize, 1, 1);
+          micNodeRef.current = processor;
+          processor.onaudioprocess = (event) => {
+            if (
+              mutedRef.current ||
+              !sessionReadyRef.current ||
+              sock.readyState !== WebSocket.OPEN
+            ) {
+              return;
+            }
+            const frame = downsampleTo16kPcm16WithRms(
+              event.inputBuffer.getChannelData(0),
+              ctx.sampleRate,
+            );
+            const rawBuffer =
+              frame.pcm.byteOffset === 0 &&
+              frame.pcm.byteLength === frame.pcm.buffer.byteLength
+                ? (frame.pcm.buffer as ArrayBuffer)
+                : frame.pcm.slice().buffer;
+            handleCapturedFrame(rawBuffer, frame.rms, frame.zcr);
+          };
+          source.connect(processor);
+          if (typeof ctx.createGain === "function") {
+            const silentSink = ctx.createGain();
+            silentSink.gain.value = 0;
+            processor.connect(silentSink);
+            silentSink.connect(ctx.destination);
+            micSinkRef.current = silentSink;
+          } else {
+            processor.connect(ctx.destination);
+          }
+        }
+
+        setMicWarning(null);
+      } catch {
+        if (mountedRef.current) {
+          setMicWarning(
+            "Microphone access was skipped. Type below to talk to Maya with live voice replies.",
+          );
+        }
       }
-      const source = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
-      micNodeRef.current = processor;
-      processor.onaudioprocess = (event) => {
-        if (mutedRef.current || sock.readyState !== WebSocket.OPEN) return;
-        const pcm = downsampleTo16kPcm16(
-          event.inputBuffer.getChannelData(0),
-          ctx.sampleRate,
-        );
-        sock.send(JSON.stringify({ type: "audio", data: encodeBase64(pcm) }));
-      };
-      source.connect(processor);
-      processor.connect(ctx.destination);
-      setMicWarning(null);
-    } catch {
-      if (mountedRef.current) {
-        setMicWarning(
-          "Microphone access was skipped. Type below to talk to Maya with live voice replies.",
-        );
-      }
-    }
-  }, []);
+    },
+    [syncTelemetry, triggerLocalBargeIn],
+  );
 
   const startSession = useCallback(
-    (initialPrompt?: string) => {
+    (
+      initialPrompt?: string,
+      options?: { autoGreet?: boolean; preserveReconnectAttempt?: boolean },
+    ) => {
       stopAudioAndSocket();
+      if (!options?.preserveReconnectAttempt) {
+        reconnectAttemptRef.current = 0;
+      }
       userStoppedRef.current = false;
       consentDeclinedRef.current = false;
       createdLiveBufferDraftRef.current = false;
@@ -1220,13 +1494,43 @@ export function WorkspaceVoiceDrawer({
       setMicWarning(null);
       setPhase("connecting");
 
-      // When user explicitly sends a prompt, skip generic auto-greet so Maya answers immediately.
-      const shouldAutoGreet = !queuedPromptRef.current;
-      const sock = new WebSocket(workspaceVoiceWsURL(shouldAutoGreet));
+      // When user explicitly sends a prompt or auto-reconnects, skip generic auto-greet.
+      const shouldAutoGreet = options?.autoGreet ?? !queuedPromptRef.current;
+      const sock = new WebSocket(workspaceVoiceWsURL(shouldAutoGreet, true));
+      sock.binaryType = "arraybuffer";
       wsRef.current = sock;
+
+      // Pre-warm microphone capture in parallel with WebSocket + Gemini setup handshake.
+      void startMicCapture(sock);
 
       sock.onmessage = (event) => {
         if (!mountedRef.current || consentDeclinedRef.current) return;
+        if (event.data instanceof ArrayBuffer) {
+          schedulePcm24kBytes(new Uint8Array(event.data));
+          return;
+        }
+        if (ArrayBuffer.isView(event.data)) {
+          schedulePcm24kBytes(
+            new Uint8Array(
+              event.data.buffer,
+              event.data.byteOffset,
+              event.data.byteLength,
+            ),
+          );
+          return;
+        }
+        if (typeof Blob !== "undefined" && event.data instanceof Blob) {
+          void event.data.arrayBuffer().then((buf) => {
+            if (
+              mountedRef.current &&
+              !consentDeclinedRef.current &&
+              wsRef.current === sock
+            ) {
+              schedulePcm24kBytes(new Uint8Array(buf));
+            }
+          });
+          return;
+        }
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(String(event.data)) as Record<string, unknown>;
@@ -1241,11 +1545,15 @@ export function WorkspaceVoiceDrawer({
         ) {
           setState(msg.state as WorkspaceVoiceState);
         } else if (kind === "ready") {
+          sessionReadyRef.current = true;
+          reconnectAttemptRef.current = 0;
           setPhase("live");
+          if (latencyTrackerRef.current) {
+            syncTelemetry(latencyTrackerRef.current.markLiveListening());
+          }
           if (typeof msg.consent === "string") {
             setLatestCaption(msg.consent);
           }
-          void startMicCapture(sock);
           const pendingPrompt = queuedPromptRef.current;
           if (pendingPrompt && sock.readyState === WebSocket.OPEN) {
             queuedPromptRef.current = null;
@@ -1258,6 +1566,13 @@ export function WorkspaceVoiceDrawer({
               },
             ]);
             lipSyncDriverRef.current?.beginNextTurn();
+            if (latencyTrackerRef.current) {
+              syncTelemetry(
+                latencyTrackerRef.current.markUserTurnSubmitted(
+                  performance.now(),
+                ),
+              );
+            }
             sock.send(JSON.stringify({ type: "text", text: pendingPrompt }));
           }
         } else if (
@@ -1267,6 +1582,7 @@ export function WorkspaceVoiceDrawer({
           lipSyncDriverRef.current?.beginNextTurn();
           pendingInputRef.current += msg.text;
           const preview = pendingInputRef.current.trim();
+          setLiveUserPreview(preview);
           if (
             preview &&
             isVerbalConsentDecline(
@@ -1282,18 +1598,34 @@ export function WorkspaceVoiceDrawer({
         ) {
           if (pendingInputRef.current.trim()) {
             flushPendingTranscript("person");
+            setLiveUserPreview("");
           }
+          awaitingBargeInClearRef.current = false;
           lipSyncDriverRef.current?.pushTranscript(msg.text);
           pendingOutputRef.current += msg.text;
           setLatestCaption(pendingOutputRef.current.trim());
         } else if (kind === "audio" && typeof msg.data === "string") {
           schedulePcm24kAudio(msg.data);
         } else if (kind === "interrupted") {
+          const t0 = performance.now();
+          awaitingBargeInClearRef.current = false;
+          bargeInSuppressUntilRef.current = 0;
           stopPlaybackNodes();
+          lipSyncDriverRef.current?.beginNextTurn();
           if (pendingOutputRef.current.trim()) {
             flushPendingTranscript("momo");
           }
+          if (latencyTrackerRef.current) {
+            syncTelemetry(
+              latencyTrackerRef.current.markBargeInStopped(
+                performance.now() - t0,
+              ),
+            );
+          }
         } else if (kind === "turn_complete") {
+          awaitingBargeInClearRef.current = false;
+          turnCompleteReceivedRef.current = true;
+          setLiveUserPreview("");
           if (
             pendingAudioChunksRef.current.length > 0 ||
             playCtxRef.current?.state === "suspended"
@@ -1301,9 +1633,38 @@ export function WorkspaceVoiceDrawer({
             pendingTurnCompleteRef.current = true;
           } else {
             lipSyncDriverRef.current?.markTurnComplete(nextPlayTimeRef.current);
+            if (activeSourcesRef.current.size === 0) {
+              speakingRef.current = false;
+              setSpeaking(false);
+              setAudioLevel(0);
+              if (latencyTrackerRef.current) {
+                syncTelemetry(
+                  latencyTrackerRef.current.markAssistantSpeakingStopped(),
+                );
+              }
+            }
           }
           flushPendingTranscript("person");
           flushPendingTranscript("momo");
+        } else if (kind === "go_away") {
+          if (!userStoppedRef.current && !consentDeclinedRef.current) {
+            if (reconnectTimerRef.current !== null) {
+              window.clearTimeout(reconnectTimerRef.current);
+            }
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (
+                mountedRef.current &&
+                !userStoppedRef.current &&
+                !consentDeclinedRef.current
+              ) {
+                startSessionRef.current?.(undefined, {
+                  autoGreet: false,
+                  preserveReconnectAttempt: false,
+                });
+              }
+            }, 100);
+          }
         } else if (kind === "tool_event" && typeof msg.name === "string") {
           const toolResult =
             msg.result && typeof msg.result === "object"
@@ -1336,10 +1697,35 @@ export function WorkspaceVoiceDrawer({
         setPhase("error");
       };
 
-      sock.onclose = () => {
+      sock.onclose = (closeEvent) => {
         if (!mountedRef.current || consentDeclinedRef.current) return;
         if (wsRef.current === sock) {
           wsRef.current = null;
+          sessionReadyRef.current = false;
+          const retryDelay = shouldAutoReconnectVoiceClose(
+            closeEvent?.code,
+            reconnectAttemptRef.current,
+            userStoppedRef.current,
+            consentDeclinedRef.current,
+          );
+          if (retryDelay !== null && phaseRef.current === "live") {
+            reconnectAttemptRef.current += 1;
+            setPhase("connecting");
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (
+                mountedRef.current &&
+                !userStoppedRef.current &&
+                !consentDeclinedRef.current
+              ) {
+                startSessionRef.current?.(undefined, {
+                  autoGreet: false,
+                  preserveReconnectAttempt: true,
+                });
+              }
+            }, retryDelay);
+            return;
+          }
           setPhase((prev) =>
             prev === "error" || prev === "declined" ? prev : "idle",
           );
@@ -1350,11 +1736,36 @@ export function WorkspaceVoiceDrawer({
       ensurePlaybackContext,
       flushPendingTranscript,
       schedulePcm24kAudio,
+      schedulePcm24kBytes,
       startMicCapture,
       stopAudioAndSocket,
       stopPlaybackNodes,
+      syncTelemetry,
     ],
   );
+
+  useEffect(() => {
+    startSessionRef.current = startSession;
+  }, [startSession]);
+
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      mutedRef.current = next;
+      if (next) {
+        bargeInDetectorRef.current?.reset();
+        const sock = wsRef.current;
+        if (sock?.readyState === WebSocket.OPEN) {
+          try {
+            sock.send(JSON.stringify({ type: "audio_end" }));
+          } catch {
+            // Ignore close race on mute.
+          }
+        }
+      }
+      return next;
+    });
+  }, []);
 
   // Automatically start live voice UNMUTED once per open of an allowlisted workspace!
   useEffect(() => {
@@ -1412,6 +1823,12 @@ export function WorkspaceVoiceDrawer({
         return;
       }
 
+      // Immediately stop any active assistant audio when user submits a text turn.
+      if (speakingRef.current || activeSourcesRef.current.size > 0) {
+        stopPlaybackNodes();
+      }
+      awaitingBargeInClearRef.current = false;
+
       setEntries((prev) => [
         ...prev,
         {
@@ -1421,9 +1838,14 @@ export function WorkspaceVoiceDrawer({
         },
       ]);
       lipSyncDriverRef.current?.beginNextTurn();
+      if (latencyTrackerRef.current) {
+        syncTelemetry(
+          latencyTrackerRef.current.markUserTurnSubmitted(performance.now()),
+        );
+      }
       sock.send(JSON.stringify({ type: "text", text }));
     },
-    [applyConsentWithdrawal, startSession],
+    [applyConsentWithdrawal, startSession, stopPlaybackNodes, syncTelemetry],
   );
 
   const handleSendText = useCallback(
@@ -1541,6 +1963,7 @@ export function WorkspaceVoiceDrawer({
           <MayaLivingAvatar
             speaking={speaking}
             audioLevel={audioLevel}
+            turnState={phase === "live" ? turnState : "idle"}
             lipSyncDriver={lipSyncDriverRef.current}
             getAudioTime={getAudioTime}
             variant="mini"
@@ -1550,11 +1973,27 @@ export function WorkspaceVoiceDrawer({
             <span
               className={cn(
                 "size-2 rounded-full",
-                phase === "live" ? "bg-[#E27113]" : "bg-emerald-400",
+                phase === "live"
+                  ? turnState === "thinking"
+                    ? "animate-pulse bg-[#3897CC]"
+                    : turnState === "speaking"
+                      ? "bg-[#E27113]"
+                      : "bg-emerald-400"
+                  : "bg-emerald-400",
               )}
               aria-hidden="true"
             />
-            <span>{phase === "live" ? "Maya Live" : "Maya Online"}</span>
+            <span>
+              {phase === "live"
+                ? muted
+                  ? "Maya Muted"
+                  : turnState === "speaking"
+                    ? "Speaking"
+                    : turnState === "thinking"
+                      ? "Thinking"
+                      : "Listening"
+                : "Maya Online"}
+            </span>
           </div>
           <button
             type="button"
@@ -1573,7 +2012,7 @@ export function WorkspaceVoiceDrawer({
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => setMuted((prev) => !prev)}
+                onClick={toggleMute}
                 data-testid="workspace-voice-mute"
                 className="h-6 flex-1 border-[#2B373E] bg-[#1A2226] px-2 text-[11px] text-[#F4F1EC]"
               >
@@ -1650,6 +2089,57 @@ export function WorkspaceVoiceDrawer({
                     ? "Disconnected"
                     : "Always On"}
           </span>
+          {phase === "live" && (
+            <span
+              data-testid="workspace-voice-turn-state"
+              data-turn-state={muted ? "muted" : turnState}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                muted
+                  ? "bg-muted text-muted-foreground"
+                  : turnState === "speaking"
+                    ? "bg-[#E27113]/15 text-[#E27113]"
+                    : turnState === "thinking"
+                      ? "bg-[#3897CC]/15 text-[#155E86] dark:text-[#3897CC]"
+                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+              )}
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  muted
+                    ? "bg-muted-foreground"
+                    : turnState === "speaking"
+                      ? "bg-[#E27113]"
+                      : turnState === "thinking"
+                        ? "animate-pulse bg-[#3897CC]"
+                        : "bg-emerald-500",
+                )}
+                aria-hidden="true"
+              />
+              {muted
+                ? "Muted"
+                : turnState === "speaking"
+                  ? "Speaking"
+                  : turnState === "thinking"
+                    ? "Thinking"
+                    : "Listening"}
+            </span>
+          )}
+          {phase === "live" && lastTurnLatencyMs !== null && (
+            <span
+              data-testid="workspace-voice-latency"
+              data-barge-in-ms={
+                lastBargeInStopMs !== null
+                  ? String(lastBargeInStopMs)
+                  : undefined
+              }
+              title="Time to first audio"
+              className="text-muted-foreground bg-muted/60 rounded-full px-2 py-0.5 font-mono text-[10px]"
+            >
+              {lastTurnLatencyMs} ms
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -1659,7 +2149,7 @@ export function WorkspaceVoiceDrawer({
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => setMuted((prev) => !prev)}
+                onClick={toggleMute}
                 data-testid="workspace-voice-mute"
                 className="h-7 gap-1 px-2.5 text-xs"
               >
@@ -2200,7 +2690,7 @@ export function WorkspaceVoiceDrawer({
 
             {activeTab === "transcript" && (
               <>
-                {entries.length === 0 ? (
+                {entries.length === 0 && !liveUserPreview ? (
                   <p className="text-muted-foreground">
                     Maya is online and ready to introduce {resolvedName}. Click
                     &quot;Start live voice&quot; or pick a quick intro prompt
@@ -2208,26 +2698,39 @@ export function WorkspaceVoiceDrawer({
                     approval.
                   </p>
                 ) : (
-                  entries.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className={cn(
-                        "rounded-lg px-2.5 py-1.5",
-                        entry.speaker === "person"
-                          ? "text-foreground ml-4 bg-[#155E86]/12"
-                          : entry.speaker === "tool"
-                            ? "bg-muted text-muted-foreground font-mono text-[11px]"
-                            : "bg-muted/70 text-foreground mr-4",
-                      )}
-                    >
-                      {entry.speaker !== "tool" && (
-                        <span className="mr-1.5 font-semibold">
-                          {entry.speaker === "person" ? "You:" : "Maya:"}
+                  <>
+                    {entries.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className={cn(
+                          "rounded-lg px-2.5 py-1.5",
+                          entry.speaker === "person"
+                            ? "text-foreground ml-4 bg-[#155E86]/12"
+                            : entry.speaker === "tool"
+                              ? "bg-muted text-muted-foreground font-mono text-[11px]"
+                              : "bg-muted/70 text-foreground mr-4",
+                        )}
+                      >
+                        {entry.speaker !== "tool" && (
+                          <span className="mr-1.5 font-semibold">
+                            {entry.speaker === "person" ? "You:" : "Maya:"}
+                          </span>
+                        )}
+                        {entry.text}
+                      </div>
+                    ))}
+                    {liveUserPreview && (
+                      <div
+                        data-testid="workspace-voice-live-input"
+                        className="text-foreground/80 ml-4 rounded-lg border border-dashed border-[#3897CC]/40 bg-[#155E86]/8 px-2.5 py-1.5 italic"
+                      >
+                        <span className="mr-1.5 font-semibold not-italic">
+                          You:
                         </span>
-                      )}
-                      {entry.text}
-                    </div>
-                  ))
+                        {liveUserPreview}
+                      </div>
+                    )}
+                  </>
                 )}
               </>
             )}
