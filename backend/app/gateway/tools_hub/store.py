@@ -242,28 +242,50 @@ def _load_or_create_local_key(key_dir: Path) -> str:
             os.fsync(fd)
         finally:
             os.close(fd)
+
         try:
             os.link(str(tmp_file), str(key_file))
             return generated
         except FileExistsError:
             pass
+        except OSError:
+            # Filesystems that disallow hard links (EPERM/ENOTSUP/EXDEV): fall back cleanly
+            try:
+                fallback_fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fallback_fd, (generated + "\n").encode("utf-8"))
+                    os.fsync(fallback_fd)
+                finally:
+                    os.close(fallback_fd)
+                return generated
+            except FileExistsError:
+                pass
+
+        # Another worker created the key file concurrently; retry reading without clobbering non-empty keys.
+        for _ in range(5):
+            if key_file.exists():
+                content = key_file.read_text(encoding="utf-8").strip()
+                if content:
+                    return content
+            time.sleep(0.01)
+
+        # Recover cleanly if a stale 0-byte key file was left behind before a crash.
+        if not key_file.exists() or key_file.stat().st_size == 0:
+            os.replace(str(tmp_file), str(key_file))
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
+            return generated
     finally:
         try:
             tmp_file.unlink(missing_ok=True)
         except OSError:
             pass
 
-    # Another worker created the key file concurrently; never overwrite it.
-    for _ in range(5):
-        if key_file.exists():
-            content = key_file.read_text(encoding="utf-8").strip()
-            if content:
-                return content
-        time.sleep(0.01)
-
     raise ToolsError(
         "vault_key_unreadable",
-        "Local Tools Hub vault key file exists but is empty or unreadable",
+        "Local Tools Hub vault key file exists but is unreadable",
         status_code=500,
     )
 

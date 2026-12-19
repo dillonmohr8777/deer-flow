@@ -524,16 +524,17 @@ class LinkedInEngine:
                 raise ToolsError("linkedin_oauth_exchange_failed", "LinkedIn token response omitted access_token", 502)
             refresh_token = str(token_data.get("refresh_token") or "").strip() or None
             raw_expires = token_data.get("expires_in")
+            default_ttl_seconds = 5184000
             if raw_expires is None or isinstance(raw_expires, bool):
-                expires_in = 3600
+                expires_in = default_ttl_seconds
             else:
                 try:
                     parsed_exp = float(raw_expires)
-                    expires_in = int(parsed_exp) if math.isfinite(parsed_exp) else 3600
+                    expires_in = int(parsed_exp) if math.isfinite(parsed_exp) else default_ttl_seconds
                 except (TypeError, ValueError):
-                    expires_in = 3600
+                    expires_in = default_ttl_seconds
             if expires_in < 60:
-                expires_in = 3600
+                expires_in = default_ttl_seconds
             granted_scope = str(token_data.get("scope") or " ".join(cfg["scopes"]))
 
             self.store.set_secret(owner_scope, _NAMESPACE, "access_token", access_token)
@@ -1679,14 +1680,8 @@ class LinkedInEngine:
 
             current_active = int(intent_row["active"])
             is_late_suppressed_branch = already_suppressed and clean_outcome in {"sent", "accepted", "approved"}
-            if is_late_suppressed_branch:
-                will_activate = current_active == 0 and current_status not in {"replied", "opted_out"}
-            else:
-                new_active = 0 if clean_outcome in {"not_sent", "skipped"} else 1
-                will_activate = current_active == 0 and new_active == 1
-
-            # U5: enforce <= 1 active intent per (campaign_id, prospect_id, step_order) before reactivation
-            if will_activate:
+            sibling = None
+            if current_active == 0:
                 sibling = conn.execute(
                     """
                     SELECT id, status FROM linkedin_intents
@@ -1696,8 +1691,53 @@ class LinkedInEngine:
                     """,
                     (owner_scope, campaign_id, prospect_id, step_order, intent_id),
                 ).fetchone()
-                if sibling is not None:
-                    if clean_outcome == "sent" and str(sibling["status"]) in {"staged", "approved"}:
+
+            late_event_absorbed = False
+            if is_late_suppressed_branch:
+                # U5: late sent/accepted events NEVER clear suppression, overwrite terminal reply/opt-out,
+                # or raise 409 when an active sibling exists (keep active=0 on sibling conflict).
+                late_event_absorbed = True
+                if current_status not in {"replied", "opted_out"}:
+                    late_active = 0 if (current_active == 0 and sibling is not None) else 1
+                    conn.execute(
+                        """
+                        UPDATE linkedin_intents
+                        SET status = ?, active = ?, evidence = ?, updated_at = ?
+                        WHERE id = ? AND owner_scope = ?
+                        """,
+                        (
+                            clean_outcome,
+                            late_active,
+                            clean_evidence if clean_evidence else str(intent_row["evidence"]),
+                            now_iso,
+                            intent_id,
+                            owner_scope,
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE linkedin_prospects SET updated_at = ? WHERE id = ? AND owner_scope = ?",
+                    (now_iso, prospect_id, owner_scope),
+                )
+            else:
+                new_active = 0 if clean_outcome in {"not_sent", "skipped"} else 1
+
+                # U5: enforce <= 1 active intent per (campaign_id, prospect_id, step_order) before reactivation.
+                # Opt-out and reply MUST NEVER be blocked by 409.
+                if current_active == 0 and new_active == 1 and sibling is not None:
+                    sibling_status = str(sibling["status"])
+                    if clean_outcome in {"replied", "opted_out"}:
+                        if sibling_status in {"staged", "approved"}:
+                            conn.execute(
+                                """
+                                UPDATE linkedin_intents
+                                SET status = 'superseded', active = 0, updated_at = ?
+                                WHERE id = ? AND owner_scope = ?
+                                """,
+                                (now_iso, str(sibling["id"]), owner_scope),
+                            )
+                        else:
+                            new_active = 0
+                    elif clean_outcome == "sent" and sibling_status in {"staged", "approved"}:
                         conn.execute(
                             """
                             UPDATE linkedin_intents
@@ -1713,30 +1753,6 @@ class LinkedInEngine:
                             409,
                         )
 
-            late_event_absorbed = False
-            if is_late_suppressed_branch:
-                # U5: late sent/accepted events NEVER clear suppression or overwrite terminal reply/opt-out
-                late_event_absorbed = True
-                if current_status not in {"replied", "opted_out"}:
-                    conn.execute(
-                        """
-                        UPDATE linkedin_intents
-                        SET status = ?, active = 1, evidence = ?, updated_at = ?
-                        WHERE id = ? AND owner_scope = ?
-                        """,
-                        (
-                            clean_outcome,
-                            clean_evidence if clean_evidence else str(intent_row["evidence"]),
-                            now_iso,
-                            intent_id,
-                            owner_scope,
-                        ),
-                    )
-                conn.execute(
-                    "UPDATE linkedin_prospects SET updated_at = ? WHERE id = ? AND owner_scope = ?",
-                    (now_iso, prospect_id, owner_scope),
-                )
-            else:
                 merged_evidence = clean_evidence if clean_evidence else str(intent_row["evidence"])
                 conn.execute(
                     """

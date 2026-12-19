@@ -784,7 +784,7 @@ def test_p1_reactivation_guard_supersedes_staged_sibling_on_sent_and_409s_on_con
         owner,
         {
             "name": "Reactivation Guard",
-            "daily_cap": 10,
+            "daily_cap": 20,
             "steps": [{"step_order": 1, "action_type": "connection_request", "delay_days": 0, "template": "Hi {first_name}"}],
         },
     )
@@ -795,18 +795,21 @@ def test_p1_reactivation_guard_supersedes_staged_sibling_on_sent_and_409s_on_con
             {"first_name": "Alice", "linkedin_url": "https://www.linkedin.com/in/alice-react"},
             {"first_name": "Bob", "linkedin_url": "https://www.linkedin.com/in/bob-react"},
             {"first_name": "Cara", "linkedin_url": "https://www.linkedin.com/in/cara-react"},
+            {"first_name": "Devon", "linkedin_url": "https://www.linkedin.com/in/devon-react"},
+            {"first_name": "Elena", "linkedin_url": "https://www.linkedin.com/in/elena-react"},
+            {"first_name": "Frank", "linkedin_url": "https://www.linkedin.com/in/frank-react"},
         ],
     )
     s1 = engine.stage_campaign(owner, cmp["id"], step_order=1)
     by_name_1 = {i["prospect_first_name"]: i for i in s1["intents"]}
 
-    # Mark all 3 initial intents as not_sent (active=0) and stage fresh retries (active=1)
-    for name in ("Alice", "Bob", "Cara"):
+    # Mark all 6 initial intents as not_sent (active=0) and stage fresh retries (active=1)
+    for name in ("Alice", "Bob", "Cara", "Devon", "Elena", "Frank"):
         r_ns = engine.record_outcome(owner, by_name_1[name]["id"], "not_sent")
         assert r_ns["active"] is False
 
     s2 = engine.stage_campaign(owner, cmp["id"], step_order=1)
-    assert s2["staged"] == 3
+    assert s2["staged"] == 6
     by_name_2 = {i["prospect_first_name"]: i for i in s2["intents"]}
 
     # Case 1: Late `sent` on inactive Alice intent supersedes staged sibling B without IntegrityError
@@ -818,25 +821,56 @@ def test_p1_reactivation_guard_supersedes_staged_sibling_on_sent_and_409s_on_con
     assert alice_intents[by_name_2["Alice"]["id"]]["active"] is False
     assert sum(1 for i in alice_intents.values() if i["active"]) == 1
 
-    # Case 2: Reactivating inactive Bob intent with `approved` while staged sibling exists -> 409 active_intent_exists
+    # Case 2: Non-suppression conflict -> 409 active_intent_exists
     with pytest.raises(ToolsError) as bob_err:
         engine.record_outcome(owner, by_name_1["Bob"]["id"], "approved")
     assert bob_err.value.code == "active_intent_exists"
     assert bob_err.value.status_code == 409
 
-    # And if Bob's sibling is already `sent`, even `sent` on inactive intent A -> 409 active_intent_exists
     engine.record_outcome(owner, by_name_2["Bob"]["id"], "sent")
     with pytest.raises(ToolsError) as bob_sent_err:
         engine.record_outcome(owner, by_name_1["Bob"]["id"], "sent")
     assert bob_sent_err.value.code == "active_intent_exists"
     assert bob_sent_err.value.status_code == 409
 
-    # Case 3: Late-event suppressed branch (Cara opted out on sibling B, late `sent` arrives on inactive A) -> 409 (never 500)
+    # Case 3: Late `sent` on inactive Cara intent while suppressed + active sibling -> absorbed cleanly (200, active=0)
     engine.record_outcome(owner, by_name_2["Cara"]["id"], "opted_out")
-    with pytest.raises(ToolsError) as cara_err:
-        engine.record_outcome(owner, by_name_1["Cara"]["id"], "sent")
-    assert cara_err.value.code == "active_intent_exists"
-    assert cara_err.value.status_code == 409
+    cara_late = engine.record_outcome(owner, by_name_1["Cara"]["id"], "sent", evidence="late webhook")
+    assert cara_late["late_event_absorbed"] is True
+    assert cara_late["active"] is False
+    assert cara_late["prospect"]["suppressed"] is True
+    assert cara_late["prospect"]["status"] == "opted_out"
+    cara_intents = [i for i in engine.list_intents(owner, campaign_id=cmp["id"]) if i["prospect_first_name"] == "Cara"]
+    assert sum(1 for i in cara_intents if i["active"]) == 1
+
+    # Case 4: `opted_out` on inactive Devon intent with active `staged` sibling -> supersedes sibling, suppresses prospect
+    devon_opt = engine.record_outcome(owner, by_name_1["Devon"]["id"], "opted_out", evidence="stop")
+    assert devon_opt["status"] == "opted_out"
+    assert devon_opt["active"] is True
+    assert devon_opt["prospect"]["suppressed"] is True
+    devon_intents = {i["id"]: i for i in engine.list_intents(owner, campaign_id=cmp["id"]) if i["prospect_first_name"] == "Devon"}
+    assert devon_intents[by_name_2["Devon"]["id"]]["status"] == "superseded"
+    assert sum(1 for i in devon_intents.values() if i["active"]) == 1
+
+    # Case 5: `opted_out` on inactive Elena intent with active `sent` sibling -> succeeds (200, active=0), suppresses prospect
+    engine.record_outcome(owner, by_name_2["Elena"]["id"], "sent")
+    elena_opt = engine.record_outcome(owner, by_name_1["Elena"]["id"], "opted_out", evidence="unsubscribe")
+    assert elena_opt["status"] == "opted_out"
+    assert elena_opt["active"] is False
+    assert elena_opt["prospect"]["suppressed"] is True
+    assert elena_opt["prospect"]["status"] == "opted_out"
+    elena_intents = [i for i in engine.list_intents(owner, campaign_id=cmp["id"]) if i["prospect_first_name"] == "Elena"]
+    assert sum(1 for i in elena_intents if i["active"]) == 1
+
+    # Case 6: `replied` on inactive Frank intent with active `sent` sibling -> succeeds (200, active=0), suppresses prospect
+    engine.record_outcome(owner, by_name_2["Frank"]["id"], "sent")
+    frank_rep = engine.record_outcome(owner, by_name_1["Frank"]["id"], "replied", evidence="Let's talk")
+    assert frank_rep["status"] == "replied"
+    assert frank_rep["active"] is False
+    assert frank_rep["prospect"]["suppressed"] is True
+    assert frank_rep["prospect"]["status"] == "replied"
+    frank_intents = [i for i in engine.list_intents(owner, campaign_id=cmp["id"]) if i["prospect_first_name"] == "Frank"]
+    assert sum(1 for i in frank_intents if i["active"]) == 1
 
 
 def test_p2_opted_out_never_downgraded_to_replied_and_suppresses_cross_campaign(tmp_path: Path):
@@ -930,18 +964,19 @@ def test_p2_opted_out_never_downgraded_to_replied_and_suppresses_cross_campaign(
 @pytest.mark.asyncio
 async def test_p2_masked_secret_roundtrip_and_malformed_expires_in_safe(tmp_path: Path):
     store = _make_store(tmp_path)
+    expires_values = iter([5184000, "bad"])
 
-    def bad_expires_handler(request: httpx.Request) -> httpx.Response:
+    def expires_handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == "https://www.linkedin.com/oauth/v2/accessToken":
             return httpx.Response(
                 200,
-                json={"access_token": "-".join(["demo", "safe", "val"]), "expires_in": "not-an-int"},
+                json={"access_token": "-".join(["demo", "safe", "val"]), "expires_in": next(expires_values)},
             )
         if str(request.url) == "https://api.linkedin.com/v2/userinfo":
             return httpx.Response(200, json={"sub": "sub1", "name": "Test User"})
         return httpx.Response(404)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_expires_handler)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(expires_handler)) as client:
         engine = LinkedInEngine(store, http_client=client)
         owner = compute_owner_scope("u-mask", "org-mask", "u-mask")
         demo_secret = "-".join(["demo", "val", "9876"])
@@ -951,10 +986,49 @@ async def test_p2_masked_secret_roundtrip_and_malformed_expires_in_safe(tmp_path
         engine.update_config(owner, {"client_secret": "••••9876", "seats_replaced": 2}, "https://example.test")
         assert store.get_secret(owner, "linkedin", "client_secret") == demo_secret
 
-        started = engine.start_oauth(owner, "https://example.test")
-        cb = await engine.handle_callback(owner, code="ok", state=started["state"])
-        assert cb["connected"] is True
-        assert cb["token_expires_at"]
+        # 1. Numeric expires_in=5184000 (60 days)
+        before_num = datetime.now(UTC)
+        started_num = engine.start_oauth(owner, "https://example.test")
+        cb_num = await engine.handle_callback(owner, code="ok-1", state=started_num["state"])
+        assert cb_num["connected"] is True
+        exp_num = datetime.fromisoformat(cb_num["token_expires_at"].replace("Z", "+00:00"))
+        assert timedelta(days=59) <= (exp_num - before_num) <= timedelta(days=61)
+
+        # 2. Malformed expires_in="bad" defaults cleanly to 60 days (5184000s)
+        before_bad = datetime.now(UTC)
+        started_bad = engine.start_oauth(owner, "https://example.test")
+        cb_bad = await engine.handle_callback(owner, code="ok-2", state=started_bad["state"])
+        assert cb_bad["connected"] is True
+        exp_bad = datetime.fromisoformat(cb_bad["token_expires_at"].replace("Z", "+00:00"))
+        assert timedelta(days=59) <= (exp_bad - before_bad) <= timedelta(days=61)
+
+
+def test_p2_local_key_recovers_zero_byte_file_and_handles_os_link_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.gateway.tools_hub.store import _KEY_FILENAME, _load_or_create_local_key
+
+    # Pre-existing 0-byte key file recovers atomically instead of permanent error
+    dir_empty = tmp_path / "zero_byte"
+    dir_empty.mkdir()
+    empty_file = dir_empty / _KEY_FILENAME
+    empty_file.write_text("", encoding="utf-8")
+    recovered = _load_or_create_local_key(dir_empty)
+    assert len(recovered) >= 32
+    assert empty_file.read_text(encoding="utf-8").strip() == recovered
+
+    # Non-hardlink filesystem (os.link raises OSError) falls back cleanly
+    dir_nolink = tmp_path / "nolink"
+    dir_nolink.mkdir()
+
+    def _fail_link(_src: str, _dst: str) -> None:
+        raise OSError("Operation not supported")
+
+    monkeypatch.setattr(os, "link", _fail_link)
+    created = _load_or_create_local_key(dir_nolink)
+    assert len(created) >= 32
+    assert (dir_nolink / _KEY_FILENAME).read_text(encoding="utf-8").strip() == created
 
 
 def test_p2_rfp_html_export_sets_sandbox_csp_and_nosniff_headers(tools_test_app):
