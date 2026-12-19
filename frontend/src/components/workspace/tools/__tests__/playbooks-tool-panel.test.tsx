@@ -236,17 +236,17 @@ describe("PlaybooksToolPanel", () => {
     });
     expect(onNotify).toHaveBeenCalled();
 
-    // Strict finite numeric validation blocks non-numeric Fast Quote submission (never silently coerces to 0)
+    // Strict finite decimal validation blocks non-decimal (hex/exponent) and non-numeric Fast Quote input
     fireEvent.change(screen.getByLabelText(/^Prospect Name \*$/), {
       target: { value: "Bad Quote Co" },
     });
     fireEvent.change(screen.getByLabelText(/Monthly \(\$\)/), {
-      target: { value: "abc" },
+      target: { value: "0x10" },
     });
     fireEvent.click(
       screen.getByRole("button", { name: /Draft Locked Fast Quote/ }),
     );
-    expect(screen.getByText(/Monthly \(\$\) must be a finite number/i)).toBeTruthy();
+    expect(screen.getByText(/Monthly \(\$\) must be a plain decimal number/i)).toBeTruthy();
     expect(apiMocks.createFastQuote).not.toHaveBeenCalled();
 
     // Switch to Showrunner tab, verify sandbox lock button is enabled after state loads, and open cached replay
@@ -265,20 +265,40 @@ describe("PlaybooksToolPanel", () => {
     expect(onOpenTab).toHaveBeenCalledWith("rfp");
   });
 
-  it("keeps Sandbox Isolation Lock disabled until state loads (never fails open)", async () => {
+  it("keeps Sandbox Isolation Lock disabled on load or error and updates cache immediately on toggle", async () => {
     navMocks.search = "role=showrunner";
-    apiMocks.getPlaybooksState.mockReturnValue(
-      new Promise(() => {
-        // Intentionally pending to assert disabled state during load.
-      }),
-    );
+    apiMocks.getPlaybooksState.mockRejectedValueOnce(new Error("Gateway down"));
     renderPanel();
 
+    await waitFor(() => {
+      expect(screen.getByText(/Could not load Playbook Studio state/i)).toBeTruthy();
+    });
     const lockBtn = screen.getByRole<HTMLButtonElement>("button", {
       name: "Sandbox Isolation Lock",
     });
     expect(lockBtn.disabled).toBe(true);
     expect(screen.getByText("LOADING")).toBeTruthy();
+    cleanup();
+
+    // Toggling updates cache immediately so badge reflects UNLOCKED right away
+    apiMocks.getPlaybooksState.mockResolvedValue({
+      ...SAMPLE_STATE,
+      showrunner: { ...SAMPLE_STATE.showrunner, sandbox_isolation_locked: true },
+    });
+    apiMocks.setSandboxIsolation.mockResolvedValue({
+      ...SAMPLE_STATE.showrunner,
+      sandbox_isolation_locked: false,
+    });
+    renderPanel();
+    await waitFor(() => {
+      expect(screen.getByText("LOCKED")).toBeTruthy();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sandbox Isolation Lock" }),
+    );
+    await waitFor(() => {
+      expect(apiMocks.setSandboxIsolation).toHaveBeenCalledWith(false);
+    });
   });
 
   it("persists Ship Gate human sign-off server-side and refuses clearing BLOCKED reports", async () => {
@@ -357,7 +377,7 @@ describe("PlaybooksToolPanel", () => {
       expect(screen.getByText(/1 Human Check-Offs Remaining/)).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByLabelText("Reviewed"));
+    fireEvent.click(screen.getByLabelText(/Reviewed: 5\. Outcome & ROI Framing/));
     const saveBtn = screen.getByRole("button", { name: "Save Human Sign-Off" });
     fireEvent.click(saveBtn);
 

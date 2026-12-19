@@ -129,13 +129,14 @@ export interface UpworkMetrics {
 }
 
 export interface PlaybooksMetrics {
+  status?: string;
   total_runs: number;
   whale_briefs_count: number;
   grill_sessions_count: number;
   quotes_count: number;
   showrunner_preflights_count: number;
-  showrunner_pass_rate_pct: number;
-  sandbox_isolation_locked: boolean;
+  showrunner_pass_rate_pct: number | null;
+  sandbox_isolation_locked: boolean | null;
   ops_accounts_count: number;
   ops_red_count: number;
   ops_yellow_count: number;

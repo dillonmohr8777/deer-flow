@@ -82,6 +82,7 @@ import type {
   LinkedInRenderPreviewPayload,
   OpsAccountPayload,
   PartnerPulsePayload,
+  PlaybooksStudioState,
   RfpCreatePayload,
   RfpDraftSectionPayload,
   RfpPushGhlPayload,
@@ -855,7 +856,21 @@ export function useSetSandboxIsolation() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (locked: boolean) => setSandboxIsolation(locked),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      qc.setQueryData<PlaybooksStudioState>(
+        toolsQueryKeys.playbooksState(),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                showrunner: updated,
+                metrics: {
+                  ...prev.metrics,
+                  sandbox_isolation_locked: updated.sandbox_isolation_locked,
+                },
+              }
+            : prev,
+      );
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
     },

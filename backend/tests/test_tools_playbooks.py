@@ -99,16 +99,16 @@ def test_fast_quote_enforces_price_floors_bounds_and_ama_gates(engine: Playbooks
         {
             "prospect_name": "Demo Service Co",
             "tier_id": "growth_ai_ops",
-            "monthly_usd": 1500,
-            "setup_usd": 2500,
+            "monthly_usd": 2000,
+            "setup_usd": 3000,
             "term_months": 6,
             "core_trigger": "20 missed after-hours calls/week",
         },
     )
     assert on_sheet["approval_status"] == "ON_SHEET_READY"
-    assert on_sheet["unit_monthly_usd"] == 1500.0
-    assert on_sheet["total_monthly_usd"] == 1500.0
-    assert on_sheet["total_contract_value_usd"] == 11500.0
+    assert on_sheet["unit_monthly_usd"] == 2000.0
+    assert on_sheet["total_monthly_usd"] == 2000.0
+    assert on_sheet["total_contract_value_usd"] == 15000.0
     assert on_sheet["ama_liability_gate_required"] is True
     assert on_sheet["never_hold_client_money"] is True
 
@@ -274,6 +274,23 @@ def test_account_pulse_ship_gate_firewall_signoff_and_partner_pulse(
         engine.record_ship_gate_signoff("owner-ops", blocked["id"], ["outcome_roi"])
     assert blk_exc.value.status_code == 422
 
+    # Checkmark ✓ must NOT be flagged as emoji
+    check_clean = engine.run_ship_gate(
+        "owner-ops",
+        {
+            "target_client": "Alpha Heating",
+            "deliverable_title": "Checkmark Clean",
+            "draft_text": "Alpha Heating generated 42 leads ✓ and 11 booked calls at $38 CPA.",
+            "cc_list": "ops@example.com",
+        },
+    )
+    assert check_clean["verdict"] == "PASS"
+
+    # Oversized signoff payload rejected with 422
+    with pytest.raises(ToolsError) as big_so_exc:
+        engine.record_ship_gate_signoff("owner-ops", blocked["id"], [f"row_{i}" for i in range(60)])
+    assert big_so_exc.value.status_code == 422
+
     # Clean draft for Alpha Heating must NOT false-fail on roster prefix "Alpha"
     clean = engine.run_ship_gate(
         "owner-ops",
@@ -329,7 +346,7 @@ def test_strict_owner_scope_isolation_and_staff_boundary_via_http_router(
     app.include_router(tools_router.router)
     client = TestClient(app)
 
-    res = client.post("/api/tools/playbooks/whale-brief", json={"target_name": "Owner A Prospect", "track_id": "bluwave_pe"})
+    res = client.post("/api/tools/playbooks/whale-brief", json={"target_name": "Owner A Prospect", "track_id": "pe_portfolio_rollup"})
     assert res.status_code == 200
     assert res.headers.get("cache-control") == "private, no-store"
     brief_id = res.json()["id"]
@@ -346,22 +363,62 @@ def test_strict_owner_scope_isolation_and_staff_boundary_via_http_router(
     del_b = client.delete(f"/api/tools/playbooks/whale-brief/{brief_id}")
     assert del_b.status_code == 404
 
-    # External `client` role gets 403 staff_only on all Playbook Studio endpoints and no playbooks in overview
-    active_owner["scope"] = "client-user-1"
-    active_owner["role"] = "client"
-    client_state = client.get("/api/tools/playbooks/state")
-    assert client_state.status_code == 403
-    assert client_state.json()["detail"]["code"] == "staff_only"
-    client_overview = client.get("/api/tools/overview")
-    assert client_overview.status_code == 200
-    assert "playbooks" not in client_overview.json()
+    # Default-deny: client, empty, None, and unknown roles all get 403 staff_only and no playbooks in overview
+    for non_staff_role in ("client", "", None, "guest"):
+        active_owner["scope"] = f"non-staff-{non_staff_role}"
+        active_owner["role"] = non_staff_role
+        denied_state = client.get("/api/tools/playbooks/state")
+        assert denied_state.status_code == 403
+        assert denied_state.json()["detail"]["code"] == "staff_only"
+        denied_overview = client.get("/api/tools/overview")
+        assert denied_overview.status_code == 200
+        assert "playbooks" not in denied_overview.json()
 
-    # Staff overview includes playbooks metrics
-    active_owner["scope"] = "user-a"
-    active_owner["role"] = "admin"
-    overview = client.get("/api/tools/overview")
-    assert overview.status_code == 200
-    assert overview.json()["playbooks"]["whale_briefs_count"] == 1
+    # Staff roles (admin, exec, user) all succeed
+    for staff_role in ("admin", "exec", "user"):
+        active_owner["scope"] = "user-a"
+        active_owner["role"] = staff_role
+        overview = client.get("/api/tools/overview")
+        assert overview.status_code == 200
+        assert overview.json()["playbooks"]["whale_briefs_count"] == 1
+
+    # Overview fallback on engine error must fail closed (sandbox_isolation_locked=None, status=unavailable)
+    def broken_engine():
+        raise RuntimeError("simulated db failure")
+
+    monkeypatch.setattr(tools_router, "get_playbooks_engine", broken_engine)
+    fallback_overview = client.get("/api/tools/overview")
+    assert fallback_overview.status_code == 200
+    pb_fallback = fallback_overview.json()["playbooks"]
+    assert pb_fallback["status"] == "unavailable"
+    assert pb_fallback["sandbox_isolation_locked"] is None
+    assert pb_fallback["showrunner_pass_rate_pct"] is None
+
+
+def test_private_config_overlay_overrides_public_defaults(
+    engine: PlaybooksEngine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "playbooks-private.json"
+    cfg.write_text(
+        (
+            '{"sprint_floor_usd": 4000, "quote_tiers": {"growth_ai_ops": '
+            '{"label": "Custom Private Tier", "min_monthly_usd": 3333, '
+            '"default_monthly_usd": 3333, "min_setup_usd": 1000, '
+            '"default_setup_usd": 1000, "min_seats": 1, "deliverables": ["Custom"]}}}'
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TOOLS_PLAYBOOKS_CONFIG_PATH", str(cfg))
+    state = engine.get_state("owner-private")
+    tier_map = {t["id"]: t for t in state["quote_tiers"]}
+    assert tier_map["growth_ai_ops"]["label"] == "Custom Private Tier"
+    assert tier_map["growth_ai_ops"]["min_monthly_usd"] == 3333
+    sow = engine.create_teardown_sow(
+        "owner-private",
+        {"prospect_name": "Overlay Co", "workflow_summary": "Simple intake", "sprint_fee_usd": 3000},
+    )
+    assert sow["requires_engineering_signoff"] is True
+    assert any(f["trigger"] == "sprint_floor" for f in sow["scope_flags"])
 
 
 def test_new_public_skills_exist_and_parse_as_slash_commands() -> None:

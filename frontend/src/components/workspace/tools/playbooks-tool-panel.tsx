@@ -107,6 +107,8 @@ type StrictNumberResult =
   | { ok: true; value: number | null }
   | { ok: false; error: string };
 
+const STRICT_DECIMAL_RE = /^-?\d+(?:\.\d+)?$/;
+
 function parseStrictNumber(
   raw: string,
   opts: {
@@ -123,6 +125,12 @@ function parseStrictNumber(
       return { ok: false, error: `${opts.label} is required.` };
     }
     return { ok: true, value: null };
+  }
+  if (!STRICT_DECIMAL_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${opts.label} must be a plain decimal number.`,
+    };
   }
   const num = Number(trimmed);
   if (!Number.isFinite(num)) {
@@ -236,8 +244,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const [fqTier, setFqTier] = useState("growth_ai_ops");
   const [fqSeats, setFqSeats] = useState("1");
   const [fqTerm, setFqTerm] = useState("6");
-  const [fqMonthly, setFqMonthly] = useState("1500");
-  const [fqSetup, setFqSetup] = useState("2500");
+  const [fqMonthly, setFqMonthly] = useState("2000");
+  const [fqSetup, setFqSetup] = useState("3000");
   const [fqTrigger, setFqTrigger] = useState("");
   const [fqCustomScope, setFqCustomScope] = useState("");
   const [fqError, setFqError] = useState<string | null>(null);
@@ -331,13 +339,15 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const displayedPartnerPulse =
     activePartnerPulse ?? state?.partner_pulses?.[0] ?? null;
 
-  // Never fail open while state is loading or errored.
-  const sandboxLocked: boolean | null = state?.showrunner
-    ? state.showrunner.sandbox_isolation_locked
-    : null;
+  // Never fail open while state is loading, refetching, or errored.
+  const sandboxLocked: boolean | null =
+    stateQuery.error || !state?.showrunner
+      ? null
+      : state.showrunner.sandbox_isolation_locked;
   const sandboxBusy =
     sandboxLocked === null ||
     stateQuery.isLoading ||
+    stateQuery.isFetching ||
     Boolean(stateQuery.error) ||
     setSandboxLock.isPending ||
     runPreflight.isPending;
@@ -844,7 +854,9 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                 type="button"
                 role="tab"
                 aria-selected={selected}
-                aria-controls={`${tabBaseId}-role-panel-${tab.id}`}
+                aria-controls={
+                  selected ? `${tabBaseId}-role-panel-${tab.id}` : undefined
+                }
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setRoleTab(tab.id)}
                 onKeyDown={(e) => handleRoleKeyDown(e, idx)}
@@ -1799,7 +1811,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   3. Teardown-to-SOW (Bounded Paid POC Scoper)
                 </h3>
                 <p className="text-muted-foreground mt-1 text-xs">
-                  Stop giving away unbounded free custom builds. Auto-flags ERP, HIPAA/PHI, custom auth, and sub-$2,500 scope traps.
+                  Stop giving away unbounded free custom builds. Auto-flags ERP, HIPAA/PHI, custom auth, and below-floor sprint scope traps.
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -1860,7 +1872,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   htmlFor={`${tabBaseId}-td-fee`}
                   className="text-foreground block text-xs font-medium"
                 >
-                  2-Week Readiness Sprint Fee ($2,500 floor)
+                  2-Week Readiness Sprint Fee ($)
                 </label>
                 <input
                   id={`${tabBaseId}-td-fee`}
@@ -2421,9 +2433,13 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                         <CheckCircle2 className="size-3" aria-hidden="true" />
                         Cleared (Signed Off)
                       </Badge>
-                    ) : pendingHumanTicks === 0 ? (
+                    ) : pendingHumanTicks === 0 && requiredTickRows.length > 0 ? (
                       <Badge variant="secondary" className="gap-1">
                         Ready to Save Sign-Off
+                      </Badge>
+                    ) : pendingHumanTicks === 0 ? (
+                      <Badge variant="secondary" className="gap-1">
+                        Review Findings and Re-Run
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="gap-1">
@@ -2525,6 +2541,9 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                                       className="text-foreground cursor-pointer"
                                     >
                                       Reviewed
+                                      <span className="sr-only">
+                                        {`: ${row.gate}`}
+                                      </span>
                                     </label>
                                   </div>
                                 )

@@ -15,15 +15,20 @@ from __future__ import annotations
 
 import html
 import ipaddress
+import json
+import logging
 import math
 import os
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from app.gateway.tools_hub.store import ToolsError, ToolsHubStore, utc_now_iso
+
+logger = logging.getLogger(__name__)
 
 _NS = "playbooks"
 _MAX_TEXT_LEN = 40_000
@@ -31,15 +36,18 @@ _MAX_SHORT_LEN = 400
 _MAX_LIST_ITEMS = 50
 _MAX_OPS_ACCOUNTS = 200
 _MAX_OTHER_CLIENTS = 200
+_MAX_SIGNOFF_ROWS = 50
 _MAX_USD = 10_000_000.0
 _MAX_HOURS = 8_760.0
 _MAX_COUNT = 10_000
 _MAX_RENEWAL_DAYS = 3_650
+_DEFAULT_SPRINT_FLOOR_USD = 2000.0
 
 # Bounded linear-time Ship Gate detectors
 _EM_DASH_CHAR = "\u2014"
 _EN_DASH_CHAR = "\u2013"
-_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+# Exclude Dingbats checkmarks (U+2713/U+2714) while flagging pictographic emoji ranges.
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u26FF]")
 _DISCLAIMER_PHRASES = (
     "illustrative",
     "concept only",
@@ -103,40 +111,55 @@ _SCOPE_CREEP_TRIGGERS: tuple[tuple[str, str, str], ...] = (
     ("holding funds", "Holding or moving client funds", "HARD BLOCK: AMA never holds client funds"),
 )
 
+# Generic template defaults for public source. Private deployments supply live
+# agency pricing floors, custom channels, sprint floors, and banned-brand tokens
+# via untracked server config (`TOOLS_PLAYBOOKS_CONFIG_PATH` or `TOOLS_PLAYBOOKS_CONFIG_JSON`).
 WHALE_TRACKS: dict[str, dict[str, Any]] = {
     "doj_wcag_2027": {
         "id": "doj_wcag_2027",
         "label": "DOJ ADA Title II WCAG 2.1 AA Compliance",
-        "clock": "28 CFR 35.200 (as extended April 20, 2026): April 26, 2027 for >=50,000 pop; April 26, 2028 for <50,000 and special districts",
-        "acv_range": "$25,000 - $150,000",
-        "proof_angle": "Live automated axe-core + Lighthouse accessibility audit proving real WCAG 2.1 AA failures (and overlay-widget liability) plus GEO AI-search visibility gaps.",
+        "clock": "28 CFR 35.200 (April 2026 DOJ Interim Final Rule): April 26, 2027 for >=50,000 pop; April 26, 2028 for <50,000 and special districts",
+        "acv_range": "Configurable public-sector scope",
+        "proof_angle": "Live automated axe-core + Lighthouse accessibility audit identifying real WCAG 2.1 AA failures plus GEO AI-search visibility gaps.",
         "research_tracks": [
             "Run headless axe-core + Lighthouse scan across top 5 public entry pages and PDF forms",
-            "Check municipal/DMO/WIOA board agendas (Legistar / BoardDocs) for FY27 web or accessibility line items",
-            "Verify procurement vehicle (PA COSTARS / cooperative piggyback / threshold below formal RFP)",
+            "Check municipal/DMO/WIOA board agendas (Legistar / BoardDocs) for web or accessibility line items",
+            "Verify procurement vehicle (cooperative purchasing / piggyback / threshold below formal RFP)",
             "Identify IT Director, Communications Director, and ADA Coordinator decision makers",
         ],
         "talk_tracks": [
             (
                 "Opener: Ahead of the DOJ ADA Title II WCAG 2.1 AA compliance deadline "
-                "(April 26, 2027 for >=50k entities; April 26, 2028 for <50k), we ran a read-only scan "
-                "on your public site and flagged concrete failures that overlay widgets will not legally shield."
+                "(April 26, 2027 for >=50k entities; April 26, 2028 for <50k under the April 2026 DOJ Interim Final Rule), "
+                "we ran a read-only scan on your public site and flagged concrete failures that overlay widgets do not resolve."
             ),
             "Proof Anchor: Instead of a 6-month discovery report, we deliver a prioritized remediation sprint plus AI resident-intake tools that improve accessibility and cut inbound staff tickets.",
             "Next Step: Can we walk through your 1-page exposure scorecard for 15 minutes this week and map what can ship before your statutory deadline?",
         ],
         "objections": [
-            {"objection": "We already installed an accessibility widget overlay.", "counter": "DOJ guidance and 2025-2026 ADA Title III/II enforcement explicitly show automated overlays do not satisfy WCAG 2.1 AA or stop repeat claims."},
-            {"objection": "Our procurement cycle takes too long.", "counter": "Check cooperative purchasing or small-purchase thresholds for a phased Phase-1 audit and critical-path remediation before April 26."},
+            {
+                "objection": "We already installed an accessibility widget overlay.",
+                "counter": (
+                    "WCAG 2.1 AA conformance requires fixing underlying DOM semantics, keyboard navigation, "
+                    "contrast, and PDF tagging rather than relying on client-side overlay scripts."
+                ),
+            },
+            {
+                "objection": "Our procurement cycle takes too long.",
+                "counter": (
+                    "Check cooperative purchasing or small-purchase thresholds for a phased Phase-1 audit "
+                    "and critical-path remediation ahead of your April 26 statutory deadline (2027 for >=50k; 2028 for <50k)."
+                ),
+            },
             {"objection": "We have an internal web team.", "counter": "We hand your team a line-by-line verified fix backlog and handle template/PDF remediation in parallel so your staff does not stall."},
         ],
     },
-    "bluwave_pe": {
-        "id": "bluwave_pe",
-        "label": "BluWave / PE Roll-Up Portfolio (1 Close = 10-500 Locations)",
-        "clock": "Active Q1 2027 PE operating-partner value-creation budgets across multi-location trades, dental DSOs, and med-spas",
-        "acv_range": "$60,000 - $300,000+/yr portfolio",
-        "proof_angle": "Audit 5 portfolio locations for missed-call bleed, broken conversion tracking, and zero AI search visibility, then pitch a single standardized pilot rolling out across all units.",
+    "pe_portfolio_rollup": {
+        "id": "pe_portfolio_rollup",
+        "label": "PE Portfolio Roll-Up (Multi-Location)",
+        "clock": "Active PE operating-partner value-creation budgets across multi-location home services, dental DSOs, and med-spas",
+        "acv_range": "Configurable portfolio scope",
+        "proof_angle": "Audit 5 portfolio locations for missed-call bleed, broken conversion tracking, and low AI search visibility, then pitch a standardized pilot rolling out across units.",
         "research_tracks": [
             "Map parent PE firm, operating partner, and total portfolio location count",
             "Audit 5 sample locations for after-hours lead response, GBP hygiene, and ad landing page speed",
@@ -145,11 +168,11 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
         ],
         "talk_tracks": [
             "Opener: We audited 5 locations in your portfolio and found measurable lead leakage between paid clicks, after-hours calls, and AI search recommendations.",
-            "Proof Anchor: One standardized AI intake and growth blueprint deploys across every location without custom per-branch engineering, lifting portfolio EBITDA fast.",
+            "Proof Anchor: One standardized AI intake and growth blueprint deploys across every location without custom per-branch engineering.",
             "Next Step: Let us pilot on 3 underperforming locations for 30 days with hard booked-lead attribution before expanding portfolio-wide.",
         ],
         "objections": [
-            {"objection": "Each location runs different local tools.", "counter": "We lock one repeatable connector pattern per vertical stack (ServiceTitan, Boulevard, GHL) and run a bounded 2-week ingestion check first."},
+            {"objection": "Each location runs different local tools.", "counter": "We lock one repeatable connector pattern per vertical stack and run a bounded 2-week ingestion check first."},
             {"objection": "Our agency already manages ads.", "counter": "We do not ask to rip out working ads on day one; we plug the after-hours missed-call and AI-search gap first so existing ad spend converts higher."},
             {"objection": "We need predictable unit economics.", "counter": "Flat per-location seat pricing with hard daily token caps and zero surprise usage bills."},
         ],
@@ -157,8 +180,8 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
     "legistar_wioa_dmo": {
         "id": "legistar_wioa_dmo",
         "label": "Legistar Pre-RFP / WIOA Boards / DMOs",
-        "clock": "Intercept budget authorizations 3 to 9 months before formal RFP publication across ~560 WIOA boards and 700+ DMOs",
-        "acv_range": "$50,000 - $250,000/yr",
+        "clock": "Intercept budget authorizations 3 to 9 months before formal RFP publication across regional workforce boards and DMOs",
+        "acv_range": "Configurable multi-year scope",
         "proof_angle": "Pair pre-RFP agenda intelligence with bilingual AI resident/career/visitor navigation plus WCAG 2.1 AA readiness.",
         "research_tracks": [
             "Query Granicus Legistar / BoardDocs agendas for marketing, website, tourism, WIOA, WCAG, or AI approvals",
@@ -167,21 +190,21 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
             "Match verified agency references and compliance checklist items before the formal RFP drops",
         ],
         "talk_tracks": [
-            "Opener: We saw your board's upcoming digital modernization and outreach agenda item and put together a brief benchmark of what similar regional organizations are shipping for 2027.",
+            "Opener: We saw your board's upcoming digital modernization and outreach agenda item and put together a brief benchmark of what similar regional organizations are shipping.",
             "Proof Anchor: Bilingual AI navigation paired with compliant web/GEO foundations turns static sites into measurable visitor or job-seeker conversions.",
             "Next Step: Happy to share our 1-page technical scoping checklist so your team can sharpen requirements ahead of solicitation.",
         ],
         "objections": [
             {"objection": "We cannot discuss an open RFP.", "counter": "Confirm immediately if a quiet period applies; if open, route strictly through the official Q&A contact and never bypass procurement rules."},
             {"objection": "Budget is tight this fiscal year.", "counter": "Start with a modular Phase-1 audit and prioritized quick wins aligned to grant or occupancy-tax reporting metrics."},
-            {"objection": "We need proven public-sector references.", "counter": "Pair our verified agency references and formal compliance matrix up front with zero unverified claims."},
+            {"objection": "We need proven public-sector references.", "counter": "Pair verified agency references and a formal compliance matrix up front with zero unverified claims."},
         ],
     },
     "sec_form_d": {
         "id": "sec_form_d",
         "label": "SEC Form D Funded Operating Companies",
-        "clock": "Fresh $1M-$100M+ growth capital filings (operating companies only, pooled funds filtered out)",
-        "acv_range": "$30,000 - $120,000/yr",
+        "clock": "Recent growth-capital filings (operating companies only, pooled investment funds filtered out)",
+        "acv_range": "Configurable growth scope",
         "proof_angle": "Post-raise pressure to deploy capital into measurable pipeline fast without waiting 6 months to hire a full internal AI and growth team.",
         "research_tracks": [
             "Verify Form D filing amount, date, and operating-company industry group (exclude pooled investment funds)",
@@ -203,9 +226,9 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
     "geo_ai_invisibility": {
         "id": "geo_ai_invisibility",
         "label": "GEO AI Search Invisibility & Ad Bleed",
-        "clock": "Immediate revenue bleed: organic CTR drops sharply under AI Overviews while prospects ask AI who to hire",
-        "acv_range": "$18,000 - $60,000/yr",
-        "proof_angle": "10-prompt buyer-intent AI scorecard showing exact prompts where the business scores 0/10 while a local competitor gets recommended 7/10 times.",
+        "clock": "Immediate revenue bleed: prospects ask AI assistants who to hire while invisible brands lose clicks",
+        "acv_range": "Configurable retainer scope",
+        "proof_angle": "10-prompt buyer-intent AI scorecard showing exact prompts where the business is unmentioned while local competitors get recommended.",
         "research_tracks": [
             "Run 10 local/vertical buyer-intent prompts and log brand citation rate vs top 3 competitors",
             "Check site crawlability, robots.txt/CAPTCHA blocks, schema markup, and mobile 390px tap-to-call",
@@ -213,31 +236,31 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
             "Map verifiable GBP reviews, press mentions, and authority citations driving AI answers",
         ],
         "talk_tracks": [
-            "Opener: You rank well on traditional Google links, yet across 10 real buyer prompts in AI assistants your brand showed up zero times while two competitors got recommended.",
+            "Opener: You rank well on traditional Google links, yet across 10 real buyer prompts in AI assistants your brand did not appear while competitors were recommended.",
             "Proof Anchor: Fixing crawl blockers, structured proof entities, and local authority signals puts you back in AI answers while our intake agent captures every click.",
             "Next Step: Want the 1-page 10-prompt scorecard with the exact prompts your buyers are asking?",
         ],
         "objections": [
             {"objection": "Nobody buys from AI chat yet.", "counter": "High-intent commercial searches already trigger AI Overviews and assistant shortlists before a buyer ever calls."},
-            {"objection": "Our SEO vendor handles this.", "counter": "Traditional backlink SEO misses citation architecture, crawlability traps, and structured entity proof; our scorecard proves the exact gap in black and white."},
+            {"objection": "Our SEO vendor handles this.", "counter": "Traditional backlink SEO misses citation architecture, crawlability traps, and structured entity proof; our scorecard documents the exact gap."},
             {"objection": "How fast do we see results?", "counter": "Crawl fixes and lead-capture recovery show measurable lift in weeks 1 to 4, while GEO authority compounds over 60 to 90 days."},
         ],
     },
     "white_label_ama": {
         "id": "white_label_ama",
-        "label": "White-Label AMA Partner (1 Partner = 10-50 SMB Seats)",
-        "clock": "MSPs, Fractional CMOs, and traditional SEO agencies need a turnkey AI division with 30%-60% recurring margin",
-        "acv_range": "$42,000 - $240,000/yr per partner (10-50 seats)",
-        "proof_angle": "Standardized vertical blueprints at $350-$500/mo wholesale so partners retail at $997-$1,997/mo while owning L1 billing and support.",
+        "label": "White-Label AMA Partner (Multi-Seat SMB)",
+        "clock": "MSPs, Fractional CMOs, and agencies seeking a standardized white-label AI division without bespoke engineering",
+        "acv_range": "Configurable partner seat scope",
+        "proof_angle": "Standardized vertical blueprints priced per wholesale seat so partners own L1 billing and support under configured partner margins.",
         "research_tracks": [
-            "Confirm partner type (MSP, Fractional CMO, SEO/Web agency, CPA advisory) and active SMB client count",
+            "Confirm partner type (MSP, Fractional CMO, SEO/Web agency, advisory) and active SMB client count",
             "Verify vertical overlap with standardized blueprints (Home Services, Dental, Med-Spa, Legal)",
-            "Confirm partner owns L1 client billing/support and agrees to 5-seat minimum for wholesale rate",
+            "Confirm partner owns L1 client billing/support and meets configured wholesale seat minimum",
             "Confirm executed AMA liability agreement requirement before first paid close (never hold client funds)",
         ],
         "talk_tracks": [
-            "Opener: Your clients are asking for AI voice/chat intake and AI search visibility every week, and building a custom engineering bench eats your margin.",
-            "Proof Anchor: Plug in our standardized white-label AI division at $350 to $500 per seat wholesale, retail at $997 to $1,997, and keep 50%+ recurring margin with zero custom builds.",
+            "Opener: Your clients are asking for AI voice/chat intake and AI search visibility every week, and building a custom engineering bench erodes agency margin.",
+            "Proof Anchor: Plug in our standardized white-label AI division on predictable per-seat wholesale pricing with hard daily token caps and zero custom builds.",
             "Next Step: Pick one friendly client from your roster for a 14-day pilot once our partner liability terms are signed.",
         ],
         "objections": [
@@ -248,12 +271,14 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Generic configurable template defaults for public source. Override live agency
+# price floors on private servers using `TOOLS_PLAYBOOKS_CONFIG_PATH`.
 LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
     "starter_front_desk": {
         "id": "starter_front_desk",
-        "label": "Starter AI Front Desk",
-        "min_monthly_usd": 799.0,
-        "default_monthly_usd": 799.0,
+        "label": "Tier 1: Starter AI Front Desk (Configurable)",
+        "min_monthly_usd": 1000.0,
+        "default_monthly_usd": 1000.0,
         "min_setup_usd": 1500.0,
         "default_setup_usd": 1500.0,
         "min_seats": 1,
@@ -265,11 +290,11 @@ LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
     },
     "growth_ai_ops": {
         "id": "growth_ai_ops",
-        "label": "Growth AI Operations",
-        "min_monthly_usd": 1500.0,
-        "default_monthly_usd": 1500.0,
-        "min_setup_usd": 2500.0,
-        "default_setup_usd": 2500.0,
+        "label": "Tier 2: Growth AI Operations (Configurable)",
+        "min_monthly_usd": 2000.0,
+        "default_monthly_usd": 2000.0,
+        "min_setup_usd": 3000.0,
+        "default_setup_usd": 3000.0,
         "min_seats": 1,
         "deliverables": [
             "Omnichannel intake + qualification + pipeline follow-up drafts",
@@ -279,9 +304,9 @@ LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
     },
     "enterprise_suite": {
         "id": "enterprise_suite",
-        "label": "Enterprise Managed AI Suite",
-        "min_monthly_usd": 3000.0,
-        "default_monthly_usd": 3000.0,
+        "label": "Tier 3: Enterprise Managed AI Suite (Configurable)",
+        "min_monthly_usd": 4000.0,
+        "default_monthly_usd": 4000.0,
         "min_setup_usd": 5000.0,
         "default_setup_usd": 5000.0,
         "min_seats": 1,
@@ -293,21 +318,21 @@ LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
     },
     "ama_wholesale_seat": {
         "id": "ama_wholesale_seat",
-        "label": "White-Label AMA Wholesale (Per Seat, 5-Seat Min)",
-        "min_monthly_usd": 350.0,
-        "default_monthly_usd": 450.0,
-        "min_setup_usd": 2500.0,
-        "default_setup_usd": 2500.0,
+        "label": "Partner Wholesale Seat (Configurable, Multi-Seat Min)",
+        "min_monthly_usd": 500.0,
+        "default_monthly_usd": 500.0,
+        "min_setup_usd": 2000.0,
+        "default_setup_usd": 2000.0,
         "min_seats": 5,
         "deliverables": [
             "Standardized vertical AMA blueprint (zero bespoke engineering)",
-            "Partner owns L1 support and client billing (30%-60% retail margin)",
+            "Partner owns L1 support and client billing under configured partner terms",
             "Per-tenant spend caps + approval gates + partner onboarding kit",
         ],
     },
     "wcag_geo_sprint": {
         "id": "wcag_geo_sprint",
-        "label": "WCAG 2.1 AA + GEO Readiness Sprint",
+        "label": "WCAG 2.1 AA + GEO Readiness Sprint (Configurable)",
         "min_monthly_usd": 0.0,
         "default_monthly_usd": 0.0,
         "min_setup_usd": 5000.0,
@@ -320,6 +345,57 @@ LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
+
+def _load_private_overlay() -> dict[str, Any]:
+    """Load optional server-local private pricing/channel overrides outside git."""
+    raw_json = (os.getenv("TOOLS_PLAYBOOKS_CONFIG_JSON") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception as exc:
+            logger.warning("Ignoring invalid TOOLS_PLAYBOOKS_CONFIG_JSON: %s", exc)
+            return {}
+    cfg_path = (os.getenv("TOOLS_PLAYBOOKS_CONFIG_PATH") or "").strip()
+    if not cfg_path:
+        return {}
+    try:
+        text = Path(cfg_path).read_text(encoding="utf-8")
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        logger.warning("Ignoring unreadable TOOLS_PLAYBOOKS_CONFIG_PATH (%s): %s", cfg_path, exc)
+        return {}
+
+
+def _get_effective_tracks() -> dict[str, dict[str, Any]]:
+    overlay = _load_private_overlay().get("whale_tracks")
+    if isinstance(overlay, dict) and overlay:
+        merged = dict(WHALE_TRACKS)
+        for tid, spec in overlay.items():
+            if isinstance(tid, str) and isinstance(spec, dict) and spec.get("label"):
+                merged[tid] = {**merged.get(tid, {}), **spec, "id": tid}
+        return merged
+    return WHALE_TRACKS
+
+
+def _get_effective_quote_tiers() -> dict[str, dict[str, Any]]:
+    overlay = _load_private_overlay().get("quote_tiers")
+    if isinstance(overlay, dict) and overlay:
+        merged = dict(LOCKED_QUOTE_TIERS)
+        for tid, spec in overlay.items():
+            if isinstance(tid, str) and isinstance(spec, dict) and spec.get("label"):
+                merged[tid] = {**merged.get(tid, {}), **spec, "id": tid}
+        return merged
+    return LOCKED_QUOTE_TIERS
+
+
+def _get_effective_sprint_floor_usd() -> float:
+    raw = _load_private_overlay().get("sprint_floor_usd")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) >= 0:
+        return float(raw)
+    return _DEFAULT_SPRINT_FLOOR_USD
 
 GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
     "deal": [
@@ -700,9 +776,7 @@ class PlaybooksEngine:
 
         return self.store.mutate_kv(owner_scope, _NS, "state", _wrapped)
 
-    def get_metrics(self, owner_scope: str) -> dict[str, Any]:
-        bucket = self._load_bucket(owner_scope)
-        pulse = self._compute_account_pulse(bucket["ops_accounts"])
+    def _compute_metrics(self, bucket: dict[str, Any], pulse: dict[str, Any]) -> dict[str, Any]:
         sr = bucket["showrunner"]
         runs = int(sr.get("preflight_runs", 0) or 0)
         passes = int(sr.get("preflight_passes", 0) or 0)
@@ -721,13 +795,20 @@ class PlaybooksEngine:
             "ship_gate_catches_count": int(bucket["telemetry"].get("ship_gate_catches", 0) or 0),
         }
 
+    def get_metrics(self, owner_scope: str) -> dict[str, Any]:
+        bucket = self._load_bucket(owner_scope)
+        pulse = self._compute_account_pulse(bucket["ops_accounts"])
+        return self._compute_metrics(bucket, pulse)
+
     def get_state(self, owner_scope: str) -> dict[str, Any]:
         bucket = self._load_bucket(owner_scope)
         pulse = self._compute_account_pulse(bucket["ops_accounts"])
+        tracks = _get_effective_tracks()
+        quote_tiers = _get_effective_quote_tiers()
         return {
-            "metrics": self.get_metrics(owner_scope),
-            "tracks": list(WHALE_TRACKS.values()),
-            "quote_tiers": list(LOCKED_QUOTE_TIERS.values()),
+            "metrics": self._compute_metrics(bucket, pulse),
+            "tracks": list(tracks.values()),
+            "quote_tiers": list(quote_tiers.values()),
             "grill_questions": GRILL_QUESTIONS,
             "golden_demos": GOLDEN_DEMOS,
             "whale_briefs": bucket["whale_briefs"][:25],
@@ -747,7 +828,8 @@ class PlaybooksEngine:
     def create_whale_brief(self, owner_scope: str, payload: dict[str, Any]) -> dict[str, Any]:
         target_name = _clean_short(payload.get("target_name"), field="target_name", required=True, max_len=160)
         track_id = _clean_short(payload.get("track_id") or "doj_wcag_2027", field="track_id", max_len=64)
-        track = WHALE_TRACKS.get(track_id)
+        tracks = _get_effective_tracks()
+        track = tracks.get(track_id)
         if track is None:
             raise ToolsError("invalid_track", f"Unknown whale track: {track_id}", status_code=422)
         website_url = _normalize_public_domain_or_url(str(payload.get("website_url") or ""), field="website_url")
@@ -926,7 +1008,8 @@ class PlaybooksEngine:
     def create_fast_quote(self, owner_scope: str, payload: dict[str, Any]) -> dict[str, Any]:
         prospect_name = _clean_short(payload.get("prospect_name"), field="prospect_name", required=True, max_len=160)
         tier_id = _clean_short(payload.get("tier_id") or "growth_ai_ops", field="tier_id", max_len=64)
-        tier = LOCKED_QUOTE_TIERS.get(tier_id)
+        quote_tiers = _get_effective_quote_tiers()
+        tier = quote_tiers.get(tier_id)
         if tier is None:
             raise ToolsError("invalid_tier", f"Unknown package tier: {tier_id}", status_code=422)
 
@@ -1139,12 +1222,13 @@ class PlaybooksEngine:
             if token in lowered:
                 scope_flags.append({"trigger": token, "risk": label, "impact": impact})
 
-        below_floor = sprint_fee_usd < 2500.0
+        sprint_floor = _get_effective_sprint_floor_usd()
+        below_floor = sprint_fee_usd < sprint_floor
         if below_floor:
             scope_flags.append({
                 "trigger": "sprint_floor",
-                "risk": f"Paid Readiness Audit / POC fee (${sprint_fee_usd:,.0f}) is below $2,500 floor",
-                "impact": "Never run unbounded free custom POCs; require leadership sign-off below $2,500.",
+                "risk": f"Paid Readiness Audit / POC fee (${sprint_fee_usd:,.0f}) is below configured ${sprint_floor:,.0f} floor",
+                "impact": f"Never run unbounded free custom POCs; require leadership sign-off below ${sprint_floor:,.0f}.",
             })
 
         requires_engineering_signoff = bool(scope_flags)
@@ -1247,13 +1331,13 @@ class PlaybooksEngine:
             missing_fields.append("onboarding_complete")
         elif onboarding_complete is False:
             risk_points += 20
-            risk_reasons.append("Onboarding misalignment / incomplete setup (AgencyAnalytics 2026: 24% churn driver)")
+            risk_reasons.append("Onboarding misalignment / incomplete setup")
 
         if kpi_report_sent is None:
             missing_fields.append("kpi_report_sent")
         elif kpi_report_sent is False:
             risk_points += 25
-            risk_reasons.append("Perceived-value silence: monthly ROI report unsent (AgencyAnalytics 2026: 32% churn driver)")
+            risk_reasons.append("Perceived-value silence: monthly ROI report unsent")
 
         if renewal_days is not None and renewal_days <= 45 and risk_points >= 20:
             risk_points += 20
@@ -1409,226 +1493,245 @@ class PlaybooksEngine:
                 if cleaned_item:
                     extra_others.append(cleaned_item)
 
-        env_banned = [
-            tok.strip().lower()
-            for tok in (os.getenv("TOOLS_SHIP_GATE_BANNED_BRANDS") or "").split(",")
-            if tok.strip()
-        ]
+        overlay_banned = _load_private_overlay().get("banned_brands")
+        overlay_tokens = (
+            [str(tok).strip().lower() for tok in overlay_banned if str(tok).strip()]
+            if isinstance(overlay_banned, list)
+            else []
+        )
+        env_banned = list(dict.fromkeys([
+            *[
+                tok.strip().lower()
+                for tok in (os.getenv("TOOLS_SHIP_GATE_BANNED_BRANDS") or "").split(",")
+                if tok.strip()
+            ],
+            *overlay_tokens,
+        ]))
         target_lower = target_client.lower()
         cc_set = {addr.strip().lower() for addr in cc_list.split(",") if addr.strip()}
         lowered = draft_text.lower()
 
-        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
-            roster_names = [str(a.get("name") or "").strip() for a in bucket["ops_accounts"]]
-            other_clients = [
-                name for name in dict.fromkeys([*roster_names, *extra_others])
-                if name
-                and len(name) >= 3
-                and name.lower() != target_lower
-                and name.lower() not in target_lower
-            ]
+        # Snapshot roster read-only and run regex/pattern scanning outside the SQLite write lock.
+        snapshot_accounts = list(self._load_bucket(owner_scope)["ops_accounts"])
+        roster_names = [str(a.get("name") or "").strip() for a in snapshot_accounts]
+        other_clients = [
+            name for name in dict.fromkeys([*roster_names, *extra_others])
+            if name
+            and len(name) >= 3
+            and name.lower() != target_lower
+            and name.lower() not in target_lower
+        ]
 
-            catches = 0
-            rows: list[dict[str, Any]] = []
+        catches = 0
+        rows: list[dict[str, Any]] = []
 
-            # Gate 1: Client & Lane Firewall (punctuated names caught via (?<!\w)...(?!\w))
-            leaked_clients = [
-                name
-                for name in other_clients
-                if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", lowered)
-            ]
-            leaked_brands = [
-                brand
-                for brand in env_banned
-                if re.search(rf"(?<!\w){re.escape(brand)}(?!\w)", lowered)
-            ]
-            if leaked_clients or leaked_brands:
-                catches += len(leaked_clients) + len(leaked_brands)
+        # Gate 1: Client & Lane Firewall (punctuated names caught via (?<!\w)...(?!\w))
+        leaked_clients = [
+            name
+            for name in other_clients
+            if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", lowered)
+        ]
+        leaked_brands = [
+            brand
+            for brand in env_banned
+            if re.search(rf"(?<!\w){re.escape(brand)}(?!\w)", lowered)
+        ]
+        if leaked_clients or leaked_brands:
+            catches += len(leaked_clients) + len(leaked_brands)
+            rows.append({
+                "id": "client_firewall",
+                "gate": "1. Client & Lane Firewall",
+                "status": "FAIL",
+                "detail": f"Cross-client/lane leak detected: {', '.join([*leaked_clients, *leaked_brands])}. Remove immediately.",
+                "requires_human_tick": True,
+            })
+        else:
+            rows.append({
+                "id": "client_firewall",
+                "gate": "1. Client & Lane Firewall",
+                "status": "PASS",
+                "detail": f"0 foreign clients detected across {len(other_clients)} checked roster names; 0 cross-lane leaks.",
+                "requires_human_tick": False,
+            })
+
+        # Gate 2: Voice & Anti-Slop Hygiene
+        hygiene_fails: list[str] = []
+        hygiene_warns: list[str] = []
+        if _EM_DASH_CHAR in draft_text or _EN_DASH_CHAR in draft_text:
+            hygiene_fails.append("Em dash or en dash detected (use regular hyphen or colon).")
+        found_disclaimers = [p for p in _DISCLAIMER_PHRASES if p in lowered]
+        if found_disclaimers:
+            hygiene_fails.append(f"Client-facing AI disclaimer found: {', '.join(found_disclaimers)}.")
+        if _EMOJI_RE.search(draft_text):
+            hygiene_warns.append("Emoji character detected.")
+        found_buzz = [b for b in _BUZZWORD_PHRASES if b in lowered]
+        if found_buzz:
+            hygiene_warns.append(f"Filler buzzwords found: {', '.join(found_buzz)}.")
+
+        if hygiene_fails:
+            catches += len(hygiene_fails)
+            rows.append({
+                "id": "voice_hygiene",
+                "gate": "2. Voice & Anti-Slop Hygiene",
+                "status": "FAIL",
+                "detail": " ".join([*hygiene_fails, *hygiene_warns]),
+                "requires_human_tick": True,
+            })
+        elif hygiene_warns:
+            catches += len(hygiene_warns)
+            rows.append({
+                "id": "voice_hygiene",
+                "gate": "2. Voice & Anti-Slop Hygiene",
+                "status": "WARN",
+                "detail": " ".join(hygiene_warns),
+                "requires_human_tick": True,
+            })
+        else:
+            rows.append({
+                "id": "voice_hygiene",
+                "gate": "2. Voice & Anti-Slop Hygiene",
+                "status": "PASS",
+                "detail": "Zero em dashes, zero emojis, zero AI disclaimers, zero filler buzzwords.",
+                "requires_human_tick": False,
+            })
+
+        # Gate 3: Secrets & PII
+        secret_hits = [label for label, pat in _SECRET_PATTERNS if pat.search(draft_text)]
+        if secret_hits:
+            catches += len(secret_hits)
+            rows.append({
+                "id": "secrets_pii",
+                "gate": "3. Secrets & Payment Card Scan",
+                "status": "FAIL",
+                "detail": f"Sensitive pattern detected: {', '.join(secret_hits)}. Strip before saving or sending.",
+                "requires_human_tick": True,
+            })
+        else:
+            rows.append({
+                "id": "secrets_pii",
+                "gate": "3. Secrets & Payment Card Scan",
+                "status": "PASS",
+                "detail": "No API keys, tokens, private keys, or payment card numbers detected.",
+                "requires_human_tick": False,
+            })
+
+        # Gate 4: Placeholders & Links
+        placeholder_hits = [label for label, pat in _PLACEHOLDER_PATTERNS if pat.search(draft_text)]
+        if placeholder_hits:
+            catches += len(placeholder_hits)
+            rows.append({
+                "id": "placeholders_links",
+                "gate": "4. Placeholders & Unsafe Links",
+                "status": "FAIL",
+                "detail": f"Unfilled placeholder or unsafe link found: {', '.join(placeholder_hits)}.",
+                "requires_human_tick": True,
+            })
+        else:
+            rows.append({
+                "id": "placeholders_links",
+                "gate": "4. Placeholders & Unsafe Links",
+                "status": "PASS",
+                "detail": "No unfilled brackets, lorem ipsum, .example domains, or javascript: links.",
+                "requires_human_tick": False,
+            })
+
+        # Gate 5: Outcome ROI Framing
+        matched_outcomes = [sig for sig in _OUTCOME_SIGNALS if sig in lowered]
+        if matched_outcomes:
+            rows.append({
+                "id": "outcome_roi",
+                "gate": "5. Outcome & ROI Framing",
+                "status": "PASS",
+                "detail": f"Outcome signals present: {', '.join(matched_outcomes[:4])}.",
+                "requires_human_tick": False,
+            })
+        else:
+            catches += 1
+            rows.append({
+                "id": "outcome_roi",
+                "gate": "5. Outcome & ROI Framing",
+                "status": "WARN",
+                "detail": "No clear outcome metric (leads, conversions, booked calls, ROI, revenue) found. Add concrete results.",
+                "requires_human_tick": True,
+            })
+
+        # Gate 6: Holds & Exact Required CC Check
+        matched_acct = next(
+            (a for a in snapshot_accounts if str(a.get("name") or "").strip().lower() == target_lower),
+            None,
+        )
+        req_cc = str((matched_acct or {}).get("required_cc") or "").strip()
+        if req_cc:
+            required_addrs = [addr.strip() for addr in req_cc.split(",") if addr.strip()]
+            missing_ccs = [addr for addr in required_addrs if addr.lower() not in cc_set]
+            if missing_ccs:
+                catches += len(missing_ccs)
                 rows.append({
-                    "id": "client_firewall",
-                    "gate": "1. Client & Lane Firewall",
+                    "id": "holds_cc",
+                    "gate": "6. Active Holds & Required CC",
                     "status": "FAIL",
-                    "detail": f"Cross-client/lane leak detected: {', '.join([*leaked_clients, *leaked_brands])}. Remove immediately.",
+                    "detail": f"Missing required CC for {target_client}: {', '.join(missing_ccs)}.",
                     "requires_human_tick": True,
                 })
-            else:
-                rows.append({
-                    "id": "client_firewall",
-                    "gate": "1. Client & Lane Firewall",
-                    "status": "PASS",
-                    "detail": f"0 foreign clients detected across {len(other_clients)} checked roster names; 0 cross-lane leaks.",
-                    "requires_human_tick": False,
-                })
-
-            # Gate 2: Voice & Anti-Slop Hygiene
-            hygiene_fails: list[str] = []
-            hygiene_warns: list[str] = []
-            if _EM_DASH_CHAR in draft_text or _EN_DASH_CHAR in draft_text:
-                hygiene_fails.append("Em dash or en dash detected (use regular hyphen or colon).")
-            found_disclaimers = [p for p in _DISCLAIMER_PHRASES if p in lowered]
-            if found_disclaimers:
-                hygiene_fails.append(f"Client-facing AI disclaimer found: {', '.join(found_disclaimers)}.")
-            if _EMOJI_RE.search(draft_text):
-                hygiene_warns.append("Emoji character detected.")
-            found_buzz = [b for b in _BUZZWORD_PHRASES if b in lowered]
-            if found_buzz:
-                hygiene_warns.append(f"Filler buzzwords found: {', '.join(found_buzz)}.")
-
-            if hygiene_fails:
-                catches += len(hygiene_fails)
-                rows.append({
-                    "id": "voice_hygiene",
-                    "gate": "2. Voice & Anti-Slop Hygiene",
-                    "status": "FAIL",
-                    "detail": " ".join([*hygiene_fails, *hygiene_warns]),
-                    "requires_human_tick": True,
-                })
-            elif hygiene_warns:
-                catches += len(hygiene_warns)
-                rows.append({
-                    "id": "voice_hygiene",
-                    "gate": "2. Voice & Anti-Slop Hygiene",
-                    "status": "WARN",
-                    "detail": " ".join(hygiene_warns),
-                    "requires_human_tick": True,
-                })
-            else:
-                rows.append({
-                    "id": "voice_hygiene",
-                    "gate": "2. Voice & Anti-Slop Hygiene",
-                    "status": "PASS",
-                    "detail": "Zero em dashes, zero emojis, zero AI disclaimers, zero filler buzzwords.",
-                    "requires_human_tick": False,
-                })
-
-            # Gate 3: Secrets & PII
-            secret_hits = [label for label, pat in _SECRET_PATTERNS if pat.search(draft_text)]
-            if secret_hits:
-                catches += len(secret_hits)
-                rows.append({
-                    "id": "secrets_pii",
-                    "gate": "3. Secrets & Payment Card Scan",
-                    "status": "FAIL",
-                    "detail": f"Sensitive pattern detected: {', '.join(secret_hits)}. Strip before saving or sending.",
-                    "requires_human_tick": True,
-                })
-            else:
-                rows.append({
-                    "id": "secrets_pii",
-                    "gate": "3. Secrets & Payment Card Scan",
-                    "status": "PASS",
-                    "detail": "No API keys, tokens, private keys, or payment card numbers detected.",
-                    "requires_human_tick": False,
-                })
-
-            # Gate 4: Placeholders & Links
-            placeholder_hits = [label for label, pat in _PLACEHOLDER_PATTERNS if pat.search(draft_text)]
-            if placeholder_hits:
-                catches += len(placeholder_hits)
-                rows.append({
-                    "id": "placeholders_links",
-                    "gate": "4. Placeholders & Unsafe Links",
-                    "status": "FAIL",
-                    "detail": f"Unfilled placeholder or unsafe link found: {', '.join(placeholder_hits)}.",
-                    "requires_human_tick": True,
-                })
-            else:
-                rows.append({
-                    "id": "placeholders_links",
-                    "gate": "4. Placeholders & Unsafe Links",
-                    "status": "PASS",
-                    "detail": "No unfilled brackets, lorem ipsum, .example domains, or javascript: links.",
-                    "requires_human_tick": False,
-                })
-
-            # Gate 5: Outcome ROI Framing
-            matched_outcomes = [sig for sig in _OUTCOME_SIGNALS if sig in lowered]
-            if matched_outcomes:
-                rows.append({
-                    "id": "outcome_roi",
-                    "gate": "5. Outcome & ROI Framing",
-                    "status": "PASS",
-                    "detail": f"Outcome signals present: {', '.join(matched_outcomes[:4])}.",
-                    "requires_human_tick": False,
-                })
-            else:
-                catches += 1
-                rows.append({
-                    "id": "outcome_roi",
-                    "gate": "5. Outcome & ROI Framing",
-                    "status": "WARN",
-                    "detail": "No clear outcome metric (leads, conversions, booked calls, ROI, revenue) found. Add concrete results.",
-                    "requires_human_tick": True,
-                })
-
-            # Gate 6: Holds & Exact Required CC Check
-            matched_acct = next(
-                (a for a in bucket["ops_accounts"] if str(a.get("name") or "").strip().lower() == target_lower),
-                None,
-            )
-            req_cc = str((matched_acct or {}).get("required_cc") or "").strip()
-            if req_cc:
-                required_addrs = [addr.strip() for addr in req_cc.split(",") if addr.strip()]
-                missing_ccs = [addr for addr in required_addrs if addr.lower() not in cc_set]
-                if missing_ccs:
-                    catches += len(missing_ccs)
-                    rows.append({
-                        "id": "holds_cc",
-                        "gate": "6. Active Holds & Required CC",
-                        "status": "FAIL",
-                        "detail": f"Missing required CC for {target_client}: {', '.join(missing_ccs)}.",
-                        "requires_human_tick": True,
-                    })
-                else:
-                    rows.append({
-                        "id": "holds_cc",
-                        "gate": "6. Active Holds & Required CC",
-                        "status": "PASS",
-                        "detail": f"Required CCs matched ({req_cc}). Confirm zero active holds prior to send.",
-                        "requires_human_tick": False,
-                    })
             else:
                 rows.append({
                     "id": "holds_cc",
                     "gate": "6. Active Holds & Required CC",
-                    "status": "WARN",
-                    "detail": "No required CC saved on Ops Desk for this client yet. Confirm holds and partner CCs manually.",
-                    "requires_human_tick": True,
+                    "status": "PASS",
+                    "detail": f"Required CCs matched ({req_cc}). Confirm zero active holds prior to send.",
+                    "requires_human_tick": False,
                 })
+        else:
+            rows.append({
+                "id": "holds_cc",
+                "gate": "6. Active Holds & Required CC",
+                "status": "WARN",
+                "detail": "No required CC saved on Ops Desk for this client yet. Confirm holds and partner CCs manually.",
+                "requires_human_tick": True,
+            })
 
-            has_fail = any(r["status"] == "FAIL" for r in rows)
-            has_warn = any(r["status"] == "WARN" for r in rows)
-            verdict = "BLOCKED" if has_fail else ("FIX_REQUIRED" if has_warn else "PASS")
-            ticks_required = sum(1 for r in rows if r["requires_human_tick"])
+        has_fail = any(r["status"] == "FAIL" for r in rows)
+        has_warn = any(r["status"] == "WARN" for r in rows)
+        verdict = "BLOCKED" if has_fail else ("FIX_REQUIRED" if has_warn else "PASS")
+        ticks_required = sum(1 for r in rows if r["requires_human_tick"])
 
-            now = utc_now_iso()
-            run_id = f"sg_{uuid.uuid4().hex[:12]}"
-            record = {
-                "id": run_id,
-                "target_client": target_client,
-                "deliverable_title": deliverable_title,
-                "verdict": verdict,
-                "catches": catches,
-                "human_signoff_required": ticks_required,
-                "signed_off_rows": [],
-                "signed_off_at": None,
-                "rows": rows,
-                "checked_at": now,
-            }
+        now = utc_now_iso()
+        run_id = f"sg_{uuid.uuid4().hex[:12]}"
+        record = {
+            "id": run_id,
+            "target_client": target_client,
+            "deliverable_title": deliverable_title,
+            "verdict": verdict,
+            "catches": catches,
+            "human_signoff_required": ticks_required,
+            "signed_off_rows": [],
+            "signed_off_at": None,
+            "rows": rows,
+            "checked_at": now,
+        }
 
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
             bucket["ship_gate_runs"] = [record, *bucket["ship_gate_runs"]][:_MAX_LIST_ITEMS]
             bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
             bucket["telemetry"]["ship_gate_catches"] = int(bucket["telemetry"].get("ship_gate_catches", 0)) + catches
             return record
 
-        record = self._mutate_bucket(owner_scope, _apply)
+        self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "ship_gate_run", {"id": record["id"], "verdict": record["verdict"], "catches": record["catches"]})
         return record
 
     def record_ship_gate_signoff(self, owner_scope: str, run_id: str, checked_row_ids: Any) -> dict[str, Any]:
         if not isinstance(checked_row_ids, list):
             raise ToolsError("validation_error", "checked_row_ids must be a list of gate ids", status_code=422)
-        cleaned_ids = [str(x).strip() for x in checked_row_ids if str(x).strip()]
+        if len(checked_row_ids) > _MAX_SIGNOFF_ROWS:
+            raise ToolsError("validation_error", f"checked_row_ids exceeds maximum {_MAX_SIGNOFF_ROWS} items", status_code=422)
+        cleaned_ids: list[str] = []
+        for item in checked_row_ids:
+            val = str(item or "").strip()
+            if len(val) > 80:
+                raise ToolsError("validation_error", "Each gate id in checked_row_ids must be <= 80 characters", status_code=422)
+            if val:
+                cleaned_ids.append(val)
 
         def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
             runs = list(bucket["ship_gate_runs"])

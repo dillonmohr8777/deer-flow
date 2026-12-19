@@ -81,25 +81,28 @@ async def _resolve_owner_scope(request: Request, *, require_browser_session: boo
     return compute_owner_scope(actor_user_id, organization_id, storage_user_id)
 
 
-def _is_client_role(request: Request) -> bool:
+_PLAYBOOKS_STAFF_ROLES = frozenset({"admin", "exec", "user"})
+
+
+def _get_principal_role(request: Request) -> str | None:
     auth = get_auth_context(request)
-    if auth is not None and auth.user is not None:
-        return str(getattr(auth.user, "system_role", "") or "").lower() == "client"
-    user = getattr(request.state, "user", None)
-    if user is not None:
-        return str(getattr(user, "system_role", "") or "").lower() == "client"
-    return False
+    user = auth.user if (auth is not None and auth.user is not None) else getattr(request.state, "user", None)
+    if user is None:
+        return None
+    raw = getattr(user, "system_role", None)
+    return str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else None
+
+
+def _is_staff_role(request: Request) -> bool:
+    """Default-deny allowlist: only explicit internal staff roles may access Playbook Studio."""
+    role = _get_principal_role(request)
+    return role in _PLAYBOOKS_STAFF_ROLES
 
 
 async def _require_staff_owner_scope(request: Request) -> str:
-    """Resolve owner scope and deny external `client` role on internal Playbook Studio routes."""
-    if _is_client_role(request):
-        raise HTTPException(
-            status_code=403,
-            detail={"code": "staff_only", "message": "Playbook Studio is restricted to internal staff workspaces"},
-        )
+    """Resolve owner scope and default-deny non-staff/unresolved roles on internal Playbook Studio routes."""
     owner_scope = await _resolve_owner_scope(request)
-    if _is_client_role(request):
+    if not _is_staff_role(request):
         raise HTTPException(
             status_code=403,
             detail={"code": "staff_only", "message": "Playbook Studio is restricted to internal staff workspaces"},
@@ -201,19 +204,20 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
         }
 
     playbooks_metrics: dict[str, Any] | None = None
-    if not _is_client_role(request):
+    if _is_staff_role(request):
         try:
             playbooks_metrics = dict(get_playbooks_engine().get_metrics(owner_scope))
         except Exception as exc:
             logger.warning("Playbook Studio overview metrics failed: %s", exc)
             playbooks_metrics = {
+                "status": "unavailable",
                 "total_runs": 0,
                 "whale_briefs_count": 0,
                 "grill_sessions_count": 0,
                 "quotes_count": 0,
                 "showrunner_preflights_count": 0,
-                "showrunner_pass_rate_pct": 100.0,
-                "sandbox_isolation_locked": True,
+                "showrunner_pass_rate_pct": None,
+                "sandbox_isolation_locked": None,
                 "ops_accounts_count": 0,
                 "ops_red_count": 0,
                 "ops_yellow_count": 0,
