@@ -179,6 +179,7 @@ describe("the client sidebar", () => {
       "/workspace/inbox",
       "/workspace/my-report",
       "/workspace/chats",
+      "/workspace/tools",
       "/workspace/start-here",
       "/daily",
       "/workspace/lineup",
@@ -214,6 +215,7 @@ describe("the client sidebar", () => {
       "/workspace/inbox",
       "/workspace/my-report",
       "/workspace/chats",
+      "/workspace/tools",
       "/workspace/start-here",
       "/daily",
     ]);
@@ -254,6 +256,7 @@ describe("the internal sidebar", () => {
         "/workspace/control-panel",
         "/workspace/agents/momobot-max/chats/new",
         "/workspace/reports",
+        "/workspace/tools",
         "/workspace/scheduled-tasks",
         "/workspace/chats",
         "/workspace/start-here",
@@ -348,6 +351,7 @@ describe("opening an internal page directly", () => {
     "/workspace/agents/momobot-max/chats/new",
     "/workspace/lineup",
     "/workspace/about",
+    "/workspace/tools",
   ])("lets a client open %s", (path) => {
     mocks.pathname = path;
     renderAs(

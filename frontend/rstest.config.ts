@@ -34,7 +34,11 @@ export default defineConfig({
       ...shared,
       name: "dom",
       testEnvironment: "happy-dom",
-      include: ["tests/unit/**/*.dom.test.ts", "tests/unit/**/*.dom.test.tsx"],
+      include: [
+        "tests/unit/**/*.dom.test.ts",
+        "tests/unit/**/*.dom.test.tsx",
+        "src/**/__tests__/**/*.test.tsx",
+      ],
     },
   ],
 });

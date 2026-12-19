@@ -105,6 +105,35 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         (frozenset({"DELETE"}), rf"^/api/threads/{_ID}/uploads/{_ID}$"),
         (_GET, rf"^/api/threads/{_ID}/artifacts/.+$"),
         (_POST, rf"^/api/threads/{_ID}/suggestions$"),
+        # MomoBot Tools Hub: accessible to every signed-in role (client, user,
+        # exec, admin) with strict server-derived per-owner isolation inside
+        # routers/tools.py (Contract U1 & U2).
+        (_GET, r"^/api/tools/overview$"),
+        (_GET, r"^/api/tools/linkedin/(status|callback|intents)$"),
+        (frozenset({"PUT"}), r"^/api/tools/linkedin/config$"),
+        (_POST, r"^/api/tools/linkedin/(oauth/start|verify|posts|render-preview)$"),
+        (frozenset({"DELETE"}), r"^/api/tools/linkedin/disconnect$"),
+        (frozenset({"GET", "POST"}), r"^/api/tools/linkedin/campaigns$"),
+        (frozenset({"PATCH", "DELETE"}), rf"^/api/tools/linkedin/campaigns/{_ID}$"),
+        (_GET, rf"^/api/tools/linkedin/campaigns/{_ID}/prospects$"),
+        (_POST, rf"^/api/tools/linkedin/campaigns/{_ID}/(prospects/import|stage)$"),
+        (_POST, rf"^/api/tools/linkedin/intents/{_ID}/outcome$"),
+        (_GET, r"^/api/tools/ghl/(status|contacts|pipelines|workflows|conversations|custom-fields)$"),
+        (frozenset({"PUT"}), r"^/api/tools/ghl/config$"),
+        (
+            _POST,
+            r"^/api/tools/ghl/(test|contacts/upsert|opportunities|workflows/trigger|sync/pull-to-linkedin|sync/push-linkedin-prospect)$",
+        ),
+        (frozenset({"DELETE"}), r"^/api/tools/ghl/disconnect$"),
+        (frozenset({"GET", "POST"}), r"^/api/tools/rfps$"),
+        (frozenset({"GET", "PATCH", "DELETE"}), rf"^/api/tools/rfps/{_ID}$"),
+        (_POST, rf"^/api/tools/rfps/{_ID}/(analyze|draft-section|push-ghl)$"),
+        (_GET, rf"^/api/tools/rfps/{_ID}/export$"),
+        (frozenset({"GET", "PUT"}), r"^/api/tools/upwork/profile$"),
+        (_GET, r"^/api/tools/upwork/gigs$"),
+        (_POST, r"^/api/tools/upwork/gigs/import$"),
+        (frozenset({"PATCH", "DELETE"}), rf"^/api/tools/upwork/gigs/{_ID}$"),
+        (_POST, rf"^/api/tools/upwork/gigs/{_ID}/(proposal|promote-rfp|push-ghl)$"),
     )
 )
 

@@ -18,6 +18,7 @@ import {
   Newspaper,
   Sparkles,
   TrendingUp,
+  Wrench,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -102,6 +103,21 @@ function ClientNavList({ showBrandKit }: { showBrandKit: boolean }) {
             <Link className="text-muted-foreground" href="/workspace/chats">
               <MessagesSquare />
               <span>{t.sidebar.chats}</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={
+              pathname === "/workspace/tools" ||
+              pathname.startsWith("/workspace/tools/")
+            }
+            asChild
+          >
+            <Link className="text-muted-foreground" href="/workspace/tools">
+              <Wrench />
+              <span>Tools</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>
@@ -271,6 +287,20 @@ export function WorkspaceNavChatList() {
               <Link className="text-muted-foreground" href="/workspace/reports">
                 <BarChart3 />
                 <span>Reports &amp; Leads</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={
+                pathname === "/workspace/tools" ||
+                pathname.startsWith("/workspace/tools/")
+              }
+              asChild
+            >
+              <Link className="text-muted-foreground" href="/workspace/tools">
+                <Wrench />
+                <span>Tools</span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>

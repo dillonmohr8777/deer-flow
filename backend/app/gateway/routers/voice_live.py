@@ -34,6 +34,7 @@ Security & privacy invariants (fail-closed):
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ipaddress
 import json
@@ -100,6 +101,9 @@ GEMINI_LIVE_API_KEY_ENV = "MOMOBOT_GEMINI_LIVE_API_KEY"
 GEMINI_LIVE_ALLOWED_ORGS_ENV = "MOMOBOT_GEMINI_LIVE_ALLOWED_ORGS"
 GEMINI_LIVE_MODEL_ENV = "MOMOBOT_GEMINI_LIVE_MODEL"
 GEMINI_LIVE_VOICE_ENV = "MOMOBOT_GEMINI_LIVE_VOICE"
+GEMINI_LIVE_THINKING_LEVEL_ENV = "MOMOBOT_GEMINI_LIVE_THINKING_LEVEL"
+GEMINI_LIVE_SILENCE_MS_ENV = "MOMOBOT_GEMINI_LIVE_SILENCE_MS"
+GEMINI_LIVE_PREFIX_PADDING_MS_ENV = "MOMOBOT_GEMINI_LIVE_PREFIX_PADDING_MS"
 GOOGLE_PAGESPEED_API_KEY_ENV = "MOMOBOT_GOOGLE_PAGESPEED_API_KEY"
 GOOGLE_YOUTUBE_API_KEY_ENV = "MOMOBOT_GOOGLE_YOUTUBE_API_KEY"
 GOOGLE_SAFEBROWSING_API_KEY_ENV = "MOMOBOT_GOOGLE_SAFEBROWSING_API_KEY"
@@ -107,6 +111,14 @@ GOOGLE_CRUX_API_KEY_ENV = "MOMOBOT_GOOGLE_CRUX_API_KEY"
 
 DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-4-live"
 DEFAULT_GEMINI_LIVE_VOICE = "Aoede"
+DEFAULT_GEMINI_LIVE_THINKING_LEVEL = "MINIMAL"
+ALLOWED_GEMINI_LIVE_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
+DEFAULT_VAD_PREFIX_PADDING_MS = 60
+DEFAULT_VAD_SILENCE_DURATION_MS = 320
+MIN_VAD_PREFIX_PADDING_MS = 20
+MAX_VAD_PREFIX_PADDING_MS = 300
+MIN_VAD_SILENCE_DURATION_MS = 200
+MAX_VAD_SILENCE_DURATION_MS = 1_500
 GEMINI_LIVE_WS_URL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 GOOGLE_PAGESPEED_API_URL = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
 GOOGLE_YOUTUBE_CHANNELS_API_URL = "https://www.googleapis.com/youtube/v3/channels"
@@ -117,6 +129,7 @@ CONSENT_LINE = "Hi, I'm Maya, your Momentum Digital AI Account Manager inside Mo
 
 MAX_WS_TEXT_BYTES = 262_144
 MAX_AUDIO_B64_CHARS = 196_608
+MAX_AUDIO_RAW_BYTES = 147_456
 MAX_VIDEO_B64_CHARS = 220_000
 MIN_VIDEO_FRAME_INTERVAL_SECONDS = 0.45
 MAX_TEXT_INPUT_CHARS = 2_000
@@ -131,7 +144,10 @@ MAX_ANSWERS_PER_SESSION = 50
 MAX_HANDOFFS_PER_SESSION = 20
 MAX_STAGED_DRAFTS_PER_SESSION = 10
 MAX_GOOGLE_CONNECT_PROMPTS_PER_SESSION = 20
-MAX_WS_FRAMES_PER_SESSION = 36_000
+# Sized for low-latency 20-32ms audio framing across a full 30-minute session.
+MAX_WS_FRAMES_PER_SESSION = 120_000
+STARTUP_OAUTH_TIMEOUT_SECONDS = 2.0
+BUFFER_GQL_TIMEOUT_SECONDS = 6.0
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _YOUTUBE_HANDLE_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
@@ -333,6 +349,103 @@ def _configured_voice() -> str:
     return os.environ.get(GEMINI_LIVE_VOICE_ENV, DEFAULT_GEMINI_LIVE_VOICE).strip() or DEFAULT_GEMINI_LIVE_VOICE
 
 
+def _configured_thinking_level() -> str:
+    """Return validated Gemini 4 Live thinking level; defaults to MINIMAL for fastest TTFA."""
+    raw = os.environ.get(GEMINI_LIVE_THINKING_LEVEL_ENV, DEFAULT_GEMINI_LIVE_THINKING_LEVEL).strip().upper()
+    if raw in ALLOWED_GEMINI_LIVE_THINKING_LEVELS:
+        return raw
+    return DEFAULT_GEMINI_LIVE_THINKING_LEVEL
+
+
+def _configured_bounded_ms(env_name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def _configured_vad_prefix_padding_ms() -> int:
+    return _configured_bounded_ms(
+        GEMINI_LIVE_PREFIX_PADDING_MS_ENV,
+        DEFAULT_VAD_PREFIX_PADDING_MS,
+        MIN_VAD_PREFIX_PADDING_MS,
+        MAX_VAD_PREFIX_PADDING_MS,
+    )
+
+
+def _configured_vad_silence_duration_ms() -> int:
+    return _configured_bounded_ms(
+        GEMINI_LIVE_SILENCE_MS_ENV,
+        DEFAULT_VAD_SILENCE_DURATION_MS,
+        MIN_VAD_SILENCE_DURATION_MS,
+        MAX_VAD_SILENCE_DURATION_MS,
+    )
+
+
+def _build_gemini_live_setup(
+    *,
+    model: str,
+    voice_name: str,
+    system_prompt: str,
+    thinking_level: str | None = None,
+    prefix_padding_ms: int | None = None,
+    silence_duration_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build Gemini 4 Live BidiGenerateContent setup tuned for lowest latency & instant barge-in."""
+    level = (thinking_level or _configured_thinking_level()).strip().upper()
+    if level not in ALLOWED_GEMINI_LIVE_THINKING_LEVELS:
+        level = DEFAULT_GEMINI_LIVE_THINKING_LEVEL
+    prefix_ms = (
+        max(MIN_VAD_PREFIX_PADDING_MS, min(MAX_VAD_PREFIX_PADDING_MS, int(prefix_padding_ms)))
+        if prefix_padding_ms is not None
+        else _configured_vad_prefix_padding_ms()
+    )
+    silence_ms = (
+        max(MIN_VAD_SILENCE_DURATION_MS, min(MAX_VAD_SILENCE_DURATION_MS, int(silence_duration_ms)))
+        if silence_duration_ms is not None
+        else _configured_vad_silence_duration_ms()
+    )
+    return {
+        "setup": {
+            "model": model,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}},
+                },
+                "thinkingConfig": {
+                    "thinkingLevel": level,
+                },
+            },
+            "proactivity": {
+                "proactiveAudio": True,
+                "proactiveVideo": True,
+            },
+            "realtimeInputConfig": {
+                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
+                "automaticActivityDetection": {
+                    "disabled": False,
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "prefixPaddingMs": prefix_ms,
+                    "silenceDurationMs": silence_ms,
+                },
+            },
+            "contextWindowCompression": {
+                "slidingWindow": {},
+            },
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "tools": TOOL_DECLARATIONS,
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+        }
+    }
+
+
 def _configured_google_key(env_name: str) -> str:
     return os.environ.get(env_name, "").strip()
 
@@ -381,6 +494,8 @@ async def _fetch_google_oauth_status(
     user: Any,
     active_org: Any,
     storage_user_id: str | None,
+    *,
+    timeout: float = 4.0,
 ) -> list[dict[str, Any]]:
     """Read live per-actor Google OAuth status via MomoBot's browser-origin ConnectManager."""
     if user is None or active_org is None or not storage_user_id:
@@ -400,7 +515,7 @@ async def _fetch_google_oauth_status(
             ext_config = await asyncio.to_thread(ExtensionsConfig.from_file)
             if not ext_config.composio_me.enabled:
                 return _default_google_oauth_rows("connect_disabled")
-            raw_rows = await asyncio.wait_for(ConnectManager(ext_config).status(), timeout=4.0)
+            raw_rows = await asyncio.wait_for(ConnectManager(ext_config).status(), timeout=timeout)
         by_slug = {str(row.get("toolkit") or ""): row for row in raw_rows if isinstance(row, dict)}
         result: list[dict[str, Any]] = []
         for meta in _GOOGLE_OAUTH_TOOLKITS:
@@ -683,7 +798,7 @@ async def _check_youtube_channel_handle(raw_handle: str) -> dict[str, Any]:
     if not _YOUTUBE_HANDLE_RE.fullmatch(cleaned):
         return {"ok": False, "error": "Provide a valid YouTube handle (letters, numbers, dots, underscores, or dashes)."}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=BUFFER_GQL_TIMEOUT_SECONDS) as client:
             resp = await client.get(
                 GOOGLE_YOUTUBE_CHANNELS_API_URL,
                 params={"part": "snippet,statistics", "forHandle": f"@{cleaned}"},
@@ -793,6 +908,23 @@ def _read_shelf_excerpt_sync(storage_user_id: str | None, stored_relpath: str, n
         return ""
 
 
+def _read_shelf_excerpts_batch_sync(
+    storage_user_id: str | None,
+    doc_specs: list[tuple[str, str]],
+) -> list[str]:
+    """Read bounded UTF-8 shelf excerpts in a single worker-thread call instead of N sequential hops."""
+    excerpts: list[str] = []
+    used_chars = 0
+    for stored_relpath, name in doc_specs:
+        if used_chars >= MAX_TOTAL_DOC_CONTEXT_CHARS:
+            excerpts.append("")
+            continue
+        excerpt = _read_shelf_excerpt_sync(storage_user_id, stored_relpath, name)
+        used_chars += len(excerpt)
+        excerpts.append(excerpt)
+    return excerpts
+
+
 def _safe_buffer_workspace_bindings(org_id: str) -> tuple[str | None, list[str]]:
     """Safely read workspace Buffer org + allowed channel IDs without crashing when unset/malformed."""
     try:
@@ -839,7 +971,7 @@ async def _buffer_gql_request(query: str, variables: dict[str, Any] | None = Non
     payload: dict[str, Any] = {"query": query}
     if variables is not None:
         payload["variables"] = variables
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=BUFFER_GQL_TIMEOUT_SECONDS) as client:
         resp = await client.post(
             api_url,
             json=payload,
@@ -1144,18 +1276,14 @@ async def _load_workspace_context(
         if len(approval_rows) >= 15:
             break
 
+    doc_specs = [(doc.stored_relpath, doc.name) for doc in doc_rows]
+    excerpts, buffer_result = await asyncio.gather(
+        asyncio.to_thread(_read_shelf_excerpts_batch_sync, storage_user_id, doc_specs),
+        _fetch_workspace_buffer_drafts(org_id),
+    )
+
     docs_by_project: dict[str, list[dict[str, Any]]] = {}
-    used_chars = 0
-    for doc in doc_rows:
-        excerpt = ""
-        if used_chars < MAX_TOTAL_DOC_CONTEXT_CHARS:
-            excerpt = await asyncio.to_thread(
-                _read_shelf_excerpt_sync,
-                storage_user_id,
-                doc.stored_relpath,
-                doc.name,
-            )
-            used_chars += len(excerpt)
+    for doc, excerpt in zip(doc_rows, excerpts, strict=True):
         docs_by_project.setdefault(doc.project_id, []).append(
             {
                 "id": doc.id,
@@ -1186,7 +1314,7 @@ async def _load_workspace_context(
         for a in approval_rows
     ]
 
-    _, verified_gbp_channels, buffer_drafts = await _fetch_workspace_buffer_drafts(org_id)
+    _, verified_gbp_channels, buffer_drafts = buffer_result
     return {
         "workspace_id": org_id,
         "workspace_name": org_name,
@@ -1792,13 +1920,15 @@ class WorkspaceVoiceSessionState:
 
 
 def _connect_gemini_live(api_key: str):
-    """Open the upstream Gemini Live WebSocket using header-only authentication."""
+    """Open the upstream Gemini Live WebSocket with header-only auth and zero deflate lag."""
     return websockets.connect(
         GEMINI_LIVE_WS_URL,
         additional_headers={"x-goog-api-key": api_key},
         max_size=16 * 1024 * 1024,
+        compression=None,
         ping_interval=20,
-        open_timeout=15,
+        ping_timeout=10,
+        open_timeout=10,
     )
 
 
@@ -1967,76 +2097,99 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
         await websocket.close(code=4503, reason="Voice credentials unavailable")
         return
 
-    async with sf() as session:
-        context = await _load_workspace_context(session, allowed_org.id, allowed_org.name, storage_user_id)
-    google_oauth_toolkits = await _fetch_google_oauth_status(user, active_org, storage_user_id)
-
     model = _configured_model()
     voice_name = _configured_voice()
+    auto_greet = websocket.query_params.get("auto_greet", "1") != "0"
+    binary_audio = websocket.query_params.get("binary_audio", "0") == "1"
+
+    await websocket.accept()
+
+    async def _load_ctx() -> dict[str, Any]:
+        async with sf() as ctx_session:
+            return await _load_workspace_context(ctx_session, allowed_org.id, allowed_org.name, storage_user_id)
+
     async def _refresh_oauth() -> list[dict[str, Any]]:
         return await _fetch_google_oauth_status(user, active_org, storage_user_id)
 
-    state = WorkspaceVoiceSessionState(
-        workspace_id=context["workspace_id"],
-        workspace_name=context["workspace_name"],
-        projects=context["projects"],
-        approvals=context["approvals"],
-        bound_buffer_channels=context["bound_buffer_channels"],
-        buffer_drafts=context["buffer_drafts"],
-        google_oauth_toolkits=google_oauth_toolkits,
-        audit_target=websocket,
-        actor_user_id=str(user.id),
-        refresh_google_oauth=_refresh_oauth,
-    )
-
-    await websocket.accept()
-    with contextlib.suppress(Exception):
-        await record_audit_event(
-            websocket,
-            action="workspace_voice.session_started",
-            outcome="success",
-            actor_user_id=str(user.id),
-            organization_id=state.workspace_id,
-            target_type="organization",
-            target_id=state.workspace_id,
-            details={"voice": voice_name},
-        )
-    await websocket.send_json({"type": "state_update", "state": state.snapshot()})
-
-    auto_greet = websocket.query_params.get("auto_greet", "1") != "0"
-
+    state: WorkspaceVoiceSessionState | None = None
     try:
-        async with _connect_gemini_live(api_key) as gemini_ws:
-            setup_msg = {
-                "setup": {
-                    "model": model,
-                    "generationConfig": {
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": {
-                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}},
-                        },
-                    },
-                    "proactivity": {
-                        "proactiveAudio": True,
-                        "proactiveVideo": True,
-                    },
-                    "realtimeInputConfig": {
-                        "automaticActivityDetection": {
-                            "disabled": False,
-                            "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
-                            "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                            "prefixPaddingMs": 120,
-                            "silenceDurationMs": 420,
-                        }
-                    },
-                    "systemInstruction": {"parts": [{"text": _build_system_prompt(context, google_oauth_toolkits)}]},
-                    "tools": TOOL_DECLARATIONS,
-                    "inputAudioTranscription": {},
-                    "outputAudioTranscription": {},
-                }
-            }
-            await gemini_ws.send(json.dumps(setup_msg))
-            setup_reply = json.loads(await asyncio.wait_for(gemini_ws.recv(), timeout=15))
+        async with contextlib.AsyncExitStack() as stack:
+            # Parallelize workspace context (DB + Buffer), Composio OAuth, and upstream Gemini WS handshake.
+            # Track the Gemini context manager explicitly so sibling failures never leak an upstream socket.
+            gemini_cm = _connect_gemini_live(api_key)
+            gemini_entered = False
+
+            async def _enter_gemini():
+                nonlocal gemini_entered
+                ws_conn = await gemini_cm.__aenter__()
+                gemini_entered = True
+                return ws_conn
+
+            ctx_task = asyncio.create_task(_load_ctx())
+            oauth_task = asyncio.create_task(
+                _fetch_google_oauth_status(
+                    user,
+                    active_org,
+                    storage_user_id,
+                    timeout=STARTUP_OAUTH_TIMEOUT_SECONDS,
+                )
+            )
+            gemini_task = asyncio.create_task(_enter_gemini())
+            startup_tasks = (ctx_task, oauth_task, gemini_task)
+            try:
+                context, google_oauth_toolkits, gemini_ws = await asyncio.gather(*startup_tasks)
+                stack.push_async_exit(gemini_cm.__aexit__)
+            except BaseException:
+                for task in startup_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*startup_tasks, return_exceptions=True)
+                if gemini_entered:
+                    with contextlib.suppress(Exception):
+                        await gemini_cm.__aexit__(None, None, None)
+                raise
+
+            state = WorkspaceVoiceSessionState(
+                workspace_id=context["workspace_id"],
+                workspace_name=context["workspace_name"],
+                projects=context["projects"],
+                approvals=context["approvals"],
+                bound_buffer_channels=context["bound_buffer_channels"],
+                buffer_drafts=context["buffer_drafts"],
+                google_oauth_toolkits=google_oauth_toolkits,
+                audit_target=websocket,
+                actor_user_id=str(user.id),
+                refresh_google_oauth=_refresh_oauth,
+            )
+
+            setup_msg = _build_gemini_live_setup(
+                model=model,
+                voice_name=voice_name,
+                system_prompt=_build_system_prompt(context, google_oauth_toolkits),
+            )
+
+            async def _complete_gemini_setup() -> dict[str, Any]:
+                await gemini_ws.send(json.dumps(setup_msg))
+                return json.loads(await asyncio.wait_for(gemini_ws.recv(), timeout=12))
+
+            async def _send_initial_state_and_audit() -> None:
+                await websocket.send_json({"type": "state_update", "state": state.snapshot()})
+                with contextlib.suppress(Exception):
+                    await record_audit_event(
+                        websocket,
+                        action="workspace_voice.session_started",
+                        outcome="success",
+                        actor_user_id=str(user.id),
+                        organization_id=state.workspace_id,
+                        target_type="organization",
+                        target_id=state.workspace_id,
+                        details={"voice": voice_name},
+                    )
+
+            setup_reply, _ = await asyncio.gather(
+                _complete_gemini_setup(),
+                _send_initial_state_and_audit(),
+            )
             if "setupComplete" not in setup_reply:
                 await websocket.send_json({"type": "error", "message": "Live voice setup did not complete."})
                 await websocket.close(code=1011)
@@ -2050,6 +2203,8 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                     "workspace_name": state.workspace_name,
                     "consent": CONSENT_LINE,
                     "auto_greet": auto_greet,
+                    "binary_audio": binary_audio,
+                    "vad_silence_ms": setup_msg["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"],
                 }
             )
 
@@ -2063,6 +2218,10 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
             async def send_browser(payload: dict[str, Any]) -> None:
                 async with browser_send_lock:
                     await websocket.send_json(payload)
+
+            async def send_browser_bytes(raw_bytes: bytes) -> None:
+                async with browser_send_lock:
+                    await websocket.send_bytes(raw_bytes)
 
             if auto_greet:
                 doc_count = sum(len(p.get("documents") or []) for p in state.projects)
@@ -2084,48 +2243,93 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                     }
                 )
 
-            tool_queue: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue(maxsize=32)
-            tools_eof = asyncio.Event()
+            tool_queue: asyncio.Queue[list[dict[str, Any]] | None] = asyncio.Queue(maxsize=32)
+            refresh_task_holder: list[asyncio.Task[None] | None] = [None]
 
             async def tool_worker() -> None:
                 try:
                     while True:
-                        if tools_eof.is_set() and tool_queue.empty():
+                        calls = await tool_queue.get()
+                        if calls is None:
                             return
-                        get_task = asyncio.create_task(tool_queue.get())
-                        eof_task = asyncio.create_task(tools_eof.wait())
-                        done_q, pending_q = await asyncio.wait(
-                            {get_task, eof_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for pt in pending_q:
-                            pt.cancel()
-                        with contextlib.suppress(Exception):
-                            await asyncio.gather(*pending_q, return_exceptions=True)
-                        if get_task not in done_q or get_task.cancelled():
-                            if tool_queue.empty():
-                                return
-                            calls = tool_queue.get_nowait()
+                        responses: list[dict[str, Any]] = []
+                        # Run independent distinct tool calls concurrently while keeping same-name mutating calls ordered.
+                        distinct_names = len({str(fc.get("name") or "") for fc in calls}) == len(calls)
+                        if len(calls) > 1 and distinct_names:
+                            async def _exec_one(fc: dict[str, Any]) -> dict[str, Any]:
+                                fname = str(fc.get("name") or "")
+                                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                return await state.run_tool(fname, fargs)
+
+                            outcomes = await asyncio.gather(*(_exec_one(fc) for fc in calls), return_exceptions=True)
+                            for fc, outcome in zip(calls, outcomes, strict=True):
+                                if isinstance(outcome, asyncio.CancelledError):
+                                    raise outcome
+                                fname = str(fc.get("name") or "")
+                                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                if isinstance(outcome, BaseException):
+                                    err_name = _scrub_all_secrets(type(outcome).__name__)
+                                    logger.warning(
+                                        "Workspace voice tool execution failed: org=%s tool=%s err=%s",
+                                        state.workspace_id,
+                                        fname,
+                                        err_name,
+                                    )
+                                    result: dict[str, Any] = {"ok": False, "error": err_name}
+                                else:
+                                    result = outcome
+                                responses.append(
+                                    {
+                                        "id": fc.get("id"),
+                                        "name": fname,
+                                        "response": result,
+                                        "scheduling": "WHEN_IDLE",
+                                    }
+                                )
+                                await send_browser({"type": "tool_event", "name": fname, "args": fargs, "result": result})
                         else:
-                            calls = get_task.result()
-                        responses = []
-                        for fc in calls:
-                            call_id = fc.get("id")
-                            fname = str(fc.get("name") or "")
-                            fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                            result = await state.run_tool(fname, fargs)
-                            responses.append(
-                                {
-                                    "id": call_id,
-                                    "name": fname,
-                                    "response": result,
-                                    "scheduling": "WHEN_IDLE",
-                                }
-                            )
-                            await send_browser({"type": "tool_event", "name": fname, "args": fargs, "result": result})
-                        await send_browser({"type": "state_update", "state": state.snapshot()})
-                        with contextlib.suppress(websockets.ConnectionClosed):
-                            await send_gemini({"toolResponse": {"functionResponses": responses}})
+                            for fc in calls:
+                                call_id = fc.get("id")
+                                fname = str(fc.get("name") or "")
+                                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                try:
+                                    result = await state.run_tool(fname, fargs)
+                                except (WebSocketDisconnect, asyncio.CancelledError):
+                                    raise
+                                except Exception as exc:
+                                    err_name = _scrub_all_secrets(type(exc).__name__)
+                                    logger.warning(
+                                        "Workspace voice tool execution failed: org=%s tool=%s err=%s",
+                                        state.workspace_id,
+                                        fname,
+                                        err_name,
+                                    )
+                                    result = {"ok": False, "error": err_name}
+                                responses.append(
+                                    {
+                                        "id": call_id,
+                                        "name": fname,
+                                        "response": result,
+                                        "scheduling": "WHEN_IDLE",
+                                    }
+                                )
+                                await send_browser({"type": "tool_event", "name": fname, "args": fargs, "result": result})
+
+                        async def _reply_gemini() -> None:
+                            with contextlib.suppress(websockets.ConnectionClosed):
+                                await send_gemini({"toolResponse": {"functionResponses": responses}})
+
+                        await asyncio.gather(
+                            _reply_gemini(),
+                            send_browser({"type": "state_update", "state": state.snapshot()}),
+                        )
+                except (WebSocketDisconnect, asyncio.CancelledError):
+                    return
+
+            async def _run_refresh_state() -> None:
+                try:
+                    state.google_oauth_toolkits = await _fetch_google_oauth_status(user, active_org, storage_user_id)
+                    await send_browser({"type": "state_update", "state": state.snapshot()})
                 except (WebSocketDisconnect, asyncio.CancelledError):
                     return
 
@@ -2134,11 +2338,34 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 last_video_ts = 0.0
                 try:
                     while True:
-                        raw_text = await websocket.receive_text()
+                        ws_event = await websocket.receive()
+                        if ws_event.get("type") == "websocket.disconnect":
+                            return
                         frames += 1
                         if frames > MAX_WS_FRAMES_PER_SESSION:
                             await send_browser({"type": "error", "message": "Session frame limit reached."})
                             return
+
+                        raw_bytes = ws_event.get("bytes")
+                        if raw_bytes is not None:
+                            if 0 < len(raw_bytes) <= MAX_AUDIO_RAW_BYTES:
+                                await send_gemini(
+                                    {
+                                        "realtimeInput": {
+                                            "audio": {
+                                                "data": base64.b64encode(raw_bytes).decode("ascii"),
+                                                "mimeType": "audio/pcm;rate=16000",
+                                            }
+                                        }
+                                    }
+                                )
+                            else:
+                                await send_browser({"type": "error", "message": "Voice payload exceeded size limit."})
+                            continue
+
+                        raw_text = ws_event.get("text")
+                        if raw_text is None:
+                            continue
                         if len(raw_text.encode("utf-8")) > MAX_WS_TEXT_BYTES:
                             await send_browser({"type": "error", "message": "Voice payload exceeded size limit."})
                             continue
@@ -2180,9 +2407,14 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                             await send_gemini({"realtimeInput": {"text": clean_txt}})
                         elif kind == "audio_end":
                             await send_gemini({"realtimeInput": {"audioStreamEnd": True}})
+                        elif kind == "barge_in":
+                            # Client already flushed local speaker buffers; keep audio streaming cleanly into Gemini VAD.
+                            continue
                         elif kind == "refresh_state":
-                            state.google_oauth_toolkits = await _fetch_google_oauth_status(user, active_org, storage_user_id)
-                            await send_browser({"type": "state_update", "state": state.snapshot()})
+                            # Never block the mic audio receive loop on external OAuth status lookups.
+                            active_refresh = refresh_task_holder[0]
+                            if active_refresh is None or active_refresh.done():
+                                refresh_task_holder[0] = asyncio.create_task(_run_refresh_state())
                 except WebSocketDisconnect:
                     return
 
@@ -2192,6 +2424,10 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 try:
                     async for raw in gemini_ws:
                         data = json.loads(raw)
+                        if "goAway" in data:
+                            go_away = data.get("goAway") or {}
+                            await send_browser({"type": "go_away", "time_left": str(go_away.get("timeLeft") or "")})
+                            continue
                         if "toolCall" in data:
                             calls = (data["toolCall"] or {}).get("functionCalls") or []
                             if calls:
@@ -2203,25 +2439,39 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                         sc = data.get("serverContent")
                         if not isinstance(sc, dict):
                             continue
-                        if sc.get("interrupted") is True:
+                        interrupted = sc.get("interrupted") is True
+                        if interrupted:
                             await send_browser({"type": "interrupted"})
                         in_t = sc.get("inputTranscription")
                         if isinstance(in_t, dict) and in_t.get("text"):
                             await send_browser({"type": "input_transcript", "text": str(in_t["text"])})
+                        if interrupted:
+                            # Never forward stale modelTurn audio/output from an interrupted turn.
+                            continue
                         out_t = sc.get("outputTranscription")
                         if isinstance(out_t, dict) and out_t.get("text"):
                             await send_browser({"type": "output_transcript", "text": str(out_t["text"])})
                         mt = sc.get("modelTurn") or {}
                         for part in mt.get("parts") or []:
                             idata = (part or {}).get("inlineData") or {}
-                            if idata.get("data"):
-                                await send_browser({"type": "audio", "data": str(idata["data"])})
+                            audio_b64 = idata.get("data")
+                            if audio_b64:
+                                if binary_audio:
+                                    try:
+                                        pcm_bytes = base64.b64decode(str(audio_b64))
+                                    except Exception:
+                                        continue
+                                    if pcm_bytes:
+                                        await send_browser_bytes(pcm_bytes)
+                                else:
+                                    await send_browser({"type": "audio", "data": str(audio_b64)})
                         if sc.get("turnComplete") is True:
                             await send_browser({"type": "turn_complete"})
                 except websockets.ConnectionClosed:
                     pass
                 finally:
-                    tools_eof.set()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(tool_queue.put(None), timeout=1.0)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(t_tools, timeout=10.0)
 
@@ -2237,8 +2487,13 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                     task.cancel()
                 if not t_tools.done():
                     t_tools.cancel()
+                if refresh_task_holder[0] is not None and not refresh_task_holder[0].done():
+                    refresh_task_holder[0].cancel()
+                wait_tasks = [*pending, t_tools]
+                if refresh_task_holder[0] is not None:
+                    wait_tasks.append(refresh_task_holder[0])
                 with contextlib.suppress(Exception):
-                    await asyncio.gather(*pending, t_tools, return_exceptions=True)
+                    await asyncio.gather(*wait_tasks, return_exceptions=True)
                 for task in done:
                     if not task.cancelled():
                         exc = task.exception()
@@ -2249,15 +2504,15 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                                 _scrub_all_secrets(type(exc).__name__),
                             )
             finally:
-                for task in (t1, t2, t_tools):
-                    if not task.done():
+                for task in (t1, t2, t_tools, refresh_task_holder[0]):
+                    if task is not None and not task.done():
                         task.cancel()
         with contextlib.suppress(Exception):
             await websocket.close(code=1000)
     except Exception as exc:
         logger.warning(
             "Workspace voice bridge closed: org=%s err=%s",
-            state.workspace_id,
+            state.workspace_id if state is not None else allowed_org.id,
             _scrub_all_secrets(type(exc).__name__),
         )
         with contextlib.suppress(Exception):
