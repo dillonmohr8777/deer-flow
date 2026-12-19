@@ -1600,7 +1600,14 @@ export function WorkspaceVoiceDrawer({
             flushPendingTranscript("person");
             setLiveUserPreview("");
           }
-          awaitingBargeInClearRef.current = false;
+          // Do not clear awaitingBargeInClearRef on output_transcript: stale
+          // deltas from the interrupted turn may arrive before server `interrupted`.
+          if (
+            awaitingBargeInClearRef.current &&
+            performance.now() < bargeInSuppressUntilRef.current
+          ) {
+            return;
+          }
           lipSyncDriverRef.current?.pushTranscript(msg.text);
           pendingOutputRef.current += msg.text;
           setLatestCaption(pendingOutputRef.current.trim());

@@ -20,6 +20,9 @@ if TYPE_CHECKING:
 MIN_HOURLY_RATE_USD = 50.0
 MIN_FIXED_BUDGET_WITHOUT_RETAINER_USD = 500.0
 BELOW_FLOOR_REJECTION_REASON = "Below $50/hr minimum rate floor"
+MAX_IMPORT_TEXT_CHARS = 100_000
+MAX_GIG_DESCRIPTION_CHARS = 20_000
+MAX_PARSE_LINE_CHARS = 2_000
 
 UPWORK_OAUTH_TOKEN_URL = "https://www.upwork.com/api/v3/oauth2/token"
 UPWORK_GRAPHQL_URL = "https://api.upwork.com/graphql"
@@ -278,33 +281,44 @@ _KNOWN_SKILLS: tuple[str, ...] = (
 
 _RETAINER_SIGNAL_RE = re.compile(
     r"\b(retainer|ongoing|long[- ]term|monthly|per month|/mo|more than 6 months|3 to 6 months|"
-    r"phase 2|continuous|fractional|part[- ]time|full[- ]time|30\+?\s*hrs?/w|dedicated)\b",
+    r"phase 2|continuous|fractional|part[- ]time|full[- ]time|30\+?\s{0,2}hrs?/w|dedicated)\b",
     re.IGNORECASE,
 )
 
 _HOURLY_RANGE_RE = re.compile(
-    r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:-|to)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:/\s*hr|/\s*hour|per\s*hour|hourly)?",
+    r"\$\s{0,3}([0-9]{1,5}(?:\.[0-9]{1,2})?)\s{0,3}(?:-|to)\s{0,3}\$?\s{0,3}([0-9]{1,5}(?:\.[0-9]{1,2})?)"
+    r"(?:\s{0,3}(?:/\s{0,2}hr|/\s{0,2}hour|per\s{1,2}hour|hourly))?",
     re.IGNORECASE,
 )
 _HOURLY_SINGLE_RE = re.compile(
-    r"\$\s*([0-9]+(?:\.[0-9]+)?)\s*(?:/\s*hr|/\s*hour|per\s*hour|hourly)",
+    r"\$\s{0,3}([0-9]{1,5}(?:\.[0-9]{1,2})?)\s{0,3}(?:/\s{0,2}hr|/\s{0,2}hour|per\s{1,2}hour|hourly)",
     re.IGNORECASE,
 )
 _FIXED_BUDGET_RE = re.compile(
-    r"(?:est\.?\s*budget|fixed[- ]?price|budget)[:\s-]*\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?)\s*([kK])?",
+    r"(?:est\.?\s{1,2}budget|fixed[- ]?price|budget)[:\s-]{1,4}\$\s{0,3}([0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,9}(?:\.[0-9]{1,2})?)\s{0,2}([kK])?",
     re.IGNORECASE,
 )
 _GENERIC_DOLLAR_RE = re.compile(
-    r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?)\s*([kK])?",
+    r"\$\s{0,3}([0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,9}(?:\.[0-9]{1,2})?)\s{0,2}([kK])?",
 )
 _CLIENT_SPEND_RE = re.compile(
-    r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?)\s*([kKmM])?\+?\s*(?:total\s+)?spent",
+    r"\$\s{0,3}([0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,9}(?:\.[0-9]{1,2})?)\s{0,2}([kKmM])?\+?\s{1,3}(?:total\s{1,2})?spent\b",
     re.IGNORECASE,
 )
-_EST_HOURS_RE = re.compile(r"(?:est\.?|estimated|approx\.?)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:total\s+)?(?:hours|hrs)\b(?!\s*/\s*w)", re.IGNORECASE)
-_HRS_PER_WEEK_RE = re.compile(r"(\d+)\s*(?:\+|(?:-|to)\s*(\d+))?\s*hrs?\s*/\s*(?:week|wk)", re.IGNORECASE)
-_CONNECTS_RE = re.compile(r"(?:connects[:\s-]*)?(\d{1,3})\s*connects\b|connects[:\s-]+(\d{1,3})\b", re.IGNORECASE)
-_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_EST_HOURS_RE = re.compile(
+    r"(?<![\d.])(\d{1,5}(?:\.\d{1,2})?)\s{0,3}(?:total\s{1,2})?(?:hours|hrs)\b(?!\s{0,2}/\s{0,2}w)",
+    re.IGNORECASE,
+)
+_HRS_PER_WEEK_RE = re.compile(
+    r"(?<!\d)(\d{1,3})(?:\+|(?:\s{0,2}(?:-|to)\s{0,2})(\d{1,3}))?\s{0,3}hrs?\s{0,2}/\s{0,2}(?:week|wk)\b",
+    re.IGNORECASE,
+)
+_CONNECTS_RE = re.compile(
+    r"(?<!\d)(\d{1,3})\s{0,3}connects\b|\bconnects[:\s-]{1,4}(\d{1,3})\b",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://[^\s<>\"']{1,1000}", re.IGNORECASE)
+_RAW_GIG_SPLIT_RE = re.compile(r"\n[ \t]{0,16}-{3,64}[ \t]{0,16}\n")
 
 
 def _clean_prose(text: str) -> str:
@@ -396,31 +410,32 @@ def _pick_specialized_track(title: str, description: str, skills: list[str]) -> 
 
 
 def _parse_raw_gig_block(block: str) -> dict[str, Any]:
-    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    bounded = block[:MAX_GIG_DESCRIPTION_CHARS]
+    lines = [line.strip()[:MAX_PARSE_LINE_CHARS] for line in bounded.splitlines() if line.strip()]
     title = ""
     for line in lines:
-        cleaned = re.sub(r"^(?:title|job)\s*:\s*", "", line, flags=re.IGNORECASE).strip()
+        cleaned = re.sub(r"^(?:title|job)\s{0,2}:\s{0,2}", "", line, flags=re.IGNORECASE).strip()
         if cleaned and not cleaned.lower().startswith(("http://", "https://", "posted ", "hourly", "fixed-price", "payment ")):
             title = cleaned[:180]
             break
     if not title:
         title = (lines[0][:180] if lines else "Upwork Opportunity")
 
-    lower = block.lower()
+    lower = bounded.lower()
     hourly_min: float | None = None
     hourly_max: float | None = None
     fixed_budget: float | None = None
     budget_type = "hourly"
 
-    is_hourly_hint = bool(re.search(r"\bhourly\b|/\s*hr|/\s*hour|per\s*hour", lower))
-    is_fixed_hint = bool(re.search(r"\bfixed[- ]?price\b|\best\.?\s*budget\b|\bbudget\s*[:$-]", lower))
+    is_hourly_hint = bool(re.search(r"\bhourly\b|/\s{0,2}hr|/\s{0,2}hour|per\s{1,2}hour", lower))
+    is_fixed_hint = bool(re.search(r"\bfixed[- ]?price\b|\best\.?\s{1,2}budget\b|\bbudget\s{0,2}[:$-]", lower))
 
-    range_match = _HOURLY_RANGE_RE.search(block)
-    single_hourly_match = _HOURLY_SINGLE_RE.search(block)
-    fixed_match = _FIXED_BUDGET_RE.search(block)
+    range_match = _HOURLY_RANGE_RE.search(bounded)
+    single_hourly_match = _HOURLY_SINGLE_RE.search(bounded)
+    fixed_match = _FIXED_BUDGET_RE.search(bounded)
 
     range_has_hourly_unit = bool(
-        range_match and re.search(r"/\s*hr|/\s*hour|per\s*hour|hourly", range_match.group(0), re.IGNORECASE)
+        range_match and re.search(r"/\s{0,2}hr|/\s{0,2}hour|per\s{1,2}hour|hourly", range_match.group(0), re.IGNORECASE)
     )
     use_range_as_hourly = bool(
         range_match
@@ -447,22 +462,22 @@ def _parse_raw_gig_block(block: str) -> dict[str, Any]:
         fixed_budget = _parse_money_with_suffix(fixed_match.group(1), fixed_match.group(2))
     elif is_fixed_hint:
         budget_type = "fixed"
-        for m in _GENERIC_DOLLAR_RE.finditer(block):
-            tail = block[m.end() : m.end() + 20].lower()
+        for m in _GENERIC_DOLLAR_RE.finditer(bounded):
+            tail = bounded[m.end() : m.end() + 20].lower()
             if "spent" in tail:
                 continue
             fixed_budget = _parse_money_with_suffix(m.group(1), m.group(2))
             break
 
-    spend_match = _CLIENT_SPEND_RE.search(block)
+    spend_match = _CLIENT_SPEND_RE.search(bounded)
     client_spend = _parse_money_with_suffix(spend_match.group(1), spend_match.group(2)) if spend_match else 0.0
 
     payment_verified = "payment verified" in lower or ("verified" in lower and "unverified" not in lower)
 
-    est_hours_match = _EST_HOURS_RE.search(block)
+    est_hours_match = _EST_HOURS_RE.search(bounded)
     estimated_hours = float(est_hours_match.group(1)) if est_hours_match else None
 
-    hrs_wk_match = _HRS_PER_WEEK_RE.search(block)
+    hrs_wk_match = _HRS_PER_WEEK_RE.search(bounded)
     hours_per_week: float | None = None
     if hrs_wk_match:
         low_h = float(hrs_wk_match.group(1))
@@ -480,13 +495,13 @@ def _parse_raw_gig_block(block: str) -> dict[str, Any]:
             break
 
     connects_required = 12
-    conn_match = _CONNECTS_RE.search(block)
+    conn_match = _CONNECTS_RE.search(bounded)
     if conn_match:
         raw_c = conn_match.group(1) or conn_match.group(2)
         if raw_c:
             connects_required = int(raw_c)
 
-    url_match = _URL_RE.search(block)
+    url_match = _URL_RE.search(bounded)
     url = url_match.group(0).rstrip(".,);") if url_match else ""
 
     skills_line = ""
@@ -495,11 +510,11 @@ def _parse_raw_gig_block(block: str) -> dict[str, Any]:
             skills_line = line.split(":", 1)[1].strip()
             break
 
-    skills = _coerce_skills(skills_line, fallback_text=block)
+    skills = _coerce_skills(skills_line, fallback_text=bounded)
 
     return {
         "title": title,
-        "description": block.strip(),
+        "description": bounded.strip(),
         "budget_type": budget_type,
         "hourly_min_usd": hourly_min,
         "hourly_max_usd": hourly_max,
@@ -523,7 +538,7 @@ def _parse_hours_per_week(raw: Any) -> tuple[float | None, str]:
         if math.isfinite(val) and val > 0:
             return round(val, 1), f"{val:g} hrs/week"
         return None, ""
-    text = str(raw).strip()
+    text = str(raw).strip()[:200]
     if not text:
         return None, ""
     lower = text.lower()
@@ -536,7 +551,7 @@ def _parse_hours_per_week(raw: Any) -> tuple[float | None, str]:
         low_h = float(m.group(1))
         high_h = float(m.group(2)) if m.group(2) else low_h
         return round((low_h + high_h) / 2.0, 1), text
-    nums = re.findall(r"\d+(?:\.\d+)?", text)
+    nums = re.findall(r"\d{1,3}(?:\.\d{1,2})?", text)
     if nums:
         vals = [float(n) for n in nums[:2]]
         return round(sum(vals) / len(vals), 1), text
@@ -548,7 +563,14 @@ def _evaluate_gig(raw: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any
     if not title:
         raise ToolsError("invalid_gig", "Upwork gig title is required.", status_code=400)
 
-    description = _clean_prose(str(raw.get("description") or "").strip())
+    raw_description = str(raw.get("description") or "").strip()
+    if len(raw_description) > MAX_GIG_DESCRIPTION_CHARS:
+        raise ToolsError(
+            "input_too_large",
+            f"Gig description exceeds maximum length of {MAX_GIG_DESCRIPTION_CHARS} characters.",
+            status_code=422,
+        )
+    description = _clean_prose(raw_description)
     duration = str(raw.get("duration") or "").strip()
     url = str(raw.get("url") or raw.get("job_url") or "").strip()
     client_name = str(raw.get("client_name") or "").strip()
@@ -631,8 +653,18 @@ def _evaluate_gig(raw: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any
         else f"Below ${floor:.0f}/hr minimum rate floor"
     )
 
-    if budget_type == "hourly":
-        rates = [r for r in (hourly_min, hourly_max) if r is not None and r >= 0]
+    has_negative_numeric = any(
+        val is not None and val < 0
+        for val in (hourly_min, hourly_max, fixed_budget, estimated_hours)
+    )
+    if has_negative_numeric:
+        below_rate_floor = True
+        rejection_reason = floor_reason
+        if budget_type == "hourly":
+            neg_rates = [r for r in (hourly_min, hourly_max) if r is not None]
+            effective_hourly = min(neg_rates) if neg_rates else None
+    elif budget_type == "hourly":
+        rates = [r for r in (hourly_min, hourly_max) if r is not None]
         if rates:
             effective_hourly = max(rates)
             if effective_hourly < floor:
@@ -1092,7 +1124,9 @@ class UpworkEngine:
             elif not t_val.startswith("••••"):
                 self._store.set_secret(owner_scope, _UPWORK_NAMESPACE, _ACCESS_TOKEN_KEY, t_val)
 
-        raw_refresh = payload.get("refresh_token") or payload.get("upwork_refresh_token")
+        raw_refresh = payload.get("refresh_token")
+        if raw_refresh is None:
+            raw_refresh = payload.get("upwork_refresh_token")
         if raw_refresh is not None:
             r_val = str(raw_refresh).strip()
             if r_val == "":
@@ -1342,19 +1376,35 @@ class UpworkEngine:
                 if isinstance(item, dict):
                     candidates.append(item)
 
-        if raw_text and str(raw_text).strip():
-            blocks = [b.strip() for b in re.split(r"\n\s*---+\s*\n", str(raw_text).strip()) if b.strip()]
-            for block in blocks:
-                candidates.append(_parse_raw_gig_block(block))
+        if raw_text is not None:
+            raw_text_str = str(raw_text)
+            if len(raw_text_str) > MAX_IMPORT_TEXT_CHARS:
+                raise ToolsError(
+                    "input_too_large",
+                    f"raw_text exceeds maximum length of {MAX_IMPORT_TEXT_CHARS} characters.",
+                    status_code=422,
+                )
+            if raw_text_str.strip():
+                blocks = [b.strip() for b in _RAW_GIG_SPLIT_RE.split(raw_text_str.strip()) if b.strip()]
+                for block in blocks:
+                    candidates.append(_parse_raw_gig_block(block))
 
-        if csv_text and str(csv_text).strip():
-            reader = csv.DictReader(io.StringIO(str(csv_text).strip()))
-            for row in reader:
-                if not isinstance(row, dict):
-                    continue
-                cleaned = {str(k).strip().lower(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
-                if cleaned.get("title"):
-                    candidates.append(cleaned)
+        if csv_text is not None:
+            csv_text_str = str(csv_text)
+            if len(csv_text_str) > MAX_IMPORT_TEXT_CHARS:
+                raise ToolsError(
+                    "input_too_large",
+                    f"csv_text exceeds maximum length of {MAX_IMPORT_TEXT_CHARS} characters.",
+                    status_code=422,
+                )
+            if csv_text_str.strip():
+                reader = csv.DictReader(io.StringIO(csv_text_str.strip()))
+                for row in reader:
+                    if not isinstance(row, dict):
+                        continue
+                    cleaned = {str(k).strip().lower(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
+                    if cleaned.get("title"):
+                        candidates.append(cleaned)
 
         if not candidates:
             raise ToolsError(

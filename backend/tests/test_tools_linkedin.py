@@ -768,3 +768,216 @@ def test_brand_hygiene_zero_banned_strings_or_em_dashes_in_backend_core():
         text = path.read_text(encoding="utf-8")
         assert banned_brand not in text.upper(), f"Banned token in {path}"
         assert "\u2014" not in text, f"Em dash found in {path}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Pool B Regression Tests (Reactivation Guard, Opt-Out Priority,
+#    Cross-Campaign Suppression, Masked Secret Guard, Malformed expires_in,
+#    HTML Export CSP/nosniff Headers)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_reactivation_guard_supersedes_staged_sibling_on_sent_and_409s_on_conflict(tmp_path: Path):
+    engine = LinkedInEngine(_make_store(tmp_path))
+    owner = compute_owner_scope("u-react", "org-react", "u-react")
+    cmp = engine.create_campaign(
+        owner,
+        {
+            "name": "Reactivation Guard",
+            "daily_cap": 10,
+            "steps": [{"step_order": 1, "action_type": "connection_request", "delay_days": 0, "template": "Hi {first_name}"}],
+        },
+    )
+    engine.import_prospects(
+        owner,
+        cmp["id"],
+        prospects=[
+            {"first_name": "Alice", "linkedin_url": "https://www.linkedin.com/in/alice-react"},
+            {"first_name": "Bob", "linkedin_url": "https://www.linkedin.com/in/bob-react"},
+            {"first_name": "Cara", "linkedin_url": "https://www.linkedin.com/in/cara-react"},
+        ],
+    )
+    s1 = engine.stage_campaign(owner, cmp["id"], step_order=1)
+    by_name_1 = {i["prospect_first_name"]: i for i in s1["intents"]}
+
+    # Mark all 3 initial intents as not_sent (active=0) and stage fresh retries (active=1)
+    for name in ("Alice", "Bob", "Cara"):
+        r_ns = engine.record_outcome(owner, by_name_1[name]["id"], "not_sent")
+        assert r_ns["active"] is False
+
+    s2 = engine.stage_campaign(owner, cmp["id"], step_order=1)
+    assert s2["staged"] == 3
+    by_name_2 = {i["prospect_first_name"]: i for i in s2["intents"]}
+
+    # Case 1: Late `sent` on inactive Alice intent supersedes staged sibling B without IntegrityError
+    alice_sent = engine.record_outcome(owner, by_name_1["Alice"]["id"], "sent", evidence="late delivery")
+    assert alice_sent["status"] == "sent"
+    assert alice_sent["active"] is True
+    alice_intents = {i["id"]: i for i in engine.list_intents(owner, campaign_id=cmp["id"]) if i["prospect_first_name"] == "Alice"}
+    assert alice_intents[by_name_2["Alice"]["id"]]["status"] == "superseded"
+    assert alice_intents[by_name_2["Alice"]["id"]]["active"] is False
+    assert sum(1 for i in alice_intents.values() if i["active"]) == 1
+
+    # Case 2: Reactivating inactive Bob intent with `approved` while staged sibling exists -> 409 active_intent_exists
+    with pytest.raises(ToolsError) as bob_err:
+        engine.record_outcome(owner, by_name_1["Bob"]["id"], "approved")
+    assert bob_err.value.code == "active_intent_exists"
+    assert bob_err.value.status_code == 409
+
+    # And if Bob's sibling is already `sent`, even `sent` on inactive intent A -> 409 active_intent_exists
+    engine.record_outcome(owner, by_name_2["Bob"]["id"], "sent")
+    with pytest.raises(ToolsError) as bob_sent_err:
+        engine.record_outcome(owner, by_name_1["Bob"]["id"], "sent")
+    assert bob_sent_err.value.code == "active_intent_exists"
+    assert bob_sent_err.value.status_code == 409
+
+    # Case 3: Late-event suppressed branch (Cara opted out on sibling B, late `sent` arrives on inactive A) -> 409 (never 500)
+    engine.record_outcome(owner, by_name_2["Cara"]["id"], "opted_out")
+    with pytest.raises(ToolsError) as cara_err:
+        engine.record_outcome(owner, by_name_1["Cara"]["id"], "sent")
+    assert cara_err.value.code == "active_intent_exists"
+    assert cara_err.value.status_code == 409
+
+
+def test_p2_opted_out_never_downgraded_to_replied_and_suppresses_cross_campaign(tmp_path: Path):
+    engine = LinkedInEngine(_make_store(tmp_path))
+    owner_a = compute_owner_scope("u-opt-a", "org-opt-a", "u-opt-a")
+    owner_b = compute_owner_scope("u-opt-b", "org-opt-b", "u-opt-b")
+
+    cmp1 = engine.create_campaign(
+        owner_a,
+        {
+            "name": "Campaign 1",
+            "daily_cap": 10,
+            "steps": [{"step_order": 1, "action_type": "connection_request", "delay_days": 0, "template": "Hi {first_name}"}],
+        },
+    )
+    engine.import_prospects(
+        owner_a,
+        cmp1["id"],
+        prospects=[
+            {
+                "first_name": "Nora",
+                "email": "nora@example.test",
+                "linkedin_url": "https://www.linkedin.com/in/nora-optout/",
+            }
+        ],
+    )
+    staged1 = engine.stage_campaign(owner_a, cmp1["id"], step_order=1)
+    intent1 = staged1["intents"][0]
+
+    # Mark opted_out, then record a later `replied` -> prospect must remain opted_out (never downgraded)
+    r_opt = engine.record_outcome(owner_a, intent1["id"], "opted_out", evidence="Stop messaging")
+    assert r_opt["prospect"]["status"] == "opted_out"
+    assert r_opt["prospect"]["suppression_reason"] == "opted_out"
+
+    r_rep = engine.record_outcome(owner_a, intent1["id"], "replied", evidence="replied stop")
+    assert r_rep["prospect"]["suppressed"] is True
+    assert r_rep["prospect"]["status"] == "opted_out"
+    assert r_rep["prospect"]["suppression_reason"] == "opted_out"
+
+    # Importing Nora into a brand new campaign (matched by URL or by email) must stay suppressed at stage time
+    cmp2 = engine.create_campaign(
+        owner_a,
+        {
+            "name": "Campaign 2",
+            "daily_cap": 10,
+            "steps": [{"step_order": 1, "action_type": "connection_request", "delay_days": 0, "template": "New pitch {first_name}"}],
+        },
+    )
+    engine.import_prospects(
+        owner_a,
+        cmp2["id"],
+        prospects=[
+            {
+                "first_name": "Nora URL Match",
+                "linkedin_url": "http://linkedin.com/in/nora-optout?trk=reimport",
+            },
+            {
+                "first_name": "Nora Email Match",
+                "email": "NORA@EXAMPLE.TEST",
+            },
+            {
+                "first_name": "Fresh Contact",
+                "email": "fresh@example.test",
+                "linkedin_url": "https://www.linkedin.com/in/fresh-lead",
+            },
+        ],
+    )
+    staged2 = engine.stage_campaign(owner_a, cmp2["id"], step_order=1)
+    assert staged2["staged"] == 1
+    assert staged2["suppressed"] == 2
+    assert staged2["intents"][0]["prospect_first_name"] == "Fresh Contact"
+
+    # Owner B is isolated from Owner A's suppression (U2)
+    cmp_b = engine.create_campaign(
+        owner_b,
+        {
+            "name": "Owner B Campaign",
+            "daily_cap": 10,
+            "steps": [{"step_order": 1, "action_type": "connection_request", "delay_days": 0, "template": "Hi {first_name}"}],
+        },
+    )
+    engine.import_prospects(
+        owner_b,
+        cmp_b["id"],
+        prospects=[{"first_name": "Nora", "email": "nora@example.test", "linkedin_url": "https://www.linkedin.com/in/nora-optout"}],
+    )
+    staged_b = engine.stage_campaign(owner_b, cmp_b["id"], step_order=1)
+    assert staged_b["staged"] == 1
+
+
+@pytest.mark.asyncio
+async def test_p2_masked_secret_roundtrip_and_malformed_expires_in_safe(tmp_path: Path):
+    store = _make_store(tmp_path)
+
+    def bad_expires_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://www.linkedin.com/oauth/v2/accessToken":
+            return httpx.Response(
+                200,
+                json={"access_token": "-".join(["demo", "safe", "val"]), "expires_in": "not-an-int"},
+            )
+        if str(request.url) == "https://api.linkedin.com/v2/userinfo":
+            return httpx.Response(200, json={"sub": "sub1", "name": "Test User"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_expires_handler)) as client:
+        engine = LinkedInEngine(store, http_client=client)
+        owner = compute_owner_scope("u-mask", "org-mask", "u-mask")
+        demo_secret = "-".join(["demo", "val", "9876"])
+
+        engine.update_config(owner, {"client_id": "cid-1", "client_secret": demo_secret}, "https://example.test")
+        # Round-tripping the masked preview must NOT overwrite the real secret
+        engine.update_config(owner, {"client_secret": "••••9876", "seats_replaced": 2}, "https://example.test")
+        assert store.get_secret(owner, "linkedin", "client_secret") == demo_secret
+
+        started = engine.start_oauth(owner, "https://example.test")
+        cb = await engine.handle_callback(owner, code="ok", state=started["state"])
+        assert cb["connected"] is True
+        assert cb["token_expires_at"]
+
+
+def test_p2_rfp_html_export_sets_sandbox_csp_and_nosniff_headers(tools_test_app):
+    app, _ = tools_test_app
+    client = TestClient(app, cookies={"access_token": "valid-session"})
+
+    created = client.post(
+        "/api/tools/rfps",
+        json={
+            "title": "Defense In Depth RFP",
+            "client_name": "Taylor",
+            "client_company": "Keystone Health",
+            "raw_rfp_text": "Must deliver AI voice workflow and CRM sync within 30 days. Budget $25,000.",
+        },
+    )
+    assert created.status_code == 200
+    rfp_id = created.json()["id"]
+
+    exported = client.get(f"/api/tools/rfps/{rfp_id}/export?format=html")
+    assert exported.status_code == 200
+    assert exported.headers.get("cache-control") == "private, no-store"
+    assert (
+        exported.headers.get("content-security-policy")
+        == "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+    )
+    assert exported.headers.get("x-content-type-options") == "nosniff"

@@ -2115,16 +2115,39 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
     try:
         async with contextlib.AsyncExitStack() as stack:
             # Parallelize workspace context (DB + Buffer), Composio OAuth, and upstream Gemini WS handshake.
-            context, google_oauth_toolkits, gemini_ws = await asyncio.gather(
-                _load_ctx(),
+            # Track the Gemini context manager explicitly so sibling failures never leak an upstream socket.
+            gemini_cm = _connect_gemini_live(api_key)
+            gemini_entered = False
+
+            async def _enter_gemini():
+                nonlocal gemini_entered
+                ws_conn = await gemini_cm.__aenter__()
+                gemini_entered = True
+                return ws_conn
+
+            ctx_task = asyncio.create_task(_load_ctx())
+            oauth_task = asyncio.create_task(
                 _fetch_google_oauth_status(
                     user,
                     active_org,
                     storage_user_id,
                     timeout=STARTUP_OAUTH_TIMEOUT_SECONDS,
-                ),
-                stack.enter_async_context(_connect_gemini_live(api_key)),
+                )
             )
+            gemini_task = asyncio.create_task(_enter_gemini())
+            startup_tasks = (ctx_task, oauth_task, gemini_task)
+            try:
+                context, google_oauth_toolkits, gemini_ws = await asyncio.gather(*startup_tasks)
+                stack.push_async_exit(gemini_cm.__aexit__)
+            except BaseException:
+                for task in startup_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*startup_tasks, return_exceptions=True)
+                if gemini_entered:
+                    with contextlib.suppress(Exception):
+                        await gemini_cm.__aexit__(None, None, None)
+                raise
 
             state = WorkspaceVoiceSessionState(
                 workspace_id=context["workspace_id"],
@@ -2233,14 +2256,28 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                         # Run independent distinct tool calls concurrently while keeping same-name mutating calls ordered.
                         distinct_names = len({str(fc.get("name") or "") for fc in calls}) == len(calls)
                         if len(calls) > 1 and distinct_names:
-                            async def _exec_one(fc: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+                            async def _exec_one(fc: dict[str, Any]) -> dict[str, Any]:
                                 fname = str(fc.get("name") or "")
                                 fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                                res = await state.run_tool(fname, fargs)
-                                return fc, fname, fargs, res
+                                return await state.run_tool(fname, fargs)
 
-                            results = await asyncio.gather(*(_exec_one(fc) for fc in calls))
-                            for fc, fname, fargs, result in results:
+                            outcomes = await asyncio.gather(*(_exec_one(fc) for fc in calls), return_exceptions=True)
+                            for fc, outcome in zip(calls, outcomes, strict=True):
+                                if isinstance(outcome, asyncio.CancelledError):
+                                    raise outcome
+                                fname = str(fc.get("name") or "")
+                                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                if isinstance(outcome, BaseException):
+                                    err_name = _scrub_all_secrets(type(outcome).__name__)
+                                    logger.warning(
+                                        "Workspace voice tool execution failed: org=%s tool=%s err=%s",
+                                        state.workspace_id,
+                                        fname,
+                                        err_name,
+                                    )
+                                    result: dict[str, Any] = {"ok": False, "error": err_name}
+                                else:
+                                    result = outcome
                                 responses.append(
                                     {
                                         "id": fc.get("id"),
@@ -2255,7 +2292,19 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                                 call_id = fc.get("id")
                                 fname = str(fc.get("name") or "")
                                 fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                                result = await state.run_tool(fname, fargs)
+                                try:
+                                    result = await state.run_tool(fname, fargs)
+                                except (WebSocketDisconnect, asyncio.CancelledError):
+                                    raise
+                                except Exception as exc:
+                                    err_name = _scrub_all_secrets(type(exc).__name__)
+                                    logger.warning(
+                                        "Workspace voice tool execution failed: org=%s tool=%s err=%s",
+                                        state.workspace_id,
+                                        fname,
+                                        err_name,
+                                    )
+                                    result = {"ok": False, "error": err_name}
                                 responses.append(
                                     {
                                         "id": call_id,

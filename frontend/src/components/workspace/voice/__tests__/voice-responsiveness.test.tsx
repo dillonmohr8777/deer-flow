@@ -476,8 +476,13 @@ describe("WorkspaceVoiceDrawer live responsiveness, binary audio, and instant ba
       );
     });
 
-    // Stale in-flight audio arriving BEFORE server `interrupted` is suppressed (no stutter!).
+    // Stale output_transcript AND stale in-flight audio arriving BEFORE server `interrupted`
+    // must NOT clear barge-in suppression or leak interrupted audio back into playback!
     act(() => {
+      ws.emitJson({
+        type: "output_transcript",
+        text: "stale trailing fragment from interrupted turn",
+      });
       ws.emitBinary(pcm24k);
     });
     expect(playCtx.sources.length).toBe(1);

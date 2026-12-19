@@ -739,13 +739,17 @@ async def rfp_export(
     except ToolsError as exc:
         _raise_http(exc)
     safe_name = _safe_filename(filename, f"rfp-{rfp_id}.html")
+    headers = {
+        "Content-Disposition": f'inline; filename="{safe_name}"',
+        "Cache-Control": "private, no-store",
+    }
+    if fmt.strip().lower() == "html" or media_type.lower().startswith("text/html"):
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+        headers["X-Content-Type-Options"] = "nosniff"
     return Response(
         content=content,
         media_type=media_type,
-        headers={
-            "Content-Disposition": f'inline; filename="{safe_name}"',
-            "Cache-Control": "private, no-store",
-        },
+        headers=headers,
     )
 
 

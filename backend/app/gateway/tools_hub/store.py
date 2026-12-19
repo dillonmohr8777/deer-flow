@@ -9,6 +9,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -231,25 +232,40 @@ def _load_or_create_local_key(key_dir: Path) -> str:
         content = key_file.read_text(encoding="utf-8").strip()
         if content:
             return content
+
     generated = secrets.token_urlsafe(48)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    tmp_file = key_dir / f"{_KEY_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        fd = os.open(str(key_file), flags, 0o600)
         try:
             os.write(fd, (generated + "\n").encode("utf-8"))
+            os.fsync(fd)
         finally:
             os.close(fd)
-        return generated
-    except FileExistsError:
-        content = key_file.read_text(encoding="utf-8").strip()
-        if content:
-            return content
-        key_file.write_text(generated + "\n", encoding="utf-8")
         try:
-            os.chmod(key_file, 0o600)
+            os.link(str(tmp_file), str(key_file))
+            return generated
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            tmp_file.unlink(missing_ok=True)
         except OSError:
             pass
-        return generated
+
+    # Another worker created the key file concurrently; never overwrite it.
+    for _ in range(5):
+        if key_file.exists():
+            content = key_file.read_text(encoding="utf-8").strip()
+            if content:
+                return content
+        time.sleep(0.01)
+
+    raise ToolsError(
+        "vault_key_unreadable",
+        "Local Tools Hub vault key file exists but is empty or unreadable",
+        status_code=500,
+    )
 
 
 def _derive_fernet(db_path: Path, explicit_key: str | None = None) -> Fernet:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -843,4 +844,116 @@ def test_upwork_adversarial_edge_cases(tmp_path: Path) -> None:
     assert res3["skipped_below_floor"] == 1
     assert res3["gigs"][0]["below_rate_floor"] is True
     assert "$75/hr" in res3["gigs"][0]["rejection_reason"]
+
+
+@pytest.mark.asyncio
+async def test_pool_b_redos_input_caps_negative_rates_refresh_clear_and_ghl_ints(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    owner = compute_owner_scope("pool-b-sec", "org-sec", "pool-b-sec")
+    rfp_engine = RfpEngine(store=store)
+    upwork = UpworkEngine(store=store)
+
+    # 1. ReDoS regression: pathological whitespace/digit payloads complete in < 0.2s
+    redos_rfp_payload = ("a" + " " * 20_000 + "%\n") + ("9" * 20_000 + " hours\n") + ("$" + " " * 10_000 + "9" * 10_000)
+    t0 = time.monotonic()
+    rfp = rfp_engine.create_rfp(owner, {"title": "ReDoS Safety RFP", "raw_rfp_text": redos_rfp_payload})
+    rfp_elapsed = time.monotonic() - t0
+    assert rfp["id"].startswith("rfp_")
+    assert rfp_elapsed < 0.2, f"RFP analysis took {rfp_elapsed:.3f}s (expected < 0.2s)"
+
+    t1 = time.monotonic()
+    upw_redos = upwork.import_gigs(
+        owner,
+        raw_text="ReDoS Safety Gig\n" + ("a" + " " * 15_000 + "%\n") + ("9" * 15_000 + " hrs/week\n"),
+    )
+    upw_elapsed = time.monotonic() - t1
+    assert upw_redos["imported"] == 1
+    assert upw_elapsed < 0.2, f"Upwork raw_text parse took {upw_elapsed:.3f}s (expected < 0.2s)"
+
+    # 2. Input size caps (> 100k raw_rfp_text / raw_text / csv_text, > 20k gig description) raise 422
+    with pytest.raises(ToolsError) as rfp_cap:
+        rfp_engine.create_rfp(owner, {"title": "Oversized RFP", "raw_rfp_text": "x" * 100_001})
+    assert rfp_cap.value.status_code == 422
+    assert rfp_cap.value.code == "input_too_large"
+
+    with pytest.raises(ToolsError) as raw_cap:
+        upwork.import_gigs(owner, raw_text="x" * 100_001)
+    assert raw_cap.value.status_code == 422
+    assert raw_cap.value.code == "input_too_large"
+
+    with pytest.raises(ToolsError) as csv_cap:
+        upwork.import_gigs(owner, csv_text="title\n" + "x" * 100_001)
+    assert csv_cap.value.status_code == 422
+    assert csv_cap.value.code == "input_too_large"
+
+    with pytest.raises(ToolsError) as desc_cap:
+        upwork.import_gigs(owner, gigs=[{"title": "Huge Desc", "description": "d" * 20_001}])
+    assert desc_cap.value.status_code == 422
+    assert desc_cap.value.code == "input_too_large"
+
+    # 3. Negative rates / budgets / hours NEVER slip through as qualified
+    neg_imp = upwork.import_gigs(
+        owner,
+        gigs=[
+            {"title": "Negative Hourly Rate", "contract_type": "hourly", "hourly_rate_usd": -5},
+            {"title": "Negative Min High Max", "contract_type": "hourly", "hourly_min_usd": -5, "hourly_max_usd": 120},
+            {
+                "title": "Negative Fixed Budget With Retainer",
+                "contract_type": "fixed",
+                "fixed_budget_usd": -500,
+                "duration": "More than 6 months ongoing retainer",
+            },
+            {
+                "title": "Negative Estimated Hours",
+                "contract_type": "fixed",
+                "fixed_budget_usd": 3000,
+                "estimated_hours": -10,
+            },
+        ],
+    )
+    assert neg_imp["imported"] == 4
+    assert neg_imp["qualified"] == 0
+    assert neg_imp["skipped_below_floor"] == 4
+    for neg_gig in neg_imp["gigs"]:
+        assert neg_gig["below_rate_floor"] is True
+        assert neg_gig["stage"] == "skipped"
+        assert neg_gig["mrr_score"] == 0
+        assert neg_gig["recommendation"] == "skip_below_floor"
+        with pytest.raises(ToolsError) as prop_err:
+            upwork.generate_proposal(owner, neg_gig["id"])
+        assert prop_err.value.status_code == 422
+
+    # 4. Passing refresh_token="" clears the stored refresh token cleanly
+    upwork.update_profile(owner, {"refresh_token": "upw-refresh-secret-abc123"})
+    assert store.get_secret(owner, "upwork", "refresh_token") == "upw-refresh-secret-abc123"
+    upwork.update_profile(owner, {"refresh_token": ""})
+    assert store.get_secret(owner, "upwork", "refresh_token") is None
+
+    # 5. Malformed upstream GHL int fields (meta.total, stage.position, unreadCount) never HTTP 500
+    def malformed_ghl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/contacts/":
+            return httpx.Response(200, json={"contacts": [{"id": "c1", "firstName": "Pat"}], "meta": {"total": "not-an-int"}})
+        if request.url.path == "/opportunities/pipelines":
+            return httpx.Response(
+                200,
+                json={"pipelines": [{"id": "p1", "name": "Sales", "stages": [{"id": "s1", "name": "New", "position": "bad-pos"}]}]},
+            )
+        if request.url.path == "/conversations/search":
+            return httpx.Response(
+                200,
+                json={"conversations": [{"id": "cv1", "contactId": "c1", "unreadCount": "NaN"}], "total": "oops"},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(malformed_ghl_handler)) as client:
+        ghl = GhlEngine(store=store, http_client=client)
+        ghl.update_config(owner, {"api_token": "pit-malformed-test-1234", "location_id": "loc_malformed_1"})
+        contacts = await ghl.list_contacts(owner)
+        assert contacts["total"] == 1
+        pipelines = await ghl.list_pipelines(owner)
+        assert pipelines["pipelines"][0]["stages"][0]["position"] == 0
+        convs = await ghl.list_conversations(owner)
+        assert convs["total"] == 1
+        assert convs["conversations"][0]["unread_count"] == 0
+
 

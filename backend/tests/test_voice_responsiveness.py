@@ -416,3 +416,112 @@ def test_distinct_parallel_tool_calls_run_concurrently(voice_world, monkeypatch)
     assert len(tool_replies[0]["toolResponse"]["functionResponses"]) == 2
     # Two 120ms tools ran concurrently rather than serially (>=240ms + overhead).
     assert elapsed < 0.23
+
+
+def test_startup_failure_cancels_or_closes_upstream_gemini_socket_without_leak(voice_world, monkeypatch):
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_API_KEY_ENV, SYNTHETIC_API_KEY)
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_ALLOWED_ORGS_ENV, ORG_S)
+    _install_fake_ws_auth(monkeypatch)
+
+    # Case A: Gemini connect already entered, then _load_workspace_context fails -> __aexit__ MUST close the socket.
+    aexit_called = 0
+
+    class _TrackedConnect:
+        async def __aenter__(self):
+            return _AsyncFakeGeminiWS(hold_open=True)
+
+        async def __aexit__(self, *_exc):
+            nonlocal aexit_called
+            aexit_called += 1
+            return False
+
+    async def failing_ctx_after_delay(*_args, **_kwargs):
+        await asyncio.sleep(0.03)
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(voice_live, "_connect_gemini_live", lambda _k: _TrackedConnect())
+    monkeypatch.setattr(voice_live, "_load_workspace_context", failing_ctx_after_delay)
+
+    client = TestClient(_app(voice_world))
+    with client.websocket_connect(f"{LIVE_WS_URL}?auto_greet=0", headers=auth_headers(USER_A, ORG_S)) as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+    assert aexit_called == 1
+
+    # Case B: _load_workspace_context fails immediately while Gemini handshake is still pending -> task cancelled cleanly.
+    connect_cancelled = False
+
+    class _PendingConnect:
+        async def __aenter__(self):
+            nonlocal connect_cancelled
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                connect_cancelled = True
+                raise
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    async def failing_ctx_immediately(*_args, **_kwargs):
+        raise RuntimeError("immediate context failure")
+
+    monkeypatch.setattr(voice_live, "_connect_gemini_live", lambda _k: _PendingConnect())
+    monkeypatch.setattr(voice_live, "_load_workspace_context", failing_ctx_immediately)
+
+    with client.websocket_connect(f"{LIVE_WS_URL}?auto_greet=0", headers=auth_headers(USER_A, ORG_S)) as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+    assert connect_cancelled is True
+
+
+def test_concurrent_tool_exception_returns_scrubbed_error_without_stalling_siblings(voice_world, monkeypatch):
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_API_KEY_ENV, SYNTHETIC_API_KEY)
+    monkeypatch.setenv(voice_live.GEMINI_LIVE_ALLOWED_ORGS_ENV, ORG_S)
+    _install_fake_ws_auth(monkeypatch)
+
+    async def exploding_dns(_domain: str):
+        raise RuntimeError(f"upstream crash {SYNTHETIC_API_KEY}")
+
+    async def healthy_yt(_handle: str):
+        return {"ok": True, "handle": "@healthy", "found": True, "status": "live"}
+
+    monkeypatch.setattr(voice_live, "_check_google_dns_records", exploding_dns)
+    monkeypatch.setattr(voice_live, "_check_youtube_channel_handle", healthy_yt)
+
+    fake_ws = _AsyncFakeGeminiWS(
+        [
+            {
+                "toolCall": {
+                    "functionCalls": [
+                        {"id": "t-boom", "name": "check_google_workspace_dns", "args": {"domain": "example.com"}},
+                        {"id": "t-ok", "name": "check_youtube_channel", "args": {"handle": "@healthy"}},
+                    ]
+                }
+            },
+            {"serverContent": {"turnComplete": True}},
+        ]
+    )
+
+    @asynccontextmanager
+    async def fake_connect(_api_key: str):
+        yield fake_ws
+
+    monkeypatch.setattr(voice_live, "_connect_gemini_live", fake_connect)
+
+    events: list[dict] = []
+    client = TestClient(_app(voice_world))
+    with client.websocket_connect(f"{LIVE_WS_URL}?auto_greet=0", headers=auth_headers(USER_A, ORG_S)) as ws:
+        while True:
+            try:
+                events.append(ws.receive_json())
+            except WebSocketDisconnect:
+                break
+
+    tool_replies = [m for m in fake_ws.sent if "toolResponse" in m]
+    assert len(tool_replies) == 1
+    by_name = {r["name"]: r["response"] for r in tool_replies[0]["toolResponse"]["functionResponses"]}
+    assert by_name["check_google_workspace_dns"] == {"ok": False, "error": "RuntimeError"}
+    assert by_name["check_youtube_channel"]["ok"] is True
+    assert SYNTHETIC_API_KEY not in json.dumps(tool_replies)
+    assert SYNTHETIC_API_KEY not in json.dumps(events)

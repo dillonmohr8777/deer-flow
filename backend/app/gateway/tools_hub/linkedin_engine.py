@@ -371,17 +371,17 @@ class LinkedInEngine:
             self.store.set_secret(owner_scope, _NAMESPACE, "client_secret", None)
         elif "client_secret" in payload and payload["client_secret"] is not None:
             secret_val = str(payload["client_secret"]).strip()
-            if secret_val:
+            if secret_val and "••••" not in secret_val:
                 self.store.set_secret(owner_scope, _NAMESPACE, "client_secret", secret_val)
 
         if "access_token" in payload and payload["access_token"] is not None:
             token_val = str(payload["access_token"]).strip()
-            if token_val:
+            if token_val and "••••" not in token_val:
                 self.store.set_secret(owner_scope, _NAMESPACE, "access_token", token_val)
 
         if "refresh_token" in payload and payload["refresh_token"] is not None:
             refresh_val = str(payload["refresh_token"]).strip()
-            if refresh_val:
+            if refresh_val and "••••" not in refresh_val:
                 self.store.set_secret(owner_scope, _NAMESPACE, "refresh_token", refresh_val)
 
         self.store.audit(
@@ -523,7 +523,17 @@ class LinkedInEngine:
             if not access_token:
                 raise ToolsError("linkedin_oauth_exchange_failed", "LinkedIn token response omitted access_token", 502)
             refresh_token = str(token_data.get("refresh_token") or "").strip() or None
-            expires_in = int(token_data.get("expires_in") or 5184000)
+            raw_expires = token_data.get("expires_in")
+            if raw_expires is None or isinstance(raw_expires, bool):
+                expires_in = 3600
+            else:
+                try:
+                    parsed_exp = float(raw_expires)
+                    expires_in = int(parsed_exp) if math.isfinite(parsed_exp) else 3600
+                except (TypeError, ValueError):
+                    expires_in = 3600
+            if expires_in < 60:
+                expires_in = 3600
             granted_scope = str(token_data.get("scope") or " ".join(cfg["scopes"]))
 
             self.store.set_secret(owner_scope, _NAMESPACE, "access_token", access_token)
@@ -1326,6 +1336,26 @@ class LinkedInEngine:
             ).fetchone()
             staged_today = int(today_count_row["cnt"] or 0) if today_count_row else 0
 
+            suppressed_rows = conn.execute(
+                """
+                SELECT linkedin_url_norm, email_norm, suppression_reason, status
+                FROM linkedin_prospects
+                WHERE owner_scope = ?
+                  AND (suppressed = 1 OR status IN ('replied', 'opted_out'))
+                """,
+                (owner_scope,),
+            ).fetchall()
+            owner_suppressed_urls: dict[str, str] = {}
+            owner_suppressed_emails: dict[str, str] = {}
+            for s_row in suppressed_rows:
+                s_reason = str(s_row["suppression_reason"] or s_row["status"] or "suppressed")
+                s_url = str(s_row["linkedin_url_norm"] or "")
+                s_email = str(s_row["email_norm"] or "")
+                if s_url and owner_suppressed_urls.get(s_url) != "opted_out":
+                    owner_suppressed_urls[s_url] = s_reason
+                if s_email and owner_suppressed_emails.get(s_email) != "opted_out":
+                    owner_suppressed_emails[s_email] = s_reason
+
             prospects = conn.execute(
                 """
                 SELECT * FROM linkedin_prospects
@@ -1341,15 +1371,22 @@ class LinkedInEngine:
             for p_row in prospects:
                 p_id = str(p_row["id"])
                 p_dict = self._serialize_prospect(p_row)
+                u_norm = str(p_row["linkedin_url_norm"] or "")
+                e_norm = str(p_row["email_norm"] or "")
+                cross_campaign_reason = (
+                    owner_suppressed_urls.get(u_norm) if u_norm else None
+                ) or (
+                    owner_suppressed_emails.get(e_norm) if e_norm else None
+                )
 
-                # U5: replied or opted_out permanently suppresses future staging
-                if p_dict["suppressed"] or p_dict["status"] in {"replied", "opted_out"}:
+                # U5: replied or opted_out permanently suppresses future staging (including cross-campaign)
+                if p_dict["suppressed"] or p_dict["status"] in {"replied", "opted_out"} or cross_campaign_reason:
                     skipped.append(
                         {
                             "prospect_id": p_id,
                             "prospect_name": p_dict["full_name"],
                             "reason": "suppressed",
-                            "suppression_reason": p_dict["suppression_reason"] or p_dict["status"],
+                            "suppression_reason": p_dict["suppression_reason"] or cross_campaign_reason or p_dict["status"],
                         }
                     )
                     continue
@@ -1640,8 +1677,44 @@ class LinkedInEngine:
                     422,
                 )
 
+            current_active = int(intent_row["active"])
+            is_late_suppressed_branch = already_suppressed and clean_outcome in {"sent", "accepted", "approved"}
+            if is_late_suppressed_branch:
+                will_activate = current_active == 0 and current_status not in {"replied", "opted_out"}
+            else:
+                new_active = 0 if clean_outcome in {"not_sent", "skipped"} else 1
+                will_activate = current_active == 0 and new_active == 1
+
+            # U5: enforce <= 1 active intent per (campaign_id, prospect_id, step_order) before reactivation
+            if will_activate:
+                sibling = conn.execute(
+                    """
+                    SELECT id, status FROM linkedin_intents
+                    WHERE owner_scope = ? AND campaign_id = ? AND prospect_id = ?
+                      AND step_order = ? AND active = 1 AND id != ?
+                    LIMIT 1
+                    """,
+                    (owner_scope, campaign_id, prospect_id, step_order, intent_id),
+                ).fetchone()
+                if sibling is not None:
+                    if clean_outcome == "sent" and str(sibling["status"]) in {"staged", "approved"}:
+                        conn.execute(
+                            """
+                            UPDATE linkedin_intents
+                            SET status = 'superseded', active = 0, updated_at = ?
+                            WHERE id = ? AND owner_scope = ?
+                            """,
+                            (now_iso, str(sibling["id"]), owner_scope),
+                        )
+                    else:
+                        raise ToolsError(
+                            "active_intent_exists",
+                            "Another active intent already exists for this prospect and step; reconcile or supersede it first",
+                            409,
+                        )
+
             late_event_absorbed = False
-            if already_suppressed and clean_outcome in {"sent", "accepted", "approved"}:
+            if is_late_suppressed_branch:
                 # U5: late sent/accepted events NEVER clear suppression or overwrite terminal reply/opt-out
                 late_event_absorbed = True
                 if current_status not in {"replied", "opted_out"}:
@@ -1664,7 +1737,6 @@ class LinkedInEngine:
                     (now_iso, prospect_id, owner_scope),
                 )
             else:
-                new_active = 0 if clean_outcome in {"not_sent", "skipped"} else 1
                 merged_evidence = clean_evidence if clean_evidence else str(intent_row["evidence"])
                 conn.execute(
                     """
@@ -1679,8 +1751,15 @@ class LinkedInEngine:
                 last_contacted = str(prospect_row["last_contacted_at"])
 
                 if clean_outcome in {"replied", "opted_out"}:
-                    # U5: permanent suppression; supersede any queued staged/approved intents for this prospect
-                    suppression_reason = str(prospect_row["suppression_reason"]) or clean_outcome
+                    # U5: permanent suppression; never downgrade opted_out to replied
+                    existing_p_status = str(prospect_row["status"])
+                    existing_reason = str(prospect_row["suppression_reason"])
+                    final_p_status = "opted_out" if existing_p_status == "opted_out" else clean_outcome
+                    suppression_reason = (
+                        "opted_out"
+                        if (existing_reason == "opted_out" or existing_p_status == "opted_out" or clean_outcome == "opted_out")
+                        else (existing_reason or clean_outcome)
+                    )
                     suppressed_at = str(prospect_row["suppressed_at"]) or now_iso
                     conn.execute(
                         """
@@ -1689,7 +1768,7 @@ class LinkedInEngine:
                             status = ?, updated_at = ?
                         WHERE id = ? AND owner_scope = ?
                         """,
-                        (suppression_reason, suppressed_at, clean_outcome, now_iso, prospect_id, owner_scope),
+                        (suppression_reason, suppressed_at, final_p_status, now_iso, prospect_id, owner_scope),
                     )
                     conn.execute(
                         """

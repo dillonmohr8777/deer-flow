@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from app.gateway.tools_hub.ghl_engine import GhlEngine
 
 BRAND_LOGO_HORIZONTAL_SVG = "/tools/brand/momentum-ai-logo-horizontal.svg"
+MAX_RAW_RFP_TEXT_CHARS = 100_000
+MAX_ANALYSIS_LINE_CHARS = 2_000
 
 VALID_RFP_STATUSES = {
     "draft",
@@ -112,19 +114,30 @@ _PREFERRED_RE = re.compile(
     re.IGNORECASE,
 )
 _EVAL_WEIGHT_RE = re.compile(
-    r"^[\s\-*\d.)]*([A-Za-z][A-Za-z0-9 &/,_-]{2,60}?)\s*(?:\(|:|-|\s)\s*(\d{1,2})\s*%\)?",
+    r"([A-Za-z][A-Za-z0-9&/,_ -]{0,59}[A-Za-z0-9])[ \t(:\-]{1,4}(\d{1,2})\s?%",
 )
+_LINE_BULLET_PREFIX_RE = re.compile(r"^(?:[-*•]{1,6}|\d{1,6}[.)]|REQ[-_ ]?\d{1,6}[:.\s-]{0,4})\s{0,6}", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _US_DATE_RE = re.compile(
     r"\b((?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|"
-    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2})\b",
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s{1,3}\d{1,2},?\s{1,3}20\d{2})\b",
     re.IGNORECASE,
 )
 _SLASH_DATE_RE = re.compile(r"\b(\d{1,2}/\d{1,2}/20\d{2})\b")
 _MONEY_RE = re.compile(
-    r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?)\s*([kKmM])?(?:\s*(?:/\s*mo(?:nth)?|per\s+month|monthly))?",
+    r"\$\s{0,3}([0-9]{1,3}(?:,[0-9]{3}){1,4}|[0-9]{1,9}(?:\.[0-9]{1,2})?)\s{0,2}([kKmM])?(?:\s{0,2}(?:/\s{0,2}mo(?:nth)?|per\s{1,2}month|monthly))?",
     re.IGNORECASE,
 )
+
+
+def _validate_raw_rfp_text_size(raw_text: str) -> str:
+    if len(raw_text) > MAX_RAW_RFP_TEXT_CHARS:
+        raise ToolsError(
+            "input_too_large",
+            f"raw_rfp_text exceeds maximum length of {MAX_RAW_RFP_TEXT_CHARS} characters.",
+            status_code=422,
+        )
+    return raw_text
 
 
 def _strip_banned_punctuation(text: str) -> str:
@@ -164,24 +177,24 @@ def _categorize_requirement(text: str) -> str:
 
 
 def _extract_requirements(raw_text: str) -> list[dict[str, Any]]:
-    lines = [line.strip() for line in raw_text.splitlines()]
+    lines = [line.strip()[:MAX_ANALYSIS_LINE_CHARS] for line in raw_text.splitlines()]
     candidates: list[str] = []
     for line in lines:
         if not line:
             continue
-        cleaned = re.sub(r"^(?:[-*•]+|\d+[.)]|REQ[-_ ]?\d+[:.\s-]*)\s*", "", line, flags=re.IGNORECASE).strip()
+        cleaned = _LINE_BULLET_PREFIX_RE.sub("", line).strip()
         if len(cleaned) < 12:
             continue
         if cleaned.startswith("#") or cleaned.endswith(":"):
             continue
-        is_bullet = bool(re.match(r"^(?:[-*•]|\d+[.)]|REQ[-_ ]?\d+)", line, flags=re.IGNORECASE))
+        is_bullet = cleaned != line
         if is_bullet or _MANDATORY_RE.search(cleaned) or _PREFERRED_RE.search(cleaned):
             candidates.append(cleaned)
 
     if not candidates and raw_text.strip():
-        sentences = re.split(r"(?<=[.!?])\s+", raw_text.strip())
+        sentences = re.split(r"(?<=[.!?])\s+", raw_text[:20_000].strip())
         for sent in sentences:
-            s = sent.strip()
+            s = sent.strip()[:MAX_ANALYSIS_LINE_CHARS]
             if len(s) >= 16:
                 candidates.append(s)
 
@@ -215,10 +228,11 @@ def _extract_evaluation_criteria(raw_text: str) -> list[dict[str, Any]]:
     criteria: list[dict[str, Any]] = []
     seen: set[str] = set()
     for line in raw_text.splitlines():
-        stripped = line.strip()
+        stripped = line.strip()[:MAX_ANALYSIS_LINE_CHARS]
         if not stripped or "%" not in stripped:
             continue
-        match = _EVAL_WEIGHT_RE.match(stripped)
+        cleaned = _LINE_BULLET_PREFIX_RE.sub("", stripped).strip()
+        match = _EVAL_WEIGHT_RE.match(cleaned)
         if not match:
             continue
         name = _strip_banned_punctuation(match.group(1).strip(" -:"))
@@ -251,17 +265,17 @@ def _extract_deliverables(raw_text: str, requirements: list[dict[str, Any]]) -> 
     seen: set[str] = set()
     in_deliverables_block = False
     for raw_line in raw_text.splitlines():
-        line = raw_line.strip()
+        line = raw_line.strip()[:MAX_ANALYSIS_LINE_CHARS]
         if not line:
             in_deliverables_block = False
             continue
-        if re.match(r"^(?:#+\s*)?(?:key\s+)?deliverables\b", line, flags=re.IGNORECASE):
+        if re.match(r"^(?:#{1,6}\s{0,4})?(?:key\s{1,2})?deliverables\b", line, flags=re.IGNORECASE):
             in_deliverables_block = True
             continue
-        if re.match(r"^#+\s+", line):
+        if re.match(r"^#{1,6}\s", line):
             in_deliverables_block = False
             continue
-        cleaned = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", line).strip()
+        cleaned = _LINE_BULLET_PREFIX_RE.sub("", line).strip()
         if in_deliverables_block and len(cleaned) >= 8:
             key = cleaned.lower()
             if key not in seen:
@@ -1353,7 +1367,7 @@ class RfpEngine:
         if status not in VALID_RFP_STATUSES:
             raise ToolsError("invalid_rfp_status", f"Unsupported RFP status: {status}", status_code=400)
 
-        raw_rfp_text = str(payload.get("raw_rfp_text") or payload.get("raw_text") or "").strip()
+        raw_rfp_text = _validate_raw_rfp_text_size(str(payload.get("raw_rfp_text") or payload.get("raw_text") or "").strip())
         budget_hint_usd: float | None = None
         if payload.get("budget_hint_usd") is not None and payload.get("budget_hint_usd") != "":
             budget_hint_usd = _coerce_finite_float(payload.get("budget_hint_usd"), "budget_hint_usd", min_value=0.0)
@@ -1461,7 +1475,7 @@ class RfpEngine:
             doc["status"] = status
 
         if "raw_rfp_text" in payload and payload["raw_rfp_text"] is not None:
-            doc["raw_rfp_text"] = str(payload["raw_rfp_text"])
+            doc["raw_rfp_text"] = _validate_raw_rfp_text_size(str(payload["raw_rfp_text"]))
 
         if "sections" in payload and isinstance(payload["sections"], dict):
             sections = dict(doc["sections"])
@@ -1502,7 +1516,7 @@ class RfpEngine:
     ) -> dict[str, Any]:
         doc = self.get_rfp(owner_scope, rfp_id)
         if raw_rfp_text is not None:
-            doc["raw_rfp_text"] = str(raw_rfp_text)
+            doc["raw_rfp_text"] = _validate_raw_rfp_text_size(str(raw_rfp_text))
 
         analysis = _compute_analysis(doc["raw_rfp_text"], doc["budget_hint"], doc["due_date"])
         doc["analysis"] = analysis

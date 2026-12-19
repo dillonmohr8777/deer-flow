@@ -119,11 +119,39 @@ def _coerce_non_negative_float(raw: Any, field_name: str, default: float = 0.0) 
 
 
 def _clamp_limit(limit: Any, default: int = 25, maximum: int = 100) -> int:
+    if isinstance(limit, bool):
+        return default
     try:
         parsed = int(limit)
     except (TypeError, ValueError):
         return default
     return max(1, min(maximum, parsed))
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return int(parsed)
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return round(parsed, 2)
 
 
 def _extract_linkedin_url_from_contact(contact: dict[str, Any]) -> str:
@@ -479,7 +507,8 @@ class GhlEngine:
         raw_contacts = data.get("contacts") if isinstance(data.get("contacts"), list) else []
         contacts = [_normalize_contact(item) for item in raw_contacts if isinstance(item, dict)]
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-        total = int(meta.get("total") or data.get("total") or len(contacts))
+        fallback_total = _safe_int(data.get("total"), len(contacts))
+        total = _safe_int(meta.get("total"), fallback_total)
         return {
             "contacts": contacts,
             "total": total,
@@ -578,7 +607,7 @@ class GhlEngine:
                 {
                     "id": str(stage.get("id") or ""),
                     "name": str(stage.get("name") or ""),
-                    "position": int(stage.get("position") or idx),
+                    "position": _safe_int(stage.get("position"), idx),
                 }
                 for idx, stage in enumerate(raw_stages)
                 if isinstance(stage, dict)
@@ -670,7 +699,7 @@ class GhlEngine:
                 "stage_id": str(opp.get("pipelineStageId") or stage_id),
                 "contact_id": str(opp.get("contactId") or contact_id),
                 "status": str(opp.get("status") or status),
-                "monetary_value": float(opp.get("monetaryValue") if opp.get("monetaryValue") is not None else monetary_value),
+                "monetary_value": _safe_float(opp.get("monetaryValue"), monetary_value),
                 "source": str(opp.get("source") or body["source"]),
             },
             "opportunity_id": opp_id,
@@ -778,8 +807,8 @@ class GhlEngine:
                 "email": str(conv.get("email") or ""),
                 "phone": str(conv.get("phone") or ""),
                 "type": str(conv.get("type") or ""),
-                "unread_count": int(conv.get("unreadCount") or 0),
-                "unreadCount": int(conv.get("unreadCount") or 0),
+                "unread_count": _safe_int(conv.get("unreadCount"), 0),
+                "unreadCount": _safe_int(conv.get("unreadCount"), 0),
                 "last_message_body": str(conv.get("lastMessageBody") or ""),
                 "lastMessageBody": str(conv.get("lastMessageBody") or ""),
                 "last_message_type": str(conv.get("lastMessageType") or ""),
@@ -789,7 +818,7 @@ class GhlEngine:
             for conv in raw_convs
             if isinstance(conv, dict)
         ]
-        total = int(data.get("total") or len(conversations))
+        total = _safe_int(data.get("total"), len(conversations))
         return {
             "conversations": conversations,
             "total": total,
