@@ -79,9 +79,11 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("TBD placeholder", re.compile(r"\[(?:TBD|TODO|PRICE|INSERT[^\]]{0,40}|CLIENT[^\]]{0,30})\]", re.IGNORECASE)),
     ("Lorem ipsum", re.compile(r"\blorem ipsum\b", re.IGNORECASE)),
-    ("Placeholder domain", re.compile(r"\b[a-z0-9-]+\.example\b", re.IGNORECASE)),
+    # Strictly linear single-char lookback avoids O(n^2) backtracking on adversarial inputs like "a-" * 20000.
+    ("Placeholder domain", re.compile(r"[a-z0-9-]\.example\b", re.IGNORECASE)),
     ("Unsafe javascript URI", re.compile(r"javascript\s*:", re.IGNORECASE)),
 )
+_STRICT_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _OUTCOME_SIGNALS = (
     "lead",
     "leads",
@@ -347,8 +349,11 @@ LOCKED_QUOTE_TIERS: dict[str, dict[str, Any]] = {
 }
 
 
+_OVERLAY_FILE_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
 def _load_private_overlay() -> dict[str, Any]:
-    """Load optional server-local private pricing/channel overrides outside git."""
+    """Load optional server-local private pricing/channel overrides outside git (cached by mtime)."""
     raw_json = (os.getenv("TOOLS_PLAYBOOKS_CONFIG_JSON") or "").strip()
     if raw_json:
         try:
@@ -361,12 +366,34 @@ def _load_private_overlay() -> dict[str, Any]:
     if not cfg_path:
         return {}
     try:
-        text = Path(cfg_path).read_text(encoding="utf-8")
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
+        path_obj = Path(cfg_path)
+        mtime_ns = path_obj.stat().st_mtime_ns
+        cached = _OVERLAY_FILE_CACHE.get(cfg_path)
+        if cached is not None and cached[0] == mtime_ns:
+            return cached[1]
+        parsed = json.loads(path_obj.read_text(encoding="utf-8"))
+        result = parsed if isinstance(parsed, dict) else {}
+        _OVERLAY_FILE_CACHE[cfg_path] = (mtime_ns, result)
+        return result
     except Exception as exc:
         logger.warning("Ignoring unreadable TOOLS_PLAYBOOKS_CONFIG_PATH (%s): %s", cfg_path, exc)
         return {}
+
+
+def _is_valid_overlay_tier(candidate: dict[str, Any]) -> bool:
+    if not isinstance(candidate.get("label"), str) or not candidate["label"].strip():
+        return False
+    for num_field in ("min_monthly_usd", "default_monthly_usd", "min_setup_usd", "default_setup_usd"):
+        val = candidate.get(num_field)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
+            return False
+    seats = candidate.get("min_seats")
+    if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1 or seats > 500:
+        return False
+    deliverables = candidate.get("deliverables")
+    if not isinstance(deliverables, list) or not all(isinstance(d, str) for d in deliverables):
+        return False
+    return True
 
 
 def _get_effective_tracks() -> dict[str, dict[str, Any]]:
@@ -374,8 +401,22 @@ def _get_effective_tracks() -> dict[str, dict[str, Any]]:
     if isinstance(overlay, dict) and overlay:
         merged = dict(WHALE_TRACKS)
         for tid, spec in overlay.items():
-            if isinstance(tid, str) and isinstance(spec, dict) and spec.get("label"):
-                merged[tid] = {**merged.get(tid, {}), **spec, "id": tid}
+            if not isinstance(tid, str) or not isinstance(spec, dict):
+                continue
+            candidate = {**merged.get(tid, {}), **spec, "id": tid}
+            if (
+                isinstance(candidate.get("label"), str)
+                and candidate["label"].strip()
+                and isinstance(candidate.get("clock"), str)
+                and isinstance(candidate.get("acv_range"), str)
+                and isinstance(candidate.get("proof_angle"), str)
+                and isinstance(candidate.get("research_tracks"), list)
+                and isinstance(candidate.get("talk_tracks"), list)
+                and isinstance(candidate.get("objections"), list)
+            ):
+                merged[tid] = candidate
+            else:
+                logger.warning("Skipping malformed whale_track overlay entry: %s", tid)
         return merged
     return WHALE_TRACKS
 
@@ -385,8 +426,13 @@ def _get_effective_quote_tiers() -> dict[str, dict[str, Any]]:
     if isinstance(overlay, dict) and overlay:
         merged = dict(LOCKED_QUOTE_TIERS)
         for tid, spec in overlay.items():
-            if isinstance(tid, str) and isinstance(spec, dict) and spec.get("label"):
-                merged[tid] = {**merged.get(tid, {}), **spec, "id": tid}
+            if not isinstance(tid, str) or not isinstance(spec, dict):
+                continue
+            candidate = {**merged.get(tid, {}), **spec, "id": tid}
+            if _is_valid_overlay_tier(candidate):
+                merged[tid] = candidate
+            else:
+                logger.warning("Skipping malformed quote_tier overlay entry: %s", tid)
         return merged
     return LOCKED_QUOTE_TIERS
 
@@ -425,7 +471,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
             "why": "Off-sheet discounting destroys agency margin and requires leadership approval.",
             "options": [
                 {"id": "on_sheet", "label": "On-sheet tier confirmed in discovery", "recommended": True, "score": 20, "gap": None},
-                {"id": "needs_phasing", "label": "Needs paid Phase-1 Readiness Audit first", "recommended": False, "score": 15, "gap": "Anchor on a bounded $2,500-$5,000 paid audit before full retainer."},
+                {"id": "needs_phasing", "label": "Needs paid Phase-1 Readiness Audit first", "recommended": False, "score": 15, "gap": "Anchor on a bounded paid Phase-1 Readiness Audit before full retainer."},
                 {"id": "off_sheet", "label": "Requesting custom discount or below floor", "recommended": False, "score": 0, "gap": "GATE: Route off-sheet pricing directly to leadership approval; never promise verbally."},
             ],
         },
@@ -454,7 +500,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
         {
             "id": "sow_parity",
             "prompt": "Does the AM kickoff deck match every deliverable promised in the signed SOW and sales transcript?",
-            "why": "Onboarding misalignment is a top driver of agency client churn (AgencyAnalytics 2026: 24%).",
+            "why": "Onboarding misalignment is a top driver of early client churn.",
             "options": [
                 {"id": "matched", "label": "Line-by-line match verified against signed SOW", "recommended": True, "score": 20, "gap": None},
                 {"id": "minor_delta", "label": "Minor verbal promise spotted, clarifying before kickoff", "recommended": False, "score": 10, "gap": "Resolve verbal sales promises in writing before Day-1 kickoff."},
@@ -484,7 +530,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
         {
             "id": "kpi_baseline",
             "prompt": "Is the Day-0 baseline recorded for leads, conversions, and 30/60/90-day success targets?",
-            "why": "Lack of perceived value is the #1 agency churn driver (AgencyAnalytics 2026: 32%).",
+            "why": "Lack of visible ROI reporting drives silent account churn.",
             "options": [
                 {"id": "recorded", "label": "Day-0 baseline and 30/60/90 KPIs signed off", "recommended": True, "score": 20, "gap": None},
                 {"id": "partial", "label": "Tracking exists, baseline snapshot pending", "recommended": False, "score": 10, "gap": "Capture Day-0 baseline metrics in writing before turning on campaigns."},
@@ -520,7 +566,7 @@ GOLDEN_DEMOS: list[dict[str, Any]] = [
             ),
             "highlights": [
                 "Live latency: 1.4s voice pickup (cached fallback ready if live API exceeds 15s)",
-                "Hard guardrails: zero unapproved outbound blasts, $10/day workspace token cap",
+                "Hard guardrails: zero unapproved outbound blasts, configured daily workspace token cap",
                 "Expected ROI: 2 recovered emergency installs/month covers Starter Front Desk 1.6x",
             ],
         },
@@ -641,6 +687,11 @@ def _parse_bounded_float(
         return default
     if isinstance(value, bool):
         raise ToolsError("validation_error", f"{field} must be a finite number", status_code=422)
+    if isinstance(value, str):
+        if not _STRICT_DECIMAL_RE.fullmatch(value):
+            raise ToolsError("validation_error", f"{field} must be a plain decimal number", status_code=422)
+    elif not isinstance(value, (int, float)):
+        raise ToolsError("validation_error", f"{field} must be a finite number", status_code=422)
     try:
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -665,6 +716,11 @@ def _parse_bounded_int(
     if value is None or value == "":
         return default
     if isinstance(value, bool):
+        raise ToolsError("validation_error", f"{field} must be an integer", status_code=422)
+    if isinstance(value, str):
+        if not _STRICT_DECIMAL_RE.fullmatch(value):
+            raise ToolsError("validation_error", f"{field} must be a plain whole number", status_code=422)
+    elif not isinstance(value, (int, float)):
         raise ToolsError("validation_error", f"{field} must be an integer", status_code=422)
     try:
         as_float = float(value)
@@ -781,12 +837,13 @@ class PlaybooksEngine:
         runs = int(sr.get("preflight_runs", 0) or 0)
         passes = int(sr.get("preflight_passes", 0) or 0)
         return {
+            "status": "ok",
             "total_runs": int(bucket["telemetry"].get("total_runs", 0) or 0),
             "whale_briefs_count": len(bucket["whale_briefs"]),
             "grill_sessions_count": len(bucket["grill_sessions"]),
             "quotes_count": len(bucket["quotes"]),
             "showrunner_preflights_count": runs,
-            "showrunner_pass_rate_pct": round((passes / runs) * 100.0, 1) if runs > 0 else 100.0,
+            "showrunner_pass_rate_pct": round((passes / runs) * 100.0, 1) if runs > 0 else None,
             "sandbox_isolation_locked": bool(sr.get("sandbox_isolation_locked", True)),
             "ops_accounts_count": len(bucket["ops_accounts"]),
             "ops_red_count": pulse["counts"]["red"],

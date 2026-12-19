@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_SESSION
 from app.gateway.authz import get_auth_context
@@ -90,6 +91,7 @@ def _get_principal_role(request: Request) -> str | None:
     if user is None:
         return None
     raw = getattr(user, "system_role", None)
+    raw = getattr(raw, "value", raw)
     return str(raw).strip().lower() if isinstance(raw, str) and raw.strip() else None
 
 
@@ -206,7 +208,7 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
     playbooks_metrics: dict[str, Any] | None = None
     if _is_staff_role(request):
         try:
-            playbooks_metrics = dict(get_playbooks_engine().get_metrics(owner_scope))
+            playbooks_metrics = dict(await run_in_threadpool(get_playbooks_engine().get_metrics, owner_scope))
         except Exception as exc:
             logger.warning("Playbook Studio overview metrics failed: %s", exc)
             playbooks_metrics = {
@@ -985,7 +987,7 @@ async def upwork_push_to_ghl(
 async def playbooks_get_state(request: Request) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().get_state(owner_scope)
+        return await run_in_threadpool(get_playbooks_engine().get_state, owner_scope)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -997,7 +999,7 @@ async def playbooks_create_whale_brief(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().create_whale_brief(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().create_whale_brief, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1006,7 +1008,7 @@ async def playbooks_create_whale_brief(
 async def playbooks_delete_whale_brief(brief_id: str, request: Request) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().delete_whale_brief(owner_scope, brief_id)
+        return await run_in_threadpool(get_playbooks_engine().delete_whale_brief, owner_scope, brief_id)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1018,7 +1020,7 @@ async def playbooks_evaluate_grill_me(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().evaluate_grill_me(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().evaluate_grill_me, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1030,7 +1032,7 @@ async def playbooks_create_fast_quote(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().create_fast_quote(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().create_fast_quote, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1042,7 +1044,7 @@ async def playbooks_showrunner_preflight(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().run_showrunner_preflight(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().run_showrunner_preflight, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1059,7 +1061,7 @@ async def playbooks_showrunner_sandbox_lock(
             detail={"code": "validation_error", "message": "locked must be a boolean true or false"},
         )
     try:
-        return get_playbooks_engine().set_sandbox_isolation(owner_scope, payload["locked"])
+        return await run_in_threadpool(get_playbooks_engine().set_sandbox_isolation, owner_scope, payload["locked"])
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1071,7 +1073,7 @@ async def playbooks_create_teardown_sow(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().create_teardown_sow(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().create_teardown_sow, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1083,7 +1085,7 @@ async def playbooks_upsert_ops_account(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().upsert_ops_account(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().upsert_ops_account, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1092,7 +1094,7 @@ async def playbooks_upsert_ops_account(
 async def playbooks_delete_ops_account(account_id: str, request: Request) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().delete_ops_account(owner_scope, account_id)
+        return await run_in_threadpool(get_playbooks_engine().delete_ops_account, owner_scope, account_id)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1104,7 +1106,7 @@ async def playbooks_run_ship_gate(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().run_ship_gate(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().run_ship_gate, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1117,7 +1119,8 @@ async def playbooks_record_ship_gate_signoff(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().record_ship_gate_signoff(
+        return await run_in_threadpool(
+            get_playbooks_engine().record_ship_gate_signoff,
             owner_scope,
             run_id,
             payload.get("checked_row_ids"),
@@ -1133,6 +1136,6 @@ async def playbooks_generate_partner_pulse(
 ) -> dict[str, Any]:
     owner_scope = await _require_staff_owner_scope(request)
     try:
-        return get_playbooks_engine().generate_partner_pulse(owner_scope, payload)
+        return await run_in_threadpool(get_playbooks_engine().generate_partner_pulse, owner_scope, payload)
     except ToolsError as exc:
         _raise_http(exc)

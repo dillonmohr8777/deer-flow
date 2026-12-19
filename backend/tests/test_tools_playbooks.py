@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,12 +130,15 @@ def test_fast_quote_enforces_price_floors_bounds_and_ama_gates(engine: Playbooks
     assert escalated["total_monthly_usd"] == 500.0
     assert len(escalated["escalation_reasons"]) == 4
 
-    # Reject NaN, Infinity, overflow, boolean, and negatives with 422
+    # Reject NaN, Infinity, overflow, boolean, negatives, exponent/underscore/hex strings with 422
     for bad_payload in (
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": float("inf")},
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": float("nan")},
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": 1e308, "seats": 500},
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": -100},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": "1e3"},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": "1_000"},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": "0x10"},
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "seats": float("inf")},
         {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "seats": True},
     ):
@@ -274,6 +279,22 @@ def test_account_pulse_ship_gate_firewall_signoff_and_partner_pulse(
         engine.record_ship_gate_signoff("owner-ops", blocked["id"], ["outcome_roi"])
     assert blk_exc.value.status_code == 422
 
+    # ReDoS regression: adversarial 40k payload "a-" * 20000 must stay linear (<200ms)
+    t0 = time.perf_counter()
+    redos_res = engine.run_ship_gate(
+        "owner-ops",
+        {
+            "target_client": "Alpha Heating",
+            "deliverable_title": "Adversarial Timing Check",
+            "draft_text": "a-" * 20000,
+            "cc_list": "ops@example.com",
+        },
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.2, f"run_ship_gate took {elapsed:.3f}s on adversarial input"
+    assert redos_res["rows"][3]["id"] == "placeholders_links"
+    assert redos_res["rows"][3]["status"] == "PASS"
+
     # Checkmark ✓ must NOT be flagged as emoji
     check_clean = engine.run_ship_gate(
         "owner-ops",
@@ -374,13 +395,36 @@ def test_strict_owner_scope_isolation_and_staff_boundary_via_http_router(
         assert denied_overview.status_code == 200
         assert "playbooks" not in denied_overview.json()
 
-    # Staff roles (admin, exec, user) all succeed
-    for staff_role in ("admin", "exec", "user"):
+    # Staff roles (admin, exec, user, and Enum role via real get_auth_context) all succeed
+    class _RoleEnum(str, Enum):  # noqa: UP042
+        ADMIN = "admin"
+
+    for staff_role in ("admin", "exec", "user", _RoleEnum.ADMIN):
         active_owner["scope"] = "user-a"
         active_owner["role"] = staff_role
         overview = client.get("/api/tools/overview")
         assert overview.status_code == 200
-        assert overview.json()["playbooks"]["whale_briefs_count"] == 1
+        pb = overview.json()["playbooks"]
+        assert pb["status"] == "ok"
+        assert pb["whale_briefs_count"] == 1
+        assert pb["showrunner_pass_rate_pct"] is None
+
+    # Exercise get_auth_context path directly (not only request.state.user)
+    monkeypatch.setattr(
+        tools_router,
+        "get_auth_context",
+        lambda _req: SimpleNamespace(user=SimpleNamespace(system_role=_RoleEnum.ADMIN)),
+    )
+    active_owner["role"] = "client"
+    assert client.get("/api/tools/playbooks/state").status_code == 200
+    monkeypatch.setattr(
+        tools_router,
+        "get_auth_context",
+        lambda _req: SimpleNamespace(user=SimpleNamespace(system_role="client")),
+    )
+    assert client.get("/api/tools/playbooks/state").status_code == 403
+    monkeypatch.setattr(tools_router, "get_auth_context", lambda _req: None)
+    active_owner["role"] = "admin"
 
     # Overview fallback on engine error must fail closed (sandbox_isolation_locked=None, status=unavailable)
     def broken_engine():
@@ -419,6 +463,19 @@ def test_private_config_overlay_overrides_public_defaults(
     )
     assert sow["requires_engineering_signoff"] is True
     assert any(f["trigger"] == "sprint_floor" for f in sow["scope_flags"])
+
+    # Malformed new overlay tier must be skipped safely without raising 500
+    bad_cfg = tmp_path / "playbooks-bad.json"
+    bad_cfg.write_text(
+        '{"quote_tiers": {"broken_tier": {"label": "Missing Numeric Fields"}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TOOLS_PLAYBOOKS_CONFIG_PATH", str(bad_cfg))
+    safe_state = engine.get_state("owner-private")
+    assert all(t["id"] != "broken_tier" for t in safe_state["quote_tiers"])
+    with pytest.raises(ToolsError) as bad_tier_exc:
+        engine.create_fast_quote("owner-private", {"prospect_name": "X", "tier_id": "broken_tier"})
+    assert bad_tier_exc.value.status_code == 422
 
 
 def test_new_public_skills_exist_and_parse_as_slash_commands() -> None:

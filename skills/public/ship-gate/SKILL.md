@@ -10,7 +10,7 @@ Inspect any client-facing deliverable or outbound draft before it ships. Present
 ## Six Mandatory Gates
 
 1. **Client Firewall:** Confirm zero mentions of other clients, wrong domains, mixed metrics, or banned cross-business brand names.
-2. **Voice & Anti-Slop Hygiene:** Reject em dashes, emojis, corporate filler buzzwords, and client-facing AI disclaimers (`illustrative`, `concept`, `not verified`, `prepared for`, `buyers should verify`).
+2. **Voice & Anti-Slop Hygiene:** Reject em dashes, emojis, corporate filler buzzwords, and client-facing AI disclaimers (`illustrative`, `concept only`, `not verified`, `prepared for demonstration`, `buyers should verify`).
 3. **Secrets & PII Scan:** Reject any API key, token, private key, password, or raw payment card number.
 4. **Placeholder & Link Audit:** Reject `[TBD]`, `[PRICE]`, `lorem ipsum`, `.example` URLs, or unsafe `javascript:` links.
 5. **Outcome ROI Framing:** Verify the draft highlights measurable client outcomes (leads, conversions, booked calls, revenue, ROI, or hours saved) rather than vanity activity.
