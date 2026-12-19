@@ -12,7 +12,6 @@ Enforces contract invariants:
 
 from __future__ import annotations
 
-import base64
 import csv
 import hashlib
 import io
@@ -407,12 +406,11 @@ class LinkedInEngine:
             )
 
         state = secrets.token_urlsafe(32)
-        code_verifier = secrets.token_urlsafe(64)
-        code_challenge = (
-            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
-            .rstrip(b"=")
-            .decode("ascii")
-        )
+        # LinkedIn's confidential OAuth 2.0 token endpoint rejects PKCE
+        # code_challenge/code_verifier when client_secret is used (HTTP 401).
+        # Keep empty code_verifier for schema compatibility while enforcing
+        # single-use, owner-bound, TTL-limited CSRF state.
+        code_verifier = ""
         redirect_uri = self._redirect_uri(base_url)
         expires_at = (
             (datetime.now(UTC) + timedelta(seconds=OAUTH_STATE_TTL_SECONDS))
@@ -437,8 +435,6 @@ class LinkedInEngine:
             "redirect_uri": redirect_uri,
             "state": state,
             "scope": " ".join(cfg["scopes"]),
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
         }
         authorization_url = f"{LINKEDIN_AUTH_URL}?{urlencode(params)}"
         self.store.audit(owner_scope, _NAMESPACE, "oauth_start", {"redirect_uri": redirect_uri})
@@ -494,8 +490,9 @@ class LinkedInEngine:
             "redirect_uri": redirect_uri,
             "client_id": cfg["client_id"],
             "client_secret": client_secret,
-            "code_verifier": code_verifier,
         }
+        if code_verifier:
+            token_payload["code_verifier"] = code_verifier
 
         async with self._client() as client:
             try:
@@ -537,7 +534,17 @@ class LinkedInEngine:
                         expires_in = min(int(parsed_exp), max_ttl_seconds)
                 except (TypeError, ValueError, OverflowError):
                     expires_in = default_ttl_seconds
-            granted_scope = str(token_data.get("scope") or " ".join(cfg["scopes"]))
+            raw_granted_scope = str(token_data.get("scope") or "").strip()
+            granted_scopes = list(
+                dict.fromkeys(
+                    tok
+                    for tok in re.split(r"[\s,]+", raw_granted_scope)
+                    if tok and _SCOPE_TOKEN_RE.match(tok)
+                )
+            )
+            if not granted_scopes:
+                granted_scopes = list(cfg["scopes"])
+            granted_scope = " ".join(granted_scopes)
 
             self.store.set_secret(owner_scope, _NAMESPACE, "access_token", access_token)
             if refresh_token:
