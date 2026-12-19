@@ -48,9 +48,12 @@ def _raise_http(exc: ToolsError) -> NoReturn:
 
 def _derive_base_url(request: Request) -> str:
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = forwarded_proto if forwarded_proto in {"http", "https"} else (request.url.scheme or "http").lower()
     forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    if forwarded_proto in {"http", "https"} and forwarded_host and _SAFE_HOST_RE.match(forwarded_host):
-        return f"{forwarded_proto}://{forwarded_host}"
+    header_host = (request.headers.get("host") or "").split(",")[0].strip()
+    host = forwarded_host or header_host or (request.url.netloc or "")
+    if scheme in {"http", "https"} and host and _SAFE_HOST_RE.match(host):
+        return f"{scheme}://{host}"
     return str(request.base_url).rstrip("/")
 
 

@@ -123,13 +123,16 @@ class MockOutboundState:
 
         # ---- LinkedIn API v2 ----
         if parsed.hostname == "www.linkedin.com" and parsed.path == "/oauth/v2/accessToken":
+            form = parse_qs(raw_body)
+            if "code_verifier" in form:
+                return httpx.Response(401, json={"error": "invalid_client"})
             return httpx.Response(
                 200,
                 json={
                     "access_token": "LI_OAUTH_ACCESS_SECRET_11223344",
                     "refresh_token": "LI_OAUTH_REFRESH_SECRET_55667788",
                     "expires_in": 5184000,
-                    "scope": "openid profile email w_member_social",
+                    "scope": "email,openid,profile,w_member_social",
                 },
             )
 
@@ -1721,13 +1724,16 @@ def test_linkedin_oauth_and_ugc_publish_respect_ssrf_allowlist(tools_env):
     assert parsed_auth.hostname == "www.linkedin.com"
     assert parsed_auth.path == "/oauth/v2/authorization"
     qs = parse_qs(parsed_auth.query)
-    assert qs["code_challenge_method"] == ["S256"]
+    assert "code_challenge" not in qs
+    assert "code_challenge_method" not in qs
+    assert len(qs["state"][0]) >= 32
 
     cb = tools_env.client.get(
         f"/api/tools/linkedin/callback?code=ok&state={start.json()['state']}&response_mode=json",
         headers=headers,
     )
     assert cb.status_code == 200
+    assert cb.json()["profile"]["granted_scope"] == "email openid profile w_member_social"
 
     # Dry-run post makes ZERO outbound calls
     tools_env.outbound.calls.clear()

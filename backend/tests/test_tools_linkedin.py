@@ -50,13 +50,16 @@ def _mock_linkedin_transport(recorded_requests: list[httpx.Request] | None = Non
             body = parse_qs(request.content.decode("utf-8"))
             if body.get("code") == ["bad-code"]:
                 return httpx.Response(400, json={"error": "invalid_grant"})
+            if "code_verifier" in body:
+                # LinkedIn rejects PKCE code_verifier on confidential client_secret apps with 401
+                return httpx.Response(401, json={"error": "invalid_client"})
             return httpx.Response(
                 200,
                 json={
                     "access_token": "li-access-token-secret-9876",
                     "refresh_token": "li-refresh-token-secret-5432",
                     "expires_in": 5184000,
-                    "scope": "openid profile email w_member_social",
+                    "scope": "email,openid,profile,w_member_social",
                 },
             )
         if url == "https://api.linkedin.com/v2/userinfo":
@@ -182,7 +185,7 @@ async def test_linkedin_oauth_pkce_verify_publish_and_disconnect(tmp_path: Path)
         assert status["we_connect_monthly_savings_usd"] == 316
         assert status["we_connect_annual_savings_usd"] == 3792
 
-        # Start OAuth PKCE flow
+        # Start confidential-client OAuth 2.0 flow (no PKCE params; LinkedIn returns 401 with PKCE + client_secret)
         oauth_start = engine.start_oauth(owner, base_url)
         parsed = urlparse(oauth_start["authorization_url"])
         assert parsed.scheme == "https"
@@ -190,8 +193,9 @@ async def test_linkedin_oauth_pkce_verify_publish_and_disconnect(tmp_path: Path)
         assert parsed.path == "/oauth/v2/authorization"
         qs = parse_qs(parsed.query)
         assert qs["client_id"] == ["86clientid123"]
-        assert qs["code_challenge_method"] == ["S256"]
-        assert len(qs["code_challenge"][0]) >= 32
+        assert "code_challenge" not in qs
+        assert "code_challenge_method" not in qs
+        assert len(qs["state"][0]) >= 32
         state = oauth_start["state"]
 
         # Cross-user state hijack must be rejected with 403
@@ -199,12 +203,18 @@ async def test_linkedin_oauth_pkce_verify_publish_and_disconnect(tmp_path: Path)
             await engine.handle_callback(other_owner, code="auth-code-1", state=state)
         assert cross_err.value.status_code == 403
 
-        # Legitimate owner completes callback
+        # Legitimate owner completes callback (verifying no code_verifier sent and comma scopes normalized)
         cb = await engine.handle_callback(owner, code="auth-code-1", state=state)
         assert cb["connected"] is True
         assert cb["access_token_masked"] == "••••9876"
         assert "li-access-token-secret-9876" not in json.dumps(cb)
         assert cb["profile"]["person_urn"] == "urn:li:person:abc123member"
+        assert cb["profile"]["granted_scope"] == "email openid profile w_member_social"
+        token_req = next(r for r in recorded if str(r.url) == "https://www.linkedin.com/oauth/v2/accessToken")
+        token_form = parse_qs(token_req.content.decode("utf-8"))
+        assert "code_verifier" not in token_form
+        assert token_form["client_id"] == ["86clientid123"]
+        assert token_form["client_secret"] == ["WPL_AP1.secretvalue4321"]
 
         # Single-use state replay must be rejected
         with pytest.raises(ToolsError) as replay_err:
@@ -1065,3 +1075,30 @@ def test_p2_rfp_html_export_sets_sandbox_csp_and_nosniff_headers(tools_test_app)
         == "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
     )
     assert exported.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_router_derive_base_url_honors_forwarded_proto_without_forwarded_host(tools_test_app):
+    app, _ = tools_test_app
+    client = TestClient(app, cookies={"access_token": "valid-session"})
+
+    client.put(
+        "/api/tools/linkedin/config",
+        json={"client_id": "cid-nginx", "client_secret": "-".join(["demo", "nginx", "sec"])},
+    )
+
+    # Production nginx sends X-Forwarded-Proto: https + Host without X-Forwarded-Host
+    proxy_headers = {
+        "Host": "momobot.needmomentum.com",
+        "X-Forwarded-Proto": "https",
+    }
+    status_res = client.get("/api/tools/linkedin/status", headers=proxy_headers)
+    assert status_res.status_code == 200
+    assert status_res.json()["redirect_uri"] == "https://momobot.needmomentum.com/api/tools/linkedin/callback"
+
+    start_res = client.post("/api/tools/linkedin/oauth/start", headers=proxy_headers)
+    assert start_res.status_code == 200
+    assert start_res.json()["redirect_uri"] == "https://momobot.needmomentum.com/api/tools/linkedin/callback"
+    qs = parse_qs(urlparse(start_res.json()["authorization_url"]).query)
+    assert qs["redirect_uri"] == ["https://momobot.needmomentum.com/api/tools/linkedin/callback"]
+    assert "code_challenge" not in qs
+    assert "code_challenge_method" not in qs
