@@ -78,6 +78,32 @@ async def _resolve_owner_scope(request: Request, *, require_browser_session: boo
     return compute_owner_scope(actor_user_id, organization_id, storage_user_id)
 
 
+def _is_client_role(request: Request) -> bool:
+    auth = get_auth_context(request)
+    if auth is not None and auth.user is not None:
+        return str(getattr(auth.user, "system_role", "") or "").lower() == "client"
+    user = getattr(request.state, "user", None)
+    if user is not None:
+        return str(getattr(user, "system_role", "") or "").lower() == "client"
+    return False
+
+
+async def _require_staff_owner_scope(request: Request) -> str:
+    """Resolve owner scope and deny external `client` role on internal Playbook Studio routes."""
+    if _is_client_role(request):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "staff_only", "message": "Playbook Studio is restricted to internal staff workspaces"},
+        )
+    owner_scope = await _resolve_owner_scope(request)
+    if _is_client_role(request):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "staff_only", "message": "Playbook Studio is restricted to internal staff workspaces"},
+        )
+    return owner_scope
+
+
 def _get_http_client(request: Request, specific_attr: str) -> Any:
     state = getattr(request.app, "state", None)
     if state is None:
@@ -171,35 +197,37 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
             "connects_spent": 0,
         }
 
-    try:
-        playbooks_metrics = dict(get_playbooks_engine().get_metrics(owner_scope))
-    except ToolsError:
-        playbooks_metrics = {
-            "total_runs": 0,
-            "whale_briefs_count": 0,
-            "grill_sessions_count": 0,
-            "quotes_count": 0,
-            "showrunner_preflights_count": 0,
-            "showrunner_pass_rate_pct": 100.0,
-            "sandbox_isolation_locked": True,
-            "ops_accounts_count": 0,
-            "ops_red_count": 0,
-            "ops_yellow_count": 0,
-            "ship_gate_runs_count": 0,
-            "ship_gate_catches_count": 0,
-        }
+    playbooks_metrics: dict[str, Any] | None = None
+    if not _is_client_role(request):
+        try:
+            playbooks_metrics = dict(get_playbooks_engine().get_metrics(owner_scope))
+        except Exception as exc:
+            logger.warning("Playbook Studio overview metrics failed: %s", exc)
+            playbooks_metrics = {
+                "total_runs": 0,
+                "whale_briefs_count": 0,
+                "grill_sessions_count": 0,
+                "quotes_count": 0,
+                "showrunner_preflights_count": 0,
+                "showrunner_pass_rate_pct": 100.0,
+                "sandbox_isolation_locked": True,
+                "ops_accounts_count": 0,
+                "ops_red_count": 0,
+                "ops_yellow_count": 0,
+                "ship_gate_runs_count": 0,
+                "ship_gate_catches_count": 0,
+            }
 
     connected_apis = (1 if linkedin_metrics.get("connected") else 0) + (1 if ghl_metrics.get("connected") else 0)
     rfp_pipeline = float(rfp_metrics.get("pipeline_value_usd", rfp_metrics.get("total_value_usd", 0.0)) or 0.0)
     projected_mrr = float(upwork_metrics.get("projected_monthly_mrr_usd", 0.0) or 0.0)
     min_rate = float(upwork_metrics.get("min_hourly_rate_usd", 50.0) or 50.0)
 
-    return {
+    payload: dict[str, Any] = {
         "linkedin": linkedin_metrics,
         "ghl": ghl_metrics,
         "rfp": rfp_metrics,
         "upwork": upwork_metrics,
-        "playbooks": playbooks_metrics,
         "connected_apis_count": connected_apis,
         "total_apis_count": 2,
         "we_connect_monthly_savings_usd": linkedin_metrics.get(
@@ -210,6 +238,9 @@ async def get_tools_overview(request: Request) -> dict[str, Any]:
         "projected_upwork_mrr_usd": projected_mrr,
         "upwork_min_hourly_rate_usd": min_rate,
     }
+    if playbooks_metrics is not None:
+        payload["playbooks"] = playbooks_metrics
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -939,13 +970,13 @@ async def upwork_push_to_ghl(
 
 
 # ---------------------------------------------------------------------------
-# Playbook Studio (Whale Brief, Max Showrunner, Ops Desk)
+# Playbook Studio (Staff-Only: Whale Brief, Max Showrunner, Ops Desk)
 # ---------------------------------------------------------------------------
 
 
 @router.get("/playbooks/state")
 async def playbooks_get_state(request: Request) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().get_state(owner_scope)
     except ToolsError as exc:
@@ -957,7 +988,7 @@ async def playbooks_create_whale_brief(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().create_whale_brief(owner_scope, payload)
     except ToolsError as exc:
@@ -966,7 +997,7 @@ async def playbooks_create_whale_brief(
 
 @router.delete("/playbooks/whale-brief/{brief_id}")
 async def playbooks_delete_whale_brief(brief_id: str, request: Request) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().delete_whale_brief(owner_scope, brief_id)
     except ToolsError as exc:
@@ -978,7 +1009,7 @@ async def playbooks_evaluate_grill_me(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().evaluate_grill_me(owner_scope, payload)
     except ToolsError as exc:
@@ -990,7 +1021,7 @@ async def playbooks_create_fast_quote(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().create_fast_quote(owner_scope, payload)
     except ToolsError as exc:
@@ -1002,7 +1033,7 @@ async def playbooks_showrunner_preflight(
     request: Request,
     payload: dict[str, Any] | None = Body(default=None),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().run_showrunner_preflight(owner_scope, payload)
     except ToolsError as exc:
@@ -1014,9 +1045,14 @@ async def playbooks_showrunner_sandbox_lock(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
+    if "locked" not in payload or not isinstance(payload["locked"], bool):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "validation_error", "message": "locked must be a boolean true or false"},
+        )
     try:
-        return get_playbooks_engine().set_sandbox_isolation(owner_scope, bool(payload.get("locked", True)))
+        return get_playbooks_engine().set_sandbox_isolation(owner_scope, payload["locked"])
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1026,7 +1062,7 @@ async def playbooks_create_teardown_sow(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().create_teardown_sow(owner_scope, payload)
     except ToolsError as exc:
@@ -1038,7 +1074,7 @@ async def playbooks_upsert_ops_account(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().upsert_ops_account(owner_scope, payload)
     except ToolsError as exc:
@@ -1047,7 +1083,7 @@ async def playbooks_upsert_ops_account(
 
 @router.delete("/playbooks/ops/accounts/{account_id}")
 async def playbooks_delete_ops_account(account_id: str, request: Request) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().delete_ops_account(owner_scope, account_id)
     except ToolsError as exc:
@@ -1059,9 +1095,26 @@ async def playbooks_run_ship_gate(
     request: Request,
     payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().run_ship_gate(owner_scope, payload)
+    except ToolsError as exc:
+        _raise_http(exc)
+
+
+@router.post("/playbooks/ops/ship-gate/{run_id}/signoff")
+async def playbooks_record_ship_gate_signoff(
+    run_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    owner_scope = await _require_staff_owner_scope(request)
+    try:
+        return get_playbooks_engine().record_ship_gate_signoff(
+            owner_scope,
+            run_id,
+            payload.get("checked_row_ids"),
+        )
     except ToolsError as exc:
         _raise_http(exc)
 
@@ -1071,7 +1124,7 @@ async def playbooks_generate_partner_pulse(
     request: Request,
     payload: dict[str, Any] | None = Body(default=None),
 ) -> dict[str, Any]:
-    owner_scope = await _resolve_owner_scope(request)
+    owner_scope = await _require_staff_owner_scope(request)
     try:
         return get_playbooks_engine().generate_partner_pulse(owner_scope, payload)
     except ToolsError as exc:

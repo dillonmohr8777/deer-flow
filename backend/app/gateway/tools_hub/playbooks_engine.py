@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import html
 import ipaddress
+import math
+import os
 import re
 import time
 import uuid
@@ -28,6 +30,11 @@ _MAX_TEXT_LEN = 40_000
 _MAX_SHORT_LEN = 400
 _MAX_LIST_ITEMS = 50
 _MAX_OPS_ACCOUNTS = 200
+_MAX_OTHER_CLIENTS = 200
+_MAX_USD = 10_000_000.0
+_MAX_HOURS = 8_760.0
+_MAX_COUNT = 10_000
+_MAX_RENEWAL_DAYS = 3_650
 
 # Bounded linear-time Ship Gate detectors
 _EM_DASH_CHAR = "\u2014"
@@ -99,8 +106,8 @@ _SCOPE_CREEP_TRIGGERS: tuple[tuple[str, str, str], ...] = (
 WHALE_TRACKS: dict[str, dict[str, Any]] = {
     "doj_wcag_2027": {
         "id": "doj_wcag_2027",
-        "label": "DOJ WCAG 2.1 AA Cliff (April 26, 2027)",
-        "clock": "Statutory deadline April 26, 2027 for public entities >=50,000 population (under 4 months away)",
+        "label": "DOJ ADA Title II WCAG 2.1 AA Compliance",
+        "clock": "28 CFR 35.200 (as extended April 20, 2026): April 26, 2027 for >=50,000 pop; April 26, 2028 for <50,000 and special districts",
         "acv_range": "$25,000 - $150,000",
         "proof_angle": "Live automated axe-core + Lighthouse accessibility audit proving real WCAG 2.1 AA failures (and overlay-widget liability) plus GEO AI-search visibility gaps.",
         "research_tracks": [
@@ -110,9 +117,13 @@ WHALE_TRACKS: dict[str, dict[str, Any]] = {
             "Identify IT Director, Communications Director, and ADA Coordinator decision makers",
         ],
         "talk_tracks": [
-            "Opener: With the April 26, 2027 DOJ ADA Title II WCAG 2.1 AA deadline four months out, we ran a read-only scan on your public site and flagged concrete failures that overlay widgets will not legally shield.",
+            (
+                "Opener: Ahead of the DOJ ADA Title II WCAG 2.1 AA compliance deadline "
+                "(April 26, 2027 for >=50k entities; April 26, 2028 for <50k), we ran a read-only scan "
+                "on your public site and flagged concrete failures that overlay widgets will not legally shield."
+            ),
             "Proof Anchor: Instead of a 6-month discovery report, we deliver a prioritized remediation sprint plus AI resident-intake tools that improve accessibility and cut inbound staff tickets.",
-            "Next Step: Can we walk through your 1-page exposure scorecard for 15 minutes this week and map what can ship before April 26?",
+            "Next Step: Can we walk through your 1-page exposure scorecard for 15 minutes this week and map what can ship before your statutory deadline?",
         ],
         "objections": [
             {"objection": "We already installed an accessibility widget overlay.", "counter": "DOJ guidance and 2025-2026 ADA Title III/II enforcement explicitly show automated overlays do not satisfy WCAG 2.1 AA or stop repeat claims."},
@@ -367,7 +378,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
         {
             "id": "sow_parity",
             "prompt": "Does the AM kickoff deck match every deliverable promised in the signed SOW and sales transcript?",
-            "why": "Onboarding misalignment drives 24% of agency client churn.",
+            "why": "Onboarding misalignment is a top driver of agency client churn (AgencyAnalytics 2026: 24%).",
             "options": [
                 {"id": "matched", "label": "Line-by-line match verified against signed SOW", "recommended": True, "score": 20, "gap": None},
                 {"id": "minor_delta", "label": "Minor verbal promise spotted, clarifying before kickoff", "recommended": False, "score": 10, "gap": "Resolve verbal sales promises in writing before Day-1 kickoff."},
@@ -381,7 +392,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
             "options": [
                 {"id": "named_received", "label": "All required access received and tested", "recommended": True, "score": 20, "gap": None},
                 {"id": "named_pending", "label": "Named client owner + 48h deadline set", "recommended": False, "score": 12, "gap": "Send single consolidated access checklist with 48-hour launch dependency note."},
-                {"id": "missing", "label": "No access owner assigned yet", "recommended": False, "gap": "MISSING: Assign one client technical owner before scheduling launch dates."},
+                {"id": "missing", "label": "No access owner assigned yet", "recommended": False, "score": 0, "gap": "MISSING: Assign one client technical owner before scheduling launch dates."},
             ],
         },
         {
@@ -397,7 +408,7 @@ GRILL_QUESTIONS: dict[str, list[dict[str, Any]]] = {
         {
             "id": "kpi_baseline",
             "prompt": "Is the Day-0 baseline recorded for leads, conversions, and 30/60/90-day success targets?",
-            "why": "Lack of perceived value drives 32% of agency churn.",
+            "why": "Lack of perceived value is the #1 agency churn driver (AgencyAnalytics 2026: 32%).",
             "options": [
                 {"id": "recorded", "label": "Day-0 baseline and 30/60/90 KPIs signed off", "recommended": True, "score": 20, "gap": None},
                 {"id": "partial", "label": "Tracking exists, baseline snapshot pending", "recommended": False, "score": 10, "gap": "Capture Day-0 baseline metrics in writing before turning on campaigns."},
@@ -514,41 +525,109 @@ def _normalize_public_domain_or_url(raw: str, *, field: str = "website_url") -> 
     host = parsed.hostname.lower().rstrip(".")
     if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
         raise ToolsError("unsafe_url", f"{field} must not target localhost or private network addresses", status_code=422)
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_reserved
-        or ip_obj.is_multicast
-        or ip_obj.is_unspecified
-    ):
-        raise ToolsError("unsafe_url", f"{field} must not target localhost or private network addresses", status_code=422)
+    # Reject decimal/hex/octal obfuscated IP literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+    if host.isdigit() or re.fullmatch(r"0x[0-9a-f]+", host) or re.fullmatch(r"(?:0[0-7]+|\d+|0x[0-9a-f]+)(?:\.(?:0[0-7]+|\d+|0x[0-9a-f]+)){1,3}", host):
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            raise ToolsError("unsafe_url", f"{field} must not use obfuscated numeric IP addresses", status_code=422) from None
+    else:
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            ip_obj = None
+    if ip_obj is not None:
+        targets = [ip_obj]
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            targets.append(ip_obj.ipv4_mapped)
+        if any(
+            t.is_private
+            or t.is_loopback
+            or t.is_link_local
+            or t.is_reserved
+            or t.is_multicast
+            or t.is_unspecified
+            for t in targets
+        ):
+            raise ToolsError("unsafe_url", f"{field} must not target localhost or private network addresses", status_code=422)
     return candidate
 
 
-def _safe_float(value: Any, *, default: float | None = None) -> float | None:
+def _parse_bounded_float(
+    value: Any,
+    *,
+    field: str,
+    min_val: float = 0.0,
+    max_val: float = _MAX_USD,
+    default: float | None = None,
+) -> float | None:
     if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ToolsError("validation_error", f"{field} must be a finite number", status_code=422)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ToolsError("validation_error", f"{field} must be a finite number", status_code=422) from None
+    if not math.isfinite(parsed) or parsed < min_val or parsed > max_val:
+        raise ToolsError(
+            "validation_error",
+            f"{field} must be between {min_val:g} and {max_val:g}",
+            status_code=422,
+        )
+    return parsed
+
+
+def _parse_bounded_int(
+    value: Any,
+    *,
+    field: str,
+    min_val: int = 0,
+    max_val: int = _MAX_COUNT,
+    default: int | None = None,
+) -> int | None:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ToolsError("validation_error", f"{field} must be an integer", status_code=422)
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ToolsError("validation_error", f"{field} must be an integer", status_code=422) from None
+    if not math.isfinite(as_float) or not as_float.is_integer():
+        raise ToolsError("validation_error", f"{field} must be a finite whole number", status_code=422)
+    parsed = int(as_float)
+    if parsed < min_val or parsed > max_val:
+        raise ToolsError(
+            "validation_error",
+            f"{field} must be between {min_val} and {max_val}",
+            status_code=422,
+        )
+    return parsed
+
+
+def _safe_float(value: Any, *, default: float | None = None) -> float | None:
+    if value is None or value == "" or isinstance(value, bool):
         return default
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    if parsed != parsed or parsed in (float("inf"), float("-inf")):
+    if not math.isfinite(parsed):
         return default
     return parsed
 
 
 def _safe_int(value: Any, *, default: int | None = None) -> int | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return default
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        as_float = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(as_float):
+        return default
+    return int(as_float)
 
 
 def _build_print_html(title: str, subtitle: str, sections: list[tuple[str, list[str]]], footer_note: str) -> str:
@@ -588,18 +667,18 @@ class PlaybooksEngine:
     def __init__(self, store: ToolsHubStore) -> None:
         self.store = store
 
-    def _load_bucket(self, owner_scope: str) -> dict[str, Any]:
-        raw = self.store.get_kv(owner_scope, _NS, "state") or {}
+    def _normalize_bucket(self, raw: dict[str, Any] | None) -> dict[str, Any]:
+        src = raw or {}
         bucket: dict[str, Any] = {
-            "whale_briefs": list(raw.get("whale_briefs") or []),
-            "grill_sessions": list(raw.get("grill_sessions") or []),
-            "quotes": list(raw.get("quotes") or []),
-            "showrunner": dict(raw.get("showrunner") or {}),
-            "teardowns": list(raw.get("teardowns") or []),
-            "ops_accounts": list(raw.get("ops_accounts") or []),
-            "ship_gate_runs": list(raw.get("ship_gate_runs") or []),
-            "partner_pulses": list(raw.get("partner_pulses") or []),
-            "telemetry": dict(raw.get("telemetry") or {}),
+            "whale_briefs": list(src.get("whale_briefs") or []),
+            "grill_sessions": list(src.get("grill_sessions") or []),
+            "quotes": list(src.get("quotes") or []),
+            "showrunner": dict(src.get("showrunner") or {}),
+            "teardowns": list(src.get("teardowns") or []),
+            "ops_accounts": list(src.get("ops_accounts") or []),
+            "ship_gate_runs": list(src.get("ship_gate_runs") or []),
+            "partner_pulses": list(src.get("partner_pulses") or []),
+            "telemetry": dict(src.get("telemetry") or {}),
         }
         bucket["showrunner"].setdefault("sandbox_isolation_locked", True)
         bucket["showrunner"].setdefault("preflight_runs", 0)
@@ -610,8 +689,16 @@ class PlaybooksEngine:
         bucket["telemetry"].setdefault("quote_escalations", 0)
         return bucket
 
-    def _save_bucket(self, owner_scope: str, bucket: dict[str, Any]) -> None:
-        self.store.set_kv(owner_scope, _NS, "state", bucket)
+    def _load_bucket(self, owner_scope: str) -> dict[str, Any]:
+        return self._normalize_bucket(self.store.get_kv(owner_scope, _NS, "state"))
+
+    def _mutate_bucket(self, owner_scope: str, fn: Any) -> Any:
+        def _wrapped(raw: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+            bucket = self._normalize_bucket(raw)
+            res = fn(bucket)
+            return bucket, res
+
+        return self.store.mutate_kv(owner_scope, _NS, "state", _wrapped)
 
     def get_metrics(self, owner_scope: str) -> dict[str, Any]:
         bucket = self._load_bucket(owner_scope)
@@ -734,21 +821,26 @@ class PlaybooksEngine:
             "created_at": now,
         }
 
-        bucket = self._load_bucket(owner_scope)
-        bucket["whale_briefs"] = [record, *bucket["whale_briefs"]][:_MAX_LIST_ITEMS]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            bucket["whale_briefs"] = [record, *bucket["whale_briefs"]][:_MAX_LIST_ITEMS]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            return record
+
+        self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "whale_brief_created", {"id": brief_id, "track_id": track_id})
         return record
 
     def delete_whale_brief(self, owner_scope: str, brief_id: str) -> dict[str, Any]:
-        bucket = self._load_bucket(owner_scope)
-        before = len(bucket["whale_briefs"])
-        bucket["whale_briefs"] = [b for b in bucket["whale_briefs"] if b.get("id") != brief_id]
-        if len(bucket["whale_briefs"]) == before:
-            raise ToolsError("not_found", f"Whale brief {brief_id} not found", status_code=404)
-        self._save_bucket(owner_scope, bucket)
-        return {"deleted": True, "id": brief_id}
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            before = len(bucket["whale_briefs"])
+            bucket["whale_briefs"] = [b for b in bucket["whale_briefs"] if b.get("id") != brief_id]
+            if len(bucket["whale_briefs"]) == before:
+                raise ToolsError("not_found", f"Whale brief {brief_id} not found", status_code=404)
+            return {"deleted": True, "id": brief_id}
+
+        res = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(owner_scope, "playbooks", "whale_brief_deleted", {"id": brief_id})
+        return res
 
     def evaluate_grill_me(self, owner_scope: str, payload: dict[str, Any]) -> dict[str, Any]:
         mode = _clean_short(payload.get("mode") or "deal", field="mode", max_len=24).lower()
@@ -822,10 +914,12 @@ class PlaybooksEngine:
             "created_at": now,
         }
 
-        bucket = self._load_bucket(owner_scope)
-        bucket["grill_sessions"] = [record, *bucket["grill_sessions"]][:_MAX_LIST_ITEMS]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            bucket["grill_sessions"] = [record, *bucket["grill_sessions"]][:_MAX_LIST_ITEMS]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            return record
+
+        self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "grill_me_evaluated", {"id": session_id, "mode": mode, "verdict": verdict})
         return record
 
@@ -836,18 +930,26 @@ class PlaybooksEngine:
         if tier is None:
             raise ToolsError("invalid_tier", f"Unknown package tier: {tier_id}", status_code=422)
 
-        seats = _safe_int(payload.get("seats"), default=int(tier["min_seats"]))
-        if seats is None or seats < 1 or seats > 500:
-            raise ToolsError("validation_error", "seats must be between 1 and 500", status_code=422)
-
-        term_months = _safe_int(payload.get("term_months"), default=6)
-        if term_months is None or term_months < 1 or term_months > 36:
-            raise ToolsError("validation_error", "term_months must be between 1 and 36", status_code=422)
-
-        monthly_usd = _safe_float(payload.get("monthly_usd"), default=float(tier["default_monthly_usd"]))
-        setup_usd = _safe_float(payload.get("setup_usd"), default=float(tier["default_setup_usd"]))
-        if monthly_usd is None or monthly_usd < 0 or setup_usd is None or setup_usd < 0:
-            raise ToolsError("validation_error", "monthly_usd and setup_usd must be non-negative", status_code=422)
+        seats = _parse_bounded_int(payload.get("seats"), field="seats", min_val=1, max_val=500, default=int(tier["min_seats"]))
+        assert seats is not None
+        term_months = _parse_bounded_int(payload.get("term_months"), field="term_months", min_val=1, max_val=36, default=6)
+        assert term_months is not None
+        monthly_usd = _parse_bounded_float(
+            payload.get("monthly_usd"),
+            field="monthly_usd",
+            min_val=0.0,
+            max_val=_MAX_USD,
+            default=float(tier["default_monthly_usd"]),
+        )
+        assert monthly_usd is not None
+        setup_usd = _parse_bounded_float(
+            payload.get("setup_usd"),
+            field="setup_usd",
+            min_val=0.0,
+            max_val=_MAX_USD,
+            default=float(tier["default_setup_usd"]),
+        )
+        assert setup_usd is not None
 
         core_trigger = _clean_short(payload.get("core_trigger"), field="core_trigger", max_len=300)
         custom_scope = _clean_long(payload.get("custom_scope"), field="custom_scope", max_len=4000)
@@ -905,6 +1007,8 @@ class PlaybooksEngine:
             "tier_label": tier["label"],
             "seats": seats,
             "term_months": term_months,
+            "unit_monthly_usd": monthly_usd,
+            "total_monthly_usd": total_monthly,
             "monthly_usd": total_monthly,
             "setup_usd": setup_usd,
             "total_contract_value_usd": total_contract_value,
@@ -919,12 +1023,14 @@ class PlaybooksEngine:
             "created_at": now,
         }
 
-        bucket = self._load_bucket(owner_scope)
-        bucket["quotes"] = [record, *bucket["quotes"]][:_MAX_LIST_ITEMS]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        if escalation_reasons:
-            bucket["telemetry"]["quote_escalations"] = int(bucket["telemetry"].get("quote_escalations", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            bucket["quotes"] = [record, *bucket["quotes"]][:_MAX_LIST_ITEMS]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            if escalation_reasons:
+                bucket["telemetry"]["quote_escalations"] = int(bucket["telemetry"].get("quote_escalations", 0)) + 1
+            return record
+
+        self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "fast_quote_created", {"id": quote_id, "approval_status": approval_status})
         return record
 
@@ -932,71 +1038,85 @@ class PlaybooksEngine:
     # Suite B: Sandbox & Solutions (MomoBot Max Showrunner, Teardown-to-SOW)
     # -----------------------------------------------------------------------
 
-    def set_sandbox_isolation(self, owner_scope: str, locked: bool) -> dict[str, Any]:
-        bucket = self._load_bucket(owner_scope)
-        bucket["showrunner"]["sandbox_isolation_locked"] = bool(locked)
-        self._save_bucket(owner_scope, bucket)
-        self.store.audit(owner_scope, "playbooks", "sandbox_isolation_toggled", {"locked": bool(locked)})
-        return bucket["showrunner"]
+    def set_sandbox_isolation(self, owner_scope: str, locked: Any) -> dict[str, Any]:
+        if not isinstance(locked, bool):
+            raise ToolsError("validation_error", "locked must be a boolean true or false", status_code=422)
+
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            bucket["showrunner"]["sandbox_isolation_locked"] = locked
+            return dict(bucket["showrunner"])
+
+        updated = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(owner_scope, "playbooks", "sandbox_isolation_toggled", {"locked": locked})
+        return updated
 
     def run_showrunner_preflight(self, owner_scope: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         started = time.perf_counter()
         body = payload or {}
         session_name = _clean_short(body.get("session_name") or "Weekly Momo Sandbox Workshop", field="session_name", max_len=160)
-        bucket = self._load_bucket(owner_scope)
-        sandbox_locked = bool(body.get("sandbox_isolation_locked", bucket["showrunner"].get("sandbox_isolation_locked", True)))
-        bucket["showrunner"]["sandbox_isolation_locked"] = sandbox_locked
 
-        checks: list[dict[str, Any]] = [
-            {
-                "id": "sandbox_isolation",
-                "label": "Isolated Sandbox Tenant Lock (Public & Synthetic Data Only)",
-                "status": "PASS" if sandbox_locked else "FAIL",
-                "detail": "Private client namespaces blocked from live demo prompts." if sandbox_locked else "BLOCK: Enable Sandbox Isolation Lock before screen-sharing with prospects.",
-            },
-            {
-                "id": "golden_prompts",
-                "label": "3 Hotkey Golden Demo Prompts Armed",
-                "status": "PASS",
-                "detail": f"{len(GOLDEN_DEMOS)} pre-baked prompts loaded (zero live typing errors).",
-            },
-            {
-                "id": "cached_replay",
-                "label": "15-Second Cached Replay Fallback Armed",
-                "status": "PASS",
-                "detail": "Instant deterministic replay transcripts available for all 3 tracks if live latency spikes.",
-            },
-            {
-                "id": "pii_scrub",
-                "label": "Screen-Share PII & Cross-Client Guard",
-                "status": "PASS",
-                "detail": "Zero private CRM rows or client credentials exposed in Showrunner views.",
-            },
-            {
-                "id": "gateway_latency",
-                "label": "Local Gateway Preflight Response Time",
-                "status": "PASS",
-                "detail": f"Preflight completed in {round((time.perf_counter() - started) * 1000, 1)} ms (<15,000 ms live cutoff).",
-            },
-        ]
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            # Always evaluate persisted server state; ignore client-attested lock claims.
+            sandbox_locked = bool(bucket["showrunner"].get("sandbox_isolation_locked", True))
+            golden_count = len(GOLDEN_DEMOS)
+            replays_ready = all(
+                bool(d.get("cached_replay", {}).get("summary")) for d in GOLDEN_DEMOS
+            )
+            checks: list[dict[str, Any]] = [
+                {
+                    "id": "sandbox_isolation",
+                    "label": "Persisted Sandbox Isolation Lock (Public & Synthetic Only)",
+                    "status": "PASS" if sandbox_locked else "FAIL",
+                    "detail": (
+                        "Server sandbox lock is ON."
+                        if sandbox_locked
+                        else "BLOCK: Enable Sandbox Isolation Lock before screen-sharing with prospects."
+                    ),
+                },
+                {
+                    "id": "golden_prompts",
+                    "label": "3 Hotkey Golden Demo Prompts Loaded",
+                    "status": "PASS" if golden_count >= 3 else "FAIL",
+                    "detail": f"{golden_count} pre-baked prompts loaded.",
+                },
+                {
+                    "id": "cached_replay",
+                    "label": "15-Second Cached Replay Fallbacks Loaded",
+                    "status": "PASS" if replays_ready else "FAIL",
+                    "detail": "Deterministic cached replay transcripts verified present for all 3 tracks.",
+                },
+                {
+                    "id": "pii_scrub",
+                    "label": "Screen-Share Tabs & Notifications Check (Operator Visual Check)",
+                    "status": "MANUAL_CHECK",
+                    "detail": "Confirm browser tabs, Slack DMs, and private client bookmarks are closed before sharing screen.",
+                },
+                {
+                    "id": "gateway_latency",
+                    "label": "Local Gateway Preflight Response Time",
+                    "status": "PASS",
+                    "detail": f"Preflight completed in {round((time.perf_counter() - started) * 1000, 1)} ms (<15,000 ms live cutoff).",
+                },
+            ]
 
-        all_passed = all(c["status"] == "PASS" for c in checks)
-        now = utc_now_iso()
-        report = {
-            "id": f"sr_{uuid.uuid4().hex[:12]}",
-            "session_name": session_name,
-            "verdict": "GREEN_READY_TO_PRESENT" if all_passed else "RED_FIX_BEFORE_SHOW",
-            "sandbox_isolation_locked": sandbox_locked,
-            "checks": checks,
-            "checked_at": now,
-        }
+            automated_passed = all(c["status"] in {"PASS", "MANUAL_CHECK"} for c in checks)
+            now = utc_now_iso()
+            report = {
+                "id": f"sr_{uuid.uuid4().hex[:12]}",
+                "session_name": session_name,
+                "verdict": "GREEN_READY_TO_PRESENT" if automated_passed else "RED_FIX_BEFORE_SHOW",
+                "sandbox_isolation_locked": sandbox_locked,
+                "checks": checks,
+                "checked_at": now,
+            }
+            bucket["showrunner"]["preflight_runs"] = int(bucket["showrunner"].get("preflight_runs", 0)) + 1
+            if automated_passed:
+                bucket["showrunner"]["preflight_passes"] = int(bucket["showrunner"].get("preflight_passes", 0)) + 1
+            bucket["showrunner"]["last_preflight"] = report
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            return report
 
-        bucket["showrunner"]["preflight_runs"] = int(bucket["showrunner"].get("preflight_runs", 0)) + 1
-        if all_passed:
-            bucket["showrunner"]["preflight_passes"] = int(bucket["showrunner"].get("preflight_passes", 0)) + 1
-        bucket["showrunner"]["last_preflight"] = report
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
+        report = self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "showrunner_preflight", {"verdict": report["verdict"]})
         return report
 
@@ -1004,9 +1124,14 @@ class PlaybooksEngine:
         prospect_name = _clean_short(payload.get("prospect_name"), field="prospect_name", required=True, max_len=160)
         website_url = _normalize_public_domain_or_url(str(payload.get("website_url") or ""), field="website_url")
         workflow_summary = _clean_long(payload.get("workflow_summary"), field="workflow_summary", required=True, max_len=6000)
-        sprint_fee_usd = _safe_float(payload.get("sprint_fee_usd"), default=3500.0)
-        if sprint_fee_usd is None or sprint_fee_usd < 0:
-            raise ToolsError("validation_error", "sprint_fee_usd must be non-negative", status_code=422)
+        sprint_fee_usd = _parse_bounded_float(
+            payload.get("sprint_fee_usd"),
+            field="sprint_fee_usd",
+            min_val=0.0,
+            max_val=_MAX_USD,
+            default=3500.0,
+        )
+        assert sprint_fee_usd is not None
 
         lowered = workflow_summary.lower()
         scope_flags: list[dict[str, str]] = []
@@ -1069,10 +1194,12 @@ class PlaybooksEngine:
             "created_at": now,
         }
 
-        bucket = self._load_bucket(owner_scope)
-        bucket["teardowns"] = [record, *bucket["teardowns"]][:_MAX_LIST_ITEMS]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            bucket["teardowns"] = [record, *bucket["teardowns"]][:_MAX_LIST_ITEMS]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            return record
+
+        self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "teardown_sow_created", {"id": teardown_id, "flags": len(scope_flags)})
         return record
 
@@ -1120,13 +1247,13 @@ class PlaybooksEngine:
             missing_fields.append("onboarding_complete")
         elif onboarding_complete is False:
             risk_points += 20
-            risk_reasons.append("Onboarding misalignment / incomplete setup (24% churn driver)")
+            risk_reasons.append("Onboarding misalignment / incomplete setup (AgencyAnalytics 2026: 24% churn driver)")
 
         if kpi_report_sent is None:
             missing_fields.append("kpi_report_sent")
         elif kpi_report_sent is False:
             risk_points += 25
-            risk_reasons.append("Perceived-value silence: monthly ROI report unsent (32% churn driver)")
+            risk_reasons.append("Perceived-value silence: monthly ROI report unsent (AgencyAnalytics 2026: 32% churn driver)")
 
         if renewal_days is not None and renewal_days <= 45 and risk_points >= 20:
             risk_points += 20
@@ -1194,11 +1321,13 @@ class PlaybooksEngine:
         required_cc = _clean_short(payload.get("required_cc"), field="required_cc", max_len=300)
         notes = _clean_long(payload.get("notes"), field="notes", max_len=2000)
 
-        mrr = _safe_float(payload.get("monthly_retainer_usd"))
-        if mrr is not None and mrr < 0:
-            raise ToolsError("validation_error", "monthly_retainer_usd must be non-negative", status_code=422)
+        mrr = _parse_bounded_float(payload.get("monthly_retainer_usd"), field="monthly_retainer_usd", min_val=0.0, max_val=_MAX_USD)
+        slack_hours = _parse_bounded_float(payload.get("slack_response_hours"), field="slack_response_hours", min_val=0.0, max_val=_MAX_HOURS)
+        overdue_tasks = _parse_bounded_int(payload.get("overdue_tasks"), field="overdue_tasks", min_val=0, max_val=_MAX_COUNT)
+        revision_loops = _parse_bounded_int(payload.get("revision_loops"), field="revision_loops", min_val=0, max_val=_MAX_COUNT)
+        renewal_days = _parse_bounded_int(payload.get("renewal_days"), field="renewal_days", min_val=0, max_val=_MAX_RENEWAL_DAYS)
 
-        def _opt_bool(val: Any) -> bool | None:
+        def _opt_bool(val: Any, field: str) -> bool | None:
             if val is None or val == "":
                 return None
             if isinstance(val, bool):
@@ -1208,9 +1337,8 @@ class PlaybooksEngine:
                 return True
             if lowered in {"false", "0", "no"}:
                 return False
-            return None
+            raise ToolsError("validation_error", f"{field} must be true, false, or empty", status_code=422)
 
-        bucket = self._load_bucket(owner_scope)
         existing_id = _clean_short(payload.get("id"), field="id", max_len=64)
         acct_id = existing_id or f"acc_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -1220,42 +1348,47 @@ class PlaybooksEngine:
             "name": name,
             "owner": owner,
             "monthly_retainer_usd": mrr,
-            "slack_response_hours": _safe_float(payload.get("slack_response_hours")),
-            "overdue_tasks": _safe_int(payload.get("overdue_tasks")),
-            "revision_loops": _safe_int(payload.get("revision_loops")),
-            "renewal_days": _safe_int(payload.get("renewal_days")),
-            "onboarding_complete": _opt_bool(payload.get("onboarding_complete")),
-            "kpi_report_sent": _opt_bool(payload.get("kpi_report_sent")),
+            "slack_response_hours": slack_hours,
+            "overdue_tasks": overdue_tasks,
+            "revision_loops": revision_loops,
+            "renewal_days": renewal_days,
+            "onboarding_complete": _opt_bool(payload.get("onboarding_complete"), "onboarding_complete"),
+            "kpi_report_sent": _opt_bool(payload.get("kpi_report_sent"), "kpi_report_sent"),
             "required_cc": required_cc,
             "notes": notes,
             "updated_at": now,
         }
 
-        accounts = list(bucket["ops_accounts"])
-        replaced = False
-        for idx, cur in enumerate(accounts):
-            if cur.get("id") == acct_id:
-                accounts[idx] = entry
-                replaced = True
-                break
-        if not replaced:
-            if len(accounts) >= _MAX_OPS_ACCOUNTS:
-                raise ToolsError("limit_reached", f"Maximum {_MAX_OPS_ACCOUNTS} accounts per workspace", status_code=422)
-            accounts.append(entry)
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            accounts = list(bucket["ops_accounts"])
+            replaced = False
+            for idx, cur in enumerate(accounts):
+                if cur.get("id") == acct_id:
+                    accounts[idx] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                if len(accounts) >= _MAX_OPS_ACCOUNTS:
+                    raise ToolsError("limit_reached", f"Maximum {_MAX_OPS_ACCOUNTS} accounts per workspace", status_code=422)
+                accounts.append(entry)
+            bucket["ops_accounts"] = accounts
+            return self._score_account(entry)
 
-        bucket["ops_accounts"] = accounts
-        self._save_bucket(owner_scope, bucket)
+        scored = self._mutate_bucket(owner_scope, _apply)
         self.store.audit(owner_scope, "playbooks", "ops_account_upserted", {"id": acct_id})
-        return self._score_account(entry)
+        return scored
 
     def delete_ops_account(self, owner_scope: str, account_id: str) -> dict[str, Any]:
-        bucket = self._load_bucket(owner_scope)
-        before = len(bucket["ops_accounts"])
-        bucket["ops_accounts"] = [a for a in bucket["ops_accounts"] if a.get("id") != account_id]
-        if len(bucket["ops_accounts"]) == before:
-            raise ToolsError("not_found", f"Account {account_id} not found", status_code=404)
-        self._save_bucket(owner_scope, bucket)
-        return {"deleted": True, "id": account_id}
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            before = len(bucket["ops_accounts"])
+            bucket["ops_accounts"] = [a for a in bucket["ops_accounts"] if a.get("id") != account_id]
+            if len(bucket["ops_accounts"]) == before:
+                raise ToolsError("not_found", f"Account {account_id} not found", status_code=404)
+            return {"deleted": True, "id": account_id}
+
+        res = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(owner_scope, "playbooks", "ops_account_deleted", {"id": account_id})
+        return res
 
     def run_ship_gate(self, owner_scope: str, payload: dict[str, Any]) -> dict[str, Any]:
         target_client = _clean_short(payload.get("target_client"), field="target_client", required=True, max_len=140)
@@ -1263,200 +1396,268 @@ class PlaybooksEngine:
         draft_text = _clean_long(payload.get("draft_text"), field="draft_text", required=True, max_len=_MAX_TEXT_LEN)
         cc_list = _clean_short(payload.get("cc_list"), field="cc_list", max_len=400)
         raw_others = payload.get("other_client_names")
-        extra_others = [str(x).strip() for x in raw_others if str(x).strip()] if isinstance(raw_others, list) else []
+        extra_others: list[str] = []
+        if raw_others is not None:
+            if not isinstance(raw_others, list):
+                raise ToolsError("validation_error", "other_client_names must be a list", status_code=422)
+            if len(raw_others) > _MAX_OTHER_CLIENTS:
+                raise ToolsError("validation_error", f"other_client_names exceeds maximum {_MAX_OTHER_CLIENTS} items", status_code=422)
+            for item in raw_others:
+                cleaned_item = str(item or "").strip()
+                if len(cleaned_item) > 140:
+                    raise ToolsError("validation_error", "Each entry in other_client_names must be <= 140 characters", status_code=422)
+                if cleaned_item:
+                    extra_others.append(cleaned_item)
 
-        bucket = self._load_bucket(owner_scope)
-        roster_names = [str(a.get("name") or "").strip() for a in bucket["ops_accounts"]]
-        other_clients = [
-            name for name in dict.fromkeys([*roster_names, *extra_others])
-            if name and len(name) >= 3 and name.lower() != target_client.lower()
+        env_banned = [
+            tok.strip().lower()
+            for tok in (os.getenv("TOOLS_SHIP_GATE_BANNED_BRANDS") or "").split(",")
+            if tok.strip()
         ]
-
+        target_lower = target_client.lower()
+        cc_set = {addr.strip().lower() for addr in cc_list.split(",") if addr.strip()}
         lowered = draft_text.lower()
-        catches = 0
-        rows: list[dict[str, Any]] = []
 
-        # Gate 1: Client Firewall
-        leaked_clients = [name for name in other_clients if re.search(rf"\b{re.escape(name.lower())}\b", lowered)]
-        banned_cross_brand = ["immo" + "hrtal", "quorumproof"]
-        leaked_brands = [b for b in banned_cross_brand if b in lowered]
-        if leaked_clients or leaked_brands:
-            catches += len(leaked_clients) + len(leaked_brands)
-            rows.append({
-                "id": "client_firewall",
-                "gate": "1. Client & Lane Firewall",
-                "status": "FAIL",
-                "detail": f"Cross-client/lane leak detected: {', '.join([*leaked_clients, *leaked_brands])}. Remove immediately.",
-                "requires_human_tick": True,
-            })
-        else:
-            rows.append({
-                "id": "client_firewall",
-                "gate": "1. Client & Lane Firewall",
-                "status": "PASS",
-                "detail": f"0 foreign clients detected across {len(other_clients)} checked roster names; 0 cross-lane leaks.",
-                "requires_human_tick": False,
-            })
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            roster_names = [str(a.get("name") or "").strip() for a in bucket["ops_accounts"]]
+            other_clients = [
+                name for name in dict.fromkeys([*roster_names, *extra_others])
+                if name
+                and len(name) >= 3
+                and name.lower() != target_lower
+                and name.lower() not in target_lower
+            ]
 
-        # Gate 2: Voice & Anti-Slop Hygiene
-        hygiene_fails: list[str] = []
-        hygiene_warns: list[str] = []
-        if _EM_DASH_CHAR in draft_text or _EN_DASH_CHAR in draft_text:
-            hygiene_fails.append("Em dash or en dash detected (use regular hyphen or colon).")
-        found_disclaimers = [p for p in _DISCLAIMER_PHRASES if p in lowered]
-        if found_disclaimers:
-            hygiene_fails.append(f"Client-facing AI disclaimer found: {', '.join(found_disclaimers)}.")
-        if _EMOJI_RE.search(draft_text):
-            hygiene_warns.append("Emoji character detected.")
-        found_buzz = [b for b in _BUZZWORD_PHRASES if b in lowered]
-        if found_buzz:
-            hygiene_warns.append(f"Filler buzzwords found: {', '.join(found_buzz)}.")
+            catches = 0
+            rows: list[dict[str, Any]] = []
 
-        if hygiene_fails:
-            catches += len(hygiene_fails)
-            rows.append({
-                "id": "voice_hygiene",
-                "gate": "2. Voice & Anti-Slop Hygiene",
-                "status": "FAIL",
-                "detail": " ".join([*hygiene_fails, *hygiene_warns]),
-                "requires_human_tick": True,
-            })
-        elif hygiene_warns:
-            catches += len(hygiene_warns)
-            rows.append({
-                "id": "voice_hygiene",
-                "gate": "2. Voice & Anti-Slop Hygiene",
-                "status": "WARN",
-                "detail": " ".join(hygiene_warns),
-                "requires_human_tick": True,
-            })
-        else:
-            rows.append({
-                "id": "voice_hygiene",
-                "gate": "2. Voice & Anti-Slop Hygiene",
-                "status": "PASS",
-                "detail": "Zero em dashes, zero emojis, zero AI disclaimers, zero filler buzzwords.",
-                "requires_human_tick": False,
-            })
-
-        # Gate 3: Secrets & PII
-        secret_hits = [label for label, pat in _SECRET_PATTERNS if pat.search(draft_text)]
-        if secret_hits:
-            catches += len(secret_hits)
-            rows.append({
-                "id": "secrets_pii",
-                "gate": "3. Secrets & Payment Card Scan",
-                "status": "FAIL",
-                "detail": f"Sensitive pattern detected: {', '.join(secret_hits)}. Strip before saving or sending.",
-                "requires_human_tick": True,
-            })
-        else:
-            rows.append({
-                "id": "secrets_pii",
-                "gate": "3. Secrets & Payment Card Scan",
-                "status": "PASS",
-                "detail": "No API keys, tokens, private keys, or payment card numbers detected.",
-                "requires_human_tick": False,
-            })
-
-        # Gate 4: Placeholders & Links
-        placeholder_hits = [label for label, pat in _PLACEHOLDER_PATTERNS if pat.search(draft_text)]
-        if placeholder_hits:
-            catches += len(placeholder_hits)
-            rows.append({
-                "id": "placeholders_links",
-                "gate": "4. Placeholders & Unsafe Links",
-                "status": "FAIL",
-                "detail": f"Unfilled placeholder or unsafe link found: {', '.join(placeholder_hits)}.",
-                "requires_human_tick": True,
-            })
-        else:
-            rows.append({
-                "id": "placeholders_links",
-                "gate": "4. Placeholders & Unsafe Links",
-                "status": "PASS",
-                "detail": "No unfilled brackets, lorem ipsum, .example domains, or javascript: links.",
-                "requires_human_tick": False,
-            })
-
-        # Gate 5: Outcome ROI Framing
-        matched_outcomes = [sig for sig in _OUTCOME_SIGNALS if sig in lowered]
-        if matched_outcomes:
-            rows.append({
-                "id": "outcome_roi",
-                "gate": "5. Outcome & ROI Framing",
-                "status": "PASS",
-                "detail": f"Outcome signals present: {', '.join(matched_outcomes[:4])}.",
-                "requires_human_tick": False,
-            })
-        else:
-            catches += 1
-            rows.append({
-                "id": "outcome_roi",
-                "gate": "5. Outcome & ROI Framing",
-                "status": "WARN",
-                "detail": "No clear outcome metric (leads, conversions, booked calls, ROI, revenue) found. Add concrete results.",
-                "requires_human_tick": True,
-            })
-
-        # Gate 6: Holds & Required CC Check
-        matched_acct = next(
-            (a for a in bucket["ops_accounts"] if str(a.get("name") or "").strip().lower() == target_client.lower()),
-            None,
-        )
-        req_cc = str((matched_acct or {}).get("required_cc") or "").strip()
-        if req_cc:
-            missing_ccs = [addr.strip() for addr in req_cc.split(",") if addr.strip() and addr.strip().lower() not in cc_list.lower()]
-            if missing_ccs:
-                catches += len(missing_ccs)
+            # Gate 1: Client & Lane Firewall (punctuated names caught via (?<!\w)...(?!\w))
+            leaked_clients = [
+                name
+                for name in other_clients
+                if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", lowered)
+            ]
+            leaked_brands = [
+                brand
+                for brand in env_banned
+                if re.search(rf"(?<!\w){re.escape(brand)}(?!\w)", lowered)
+            ]
+            if leaked_clients or leaked_brands:
+                catches += len(leaked_clients) + len(leaked_brands)
                 rows.append({
-                    "id": "holds_cc",
-                    "gate": "6. Active Holds & Required CC",
+                    "id": "client_firewall",
+                    "gate": "1. Client & Lane Firewall",
                     "status": "FAIL",
-                    "detail": f"Missing required CC for {target_client}: {', '.join(missing_ccs)}.",
+                    "detail": f"Cross-client/lane leak detected: {', '.join([*leaked_clients, *leaked_brands])}. Remove immediately.",
                     "requires_human_tick": True,
                 })
             else:
                 rows.append({
-                    "id": "holds_cc",
-                    "gate": "6. Active Holds & Required CC",
+                    "id": "client_firewall",
+                    "gate": "1. Client & Lane Firewall",
                     "status": "PASS",
-                    "detail": f"Required CCs matched ({req_cc}). Confirm zero active holds prior to send.",
+                    "detail": f"0 foreign clients detected across {len(other_clients)} checked roster names; 0 cross-lane leaks.",
                     "requires_human_tick": False,
                 })
-        else:
-            rows.append({
-                "id": "holds_cc",
-                "gate": "6. Active Holds & Required CC",
-                "status": "WARN",
-                "detail": "No required CC saved on Ops Desk for this client yet. Confirm holds and partner CCs manually.",
-                "requires_human_tick": True,
-            })
 
-        has_fail = any(r["status"] == "FAIL" for r in rows)
-        has_warn = any(r["status"] == "WARN" for r in rows)
-        verdict = "BLOCKED" if has_fail else ("FIX_REQUIRED" if has_warn else "PASS")
-        ticks_required = sum(1 for r in rows if r["requires_human_tick"])
+            # Gate 2: Voice & Anti-Slop Hygiene
+            hygiene_fails: list[str] = []
+            hygiene_warns: list[str] = []
+            if _EM_DASH_CHAR in draft_text or _EN_DASH_CHAR in draft_text:
+                hygiene_fails.append("Em dash or en dash detected (use regular hyphen or colon).")
+            found_disclaimers = [p for p in _DISCLAIMER_PHRASES if p in lowered]
+            if found_disclaimers:
+                hygiene_fails.append(f"Client-facing AI disclaimer found: {', '.join(found_disclaimers)}.")
+            if _EMOJI_RE.search(draft_text):
+                hygiene_warns.append("Emoji character detected.")
+            found_buzz = [b for b in _BUZZWORD_PHRASES if b in lowered]
+            if found_buzz:
+                hygiene_warns.append(f"Filler buzzwords found: {', '.join(found_buzz)}.")
 
-        now = utc_now_iso()
-        run_id = f"sg_{uuid.uuid4().hex[:12]}"
-        record = {
-            "id": run_id,
-            "target_client": target_client,
-            "deliverable_title": deliverable_title,
-            "verdict": verdict,
-            "catches": catches,
-            "human_signoff_required": ticks_required,
-            "rows": rows,
-            "checked_at": now,
-        }
+            if hygiene_fails:
+                catches += len(hygiene_fails)
+                rows.append({
+                    "id": "voice_hygiene",
+                    "gate": "2. Voice & Anti-Slop Hygiene",
+                    "status": "FAIL",
+                    "detail": " ".join([*hygiene_fails, *hygiene_warns]),
+                    "requires_human_tick": True,
+                })
+            elif hygiene_warns:
+                catches += len(hygiene_warns)
+                rows.append({
+                    "id": "voice_hygiene",
+                    "gate": "2. Voice & Anti-Slop Hygiene",
+                    "status": "WARN",
+                    "detail": " ".join(hygiene_warns),
+                    "requires_human_tick": True,
+                })
+            else:
+                rows.append({
+                    "id": "voice_hygiene",
+                    "gate": "2. Voice & Anti-Slop Hygiene",
+                    "status": "PASS",
+                    "detail": "Zero em dashes, zero emojis, zero AI disclaimers, zero filler buzzwords.",
+                    "requires_human_tick": False,
+                })
 
-        bucket["ship_gate_runs"] = [record, *bucket["ship_gate_runs"]][:_MAX_LIST_ITEMS]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        bucket["telemetry"]["ship_gate_catches"] = int(bucket["telemetry"].get("ship_gate_catches", 0)) + catches
-        self._save_bucket(owner_scope, bucket)
-        self.store.audit(owner_scope, "playbooks", "ship_gate_run", {"id": run_id, "verdict": verdict, "catches": catches})
+            # Gate 3: Secrets & PII
+            secret_hits = [label for label, pat in _SECRET_PATTERNS if pat.search(draft_text)]
+            if secret_hits:
+                catches += len(secret_hits)
+                rows.append({
+                    "id": "secrets_pii",
+                    "gate": "3. Secrets & Payment Card Scan",
+                    "status": "FAIL",
+                    "detail": f"Sensitive pattern detected: {', '.join(secret_hits)}. Strip before saving or sending.",
+                    "requires_human_tick": True,
+                })
+            else:
+                rows.append({
+                    "id": "secrets_pii",
+                    "gate": "3. Secrets & Payment Card Scan",
+                    "status": "PASS",
+                    "detail": "No API keys, tokens, private keys, or payment card numbers detected.",
+                    "requires_human_tick": False,
+                })
+
+            # Gate 4: Placeholders & Links
+            placeholder_hits = [label for label, pat in _PLACEHOLDER_PATTERNS if pat.search(draft_text)]
+            if placeholder_hits:
+                catches += len(placeholder_hits)
+                rows.append({
+                    "id": "placeholders_links",
+                    "gate": "4. Placeholders & Unsafe Links",
+                    "status": "FAIL",
+                    "detail": f"Unfilled placeholder or unsafe link found: {', '.join(placeholder_hits)}.",
+                    "requires_human_tick": True,
+                })
+            else:
+                rows.append({
+                    "id": "placeholders_links",
+                    "gate": "4. Placeholders & Unsafe Links",
+                    "status": "PASS",
+                    "detail": "No unfilled brackets, lorem ipsum, .example domains, or javascript: links.",
+                    "requires_human_tick": False,
+                })
+
+            # Gate 5: Outcome ROI Framing
+            matched_outcomes = [sig for sig in _OUTCOME_SIGNALS if sig in lowered]
+            if matched_outcomes:
+                rows.append({
+                    "id": "outcome_roi",
+                    "gate": "5. Outcome & ROI Framing",
+                    "status": "PASS",
+                    "detail": f"Outcome signals present: {', '.join(matched_outcomes[:4])}.",
+                    "requires_human_tick": False,
+                })
+            else:
+                catches += 1
+                rows.append({
+                    "id": "outcome_roi",
+                    "gate": "5. Outcome & ROI Framing",
+                    "status": "WARN",
+                    "detail": "No clear outcome metric (leads, conversions, booked calls, ROI, revenue) found. Add concrete results.",
+                    "requires_human_tick": True,
+                })
+
+            # Gate 6: Holds & Exact Required CC Check
+            matched_acct = next(
+                (a for a in bucket["ops_accounts"] if str(a.get("name") or "").strip().lower() == target_lower),
+                None,
+            )
+            req_cc = str((matched_acct or {}).get("required_cc") or "").strip()
+            if req_cc:
+                required_addrs = [addr.strip() for addr in req_cc.split(",") if addr.strip()]
+                missing_ccs = [addr for addr in required_addrs if addr.lower() not in cc_set]
+                if missing_ccs:
+                    catches += len(missing_ccs)
+                    rows.append({
+                        "id": "holds_cc",
+                        "gate": "6. Active Holds & Required CC",
+                        "status": "FAIL",
+                        "detail": f"Missing required CC for {target_client}: {', '.join(missing_ccs)}.",
+                        "requires_human_tick": True,
+                    })
+                else:
+                    rows.append({
+                        "id": "holds_cc",
+                        "gate": "6. Active Holds & Required CC",
+                        "status": "PASS",
+                        "detail": f"Required CCs matched ({req_cc}). Confirm zero active holds prior to send.",
+                        "requires_human_tick": False,
+                    })
+            else:
+                rows.append({
+                    "id": "holds_cc",
+                    "gate": "6. Active Holds & Required CC",
+                    "status": "WARN",
+                    "detail": "No required CC saved on Ops Desk for this client yet. Confirm holds and partner CCs manually.",
+                    "requires_human_tick": True,
+                })
+
+            has_fail = any(r["status"] == "FAIL" for r in rows)
+            has_warn = any(r["status"] == "WARN" for r in rows)
+            verdict = "BLOCKED" if has_fail else ("FIX_REQUIRED" if has_warn else "PASS")
+            ticks_required = sum(1 for r in rows if r["requires_human_tick"])
+
+            now = utc_now_iso()
+            run_id = f"sg_{uuid.uuid4().hex[:12]}"
+            record = {
+                "id": run_id,
+                "target_client": target_client,
+                "deliverable_title": deliverable_title,
+                "verdict": verdict,
+                "catches": catches,
+                "human_signoff_required": ticks_required,
+                "signed_off_rows": [],
+                "signed_off_at": None,
+                "rows": rows,
+                "checked_at": now,
+            }
+
+            bucket["ship_gate_runs"] = [record, *bucket["ship_gate_runs"]][:_MAX_LIST_ITEMS]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            bucket["telemetry"]["ship_gate_catches"] = int(bucket["telemetry"].get("ship_gate_catches", 0)) + catches
+            return record
+
+        record = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(owner_scope, "playbooks", "ship_gate_run", {"id": record["id"], "verdict": record["verdict"], "catches": record["catches"]})
         return record
+
+    def record_ship_gate_signoff(self, owner_scope: str, run_id: str, checked_row_ids: Any) -> dict[str, Any]:
+        if not isinstance(checked_row_ids, list):
+            raise ToolsError("validation_error", "checked_row_ids must be a list of gate ids", status_code=422)
+        cleaned_ids = [str(x).strip() for x in checked_row_ids if str(x).strip()]
+
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            runs = list(bucket["ship_gate_runs"])
+            target_idx = next((idx for idx, r in enumerate(runs) if r.get("id") == run_id), None)
+            if target_idx is None:
+                raise ToolsError("not_found", f"Ship Gate run {run_id} not found", status_code=404)
+            run = dict(runs[target_idx])
+            if run.get("verdict") == "BLOCKED" or any(r.get("status") == "FAIL" for r in run.get("rows") or []):
+                raise ToolsError(
+                    "blocked_signoff",
+                    "Cannot sign off a BLOCKED Ship Gate report. Fix every FAIL row and re-run inspection.",
+                    status_code=422,
+                )
+            required_ids = {r["id"] for r in run.get("rows") or [] if r.get("requires_human_tick")}
+            valid_ids = [rid for rid in dict.fromkeys(cleaned_ids) if rid in required_ids]
+            run["signed_off_rows"] = valid_ids
+            run["signed_off_at"] = utc_now_iso() if required_ids.issubset(set(valid_ids)) else None
+            runs[target_idx] = run
+            bucket["ship_gate_runs"] = runs
+            return run
+
+        updated = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(
+            owner_scope,
+            "playbooks",
+            "ship_gate_signoff",
+            {"id": run_id, "signed_off_rows": updated["signed_off_rows"], "complete": bool(updated["signed_off_at"])},
+        )
+        return updated
 
     def generate_partner_pulse(self, owner_scope: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = payload or {}
@@ -1464,56 +1665,62 @@ class PlaybooksEngine:
         decisions_needed = _clean_long(body.get("decisions_needed"), field="decisions_needed", max_len=2000)
         capacity_note = _clean_short(body.get("capacity_note"), field="capacity_note", max_len=300)
 
-        bucket = self._load_bucket(owner_scope)
-        pulse = self._compute_account_pulse(bucket["ops_accounts"])
-        sg_runs = bucket["ship_gate_runs"]
-        sg_passed = sum(1 for r in sg_runs if r.get("verdict") == "PASS")
-        sg_rate = f"{round((sg_passed / len(sg_runs)) * 100)}%" if sg_runs else "DATA MISSING (0 Ship Gate runs logged)"
+        def _apply(bucket: dict[str, Any]) -> dict[str, Any]:
+            pulse = self._compute_account_pulse(bucket["ops_accounts"])
+            sg_runs = bucket["ship_gate_runs"]
+            sg_passed = sum(1 for r in sg_runs if r.get("verdict") == "PASS")
+            sg_rate = f"{round((sg_passed / len(sg_runs)) * 100)}%" if sg_runs else "DATA MISSING (0 Ship Gate runs logged)"
 
-        red_names = [a["name"] for a in pulse["accounts"] if a["status"] == "RED"]
-        yellow_names = [a["name"] for a in pulse["accounts"] if a["status"] == "YELLOW"]
-        missing_names = [a["name"] for a in pulse["accounts"] if a["status"] == "DATA_MISSING"]
+            red_names = [a["name"] for a in pulse["accounts"] if a["status"] == "RED"]
+            yellow_names = [a["name"] for a in pulse["accounts"] if a["status"] == "YELLOW"]
+            missing_names = [a["name"] for a in pulse["accounts"] if a["status"] == "DATA_MISSING"]
 
-        summary_lines = [
-            f"Roster Health ({week_label}): {pulse['total_accounts']} tracked accounts ({pulse['counts']['green']} Green, {pulse['counts']['yellow']} Yellow, {pulse['counts']['red']} Red, {pulse['counts']['data_missing']} Data Missing).",
-            f"Revenue at Risk: ${pulse['revenue_at_risk_usd']:,.0f}/mo across Red/Yellow accounts (Red: {', '.join(red_names) or 'none'}; Yellow: {', '.join(yellow_names) or 'none'}).",
-            f"QA Ship Gate Pass Rate: {sg_rate} across {len(sg_runs)} checked deliverables ({bucket['telemetry'].get('ship_gate_catches', 0)} pre-send catches logged).",
-            f"Capacity & Bottlenecks: {capacity_note or 'DATA MISSING (enter capacity note before sending)'}.",
-            f"Partner Decisions Needed: {decisions_needed or 'None flagged this week.'}",
-        ]
+            summary_lines = [
+                (
+                    f"Roster Health ({week_label}): {pulse['total_accounts']} tracked accounts "
+                    f"({pulse['counts']['green']} Green, {pulse['counts']['yellow']} Yellow, "
+                    f"{pulse['counts']['red']} Red, {pulse['counts']['data_missing']} Data Missing)."
+                ),
+                f"Revenue at Risk: ${pulse['revenue_at_risk_usd']:,.0f}/mo across Red/Yellow accounts (Red: {', '.join(red_names) or 'none'}; Yellow: {', '.join(yellow_names) or 'none'}).",
+                f"QA Ship Gate Pass Rate: {sg_rate} across {len(sg_runs)} checked deliverables ({bucket['telemetry'].get('ship_gate_catches', 0)} pre-send catches logged).",
+                f"Capacity & Bottlenecks: {capacity_note or 'DATA MISSING (enter capacity note before sending)'}.",
+                f"Partner Decisions Needed: {decisions_needed or 'None flagged this week.'}",
+            ]
 
-        now = utc_now_iso()
-        pulse_id = f"pp_{uuid.uuid4().hex[:12]}"
-        export_html = _build_print_html(
-            title=f"Friday Partner Pulse ({week_label})",
-            subtitle="3-5 Line Executive Summary + 1-Page Ops Packet (Human review required before sending)",
-            sections=[
-                ("Executive 5-Line Summary", summary_lines),
-                ("Red & Yellow Priority Interventions (48h)", [
-                    f"{a['name']} [{a['status']}] (Owner: {a.get('owner') or 'UNASSIGNED'}, ${float(a.get('monthly_retainer_usd') or 0):,.0f}/mo): {'; '.join(a['risk_reasons']) or 'Review needed'} -> {a['intervention_48h']}"
-                    for a in pulse["accounts"] if a["status"] in {"RED", "YELLOW"}
-                ] or ["No Red or Yellow accounts flagged."]),
-                ("Missing Telemetry Audit (Missing != Zero)", [
-                    f"{a['name']}: missing {', '.join(a['missing_fields'])}"
-                    for a in pulse["accounts"] if a["missing_fields"]
-                ] or ["All tracked accounts have complete telemetry."]),
-            ],
-            footer_note="Prepared inside MomoBot Ops Desk. Review and send manually (zero automated partner DMs).",
-        )
+            now = utc_now_iso()
+            pulse_id = f"pp_{uuid.uuid4().hex[:12]}"
+            export_html = _build_print_html(
+                title=f"Friday Partner Pulse ({week_label})",
+                subtitle="3-5 Line Executive Summary + 1-Page Ops Packet (Human review required before sending)",
+                sections=[
+                    ("Executive 5-Line Summary", summary_lines),
+                    ("Red & Yellow Priority Interventions (48h)", [
+                        f"{a['name']} [{a['status']}] (Owner: {a.get('owner') or 'UNASSIGNED'}, ${float(a.get('monthly_retainer_usd') or 0):,.0f}/mo): {'; '.join(a['risk_reasons']) or 'Review needed'} -> {a['intervention_48h']}"
+                        for a in pulse["accounts"] if a["status"] in {"RED", "YELLOW"}
+                    ] or ["No Red or Yellow accounts flagged."]),
+                    ("Missing Telemetry Audit (Missing != Zero)", [
+                        f"{a['name']}: missing {', '.join(a['missing_fields'])}"
+                        for a in pulse["accounts"] if a["missing_fields"]
+                    ] or ["All tracked accounts have complete telemetry."]),
+                ],
+                footer_note="Prepared inside MomoBot Ops Desk. Review and send manually (zero automated partner DMs).",
+            )
 
-        record = {
-            "id": pulse_id,
-            "week_label": week_label,
-            "summary_lines": summary_lines,
-            "revenue_at_risk_usd": pulse["revenue_at_risk_usd"],
-            "counts": pulse["counts"],
-            "missing_data_accounts": missing_names,
-            "export_html": export_html,
-            "created_at": now,
-        }
+            record = {
+                "id": pulse_id,
+                "week_label": week_label,
+                "summary_lines": summary_lines,
+                "revenue_at_risk_usd": pulse["revenue_at_risk_usd"],
+                "counts": pulse["counts"],
+                "missing_data_accounts": missing_names,
+                "export_html": export_html,
+                "created_at": now,
+            }
 
-        bucket["partner_pulses"] = [record, *bucket["partner_pulses"]][:20]
-        bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
-        self._save_bucket(owner_scope, bucket)
-        self.store.audit(owner_scope, "playbooks", "partner_pulse_generated", {"id": pulse_id})
+            bucket["partner_pulses"] = [record, *bucket["partner_pulses"]][:20]
+            bucket["telemetry"]["total_runs"] = int(bucket["telemetry"].get("total_runs", 0)) + 1
+            return record
+
+        record = self._mutate_bucket(owner_scope, _apply)
+        self.store.audit(owner_scope, "playbooks", "partner_pulse_generated", {"id": record["id"]})
         return record

@@ -134,10 +134,6 @@ _RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         (_POST, r"^/api/tools/upwork/gigs/import$"),
         (frozenset({"PATCH", "DELETE"}), rf"^/api/tools/upwork/gigs/{_ID}$"),
         (_POST, rf"^/api/tools/upwork/gigs/{_ID}/(proposal|promote-rfp|push-ghl)$"),
-        (_GET, r"^/api/tools/playbooks/state$"),
-        (_POST, r"^/api/tools/playbooks/(whale-brief|grill-me|fast-quote|showrunner/preflight|teardown-sow|ops/accounts|ops/ship-gate|ops/partner-pulse)$"),
-        (frozenset({"PUT"}), r"^/api/tools/playbooks/showrunner/sandbox-lock$"),
-        (frozenset({"DELETE"}), rf"^/api/tools/playbooks/(whale-brief|ops/accounts)/{_ID}$"),
     )
 )
 

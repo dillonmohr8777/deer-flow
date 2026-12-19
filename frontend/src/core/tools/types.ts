@@ -1160,6 +1160,8 @@ export interface FastQuoteRecord {
   tier_label: string;
   seats: number;
   term_months: number;
+  unit_monthly_usd?: number;
+  total_monthly_usd?: number;
   monthly_usd: number;
   setup_usd: number;
   total_contract_value_usd: number;
@@ -1200,7 +1202,7 @@ export interface GoldenDemoItem {
 export interface ShowrunnerCheckRow {
   id: string;
   label: string;
-  status: "PASS" | "FAIL";
+  status: "PASS" | "FAIL" | "MANUAL_CHECK";
   detail: string;
 }
 
@@ -1302,6 +1304,8 @@ export interface ShipGateReport {
   verdict: "PASS" | "FIX_REQUIRED" | "BLOCKED";
   catches: number;
   human_signoff_required: number;
+  signed_off_rows?: string[];
+  signed_off_at?: string | null;
   rows: ShipGateRow[];
   checked_at: string;
 }

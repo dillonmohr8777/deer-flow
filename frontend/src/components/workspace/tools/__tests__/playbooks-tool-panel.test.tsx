@@ -27,6 +27,7 @@ const apiMocks = rs.hoisted(() => ({
   upsertOpsAccount: rs.fn(),
   deleteOpsAccount: rs.fn(),
   runShipGate: rs.fn(),
+  recordShipGateSignoff: rs.fn(),
   generatePartnerPulse: rs.fn(),
 }));
 
@@ -58,8 +59,8 @@ const SAMPLE_STATE: PlaybooksStudioState = {
   tracks: [
     {
       id: "doj_wcag_2027",
-      label: "DOJ WCAG 2.1 AA Cliff (April 26, 2027)",
-      clock: "April 26, 2027 statutory deadline",
+      label: "DOJ ADA Title II WCAG 2.1 AA Compliance",
+      clock: "28 CFR 35.200 (as extended April 20, 2026)",
       acv_range: "$25,000 - $150,000",
       proof_angle: "Live axe-core audit",
       research_tracks: ["Run axe-core scan"],
@@ -140,7 +141,7 @@ const SAMPLE_STATE: PlaybooksStudioState = {
     accounts: [
       {
         id: "acc_1",
-        name: "Alpha Heating",
+        name: "Example Heating Demo",
         owner: "Sam",
         monthly_retainer_usd: 3500,
         slack_response_hours: 52,
@@ -194,16 +195,16 @@ describe("PlaybooksToolPanel", () => {
     cleanup();
   });
 
-  it("generates a Whale Brief on Sales tab and switches to Showrunner with Cached Replay", async () => {
+  it("generates a Whale Brief, rejects non-numeric Fast Quote input, and opens Showrunner Cached Replay", async () => {
     apiMocks.createWhaleBrief.mockResolvedValue({
       id: "wb_01",
       target_name: "River County DMO",
-      website_url: "https://rivercounty.gov",
+      website_url: "https://rivercounty.example",
       contact_name: "",
       contact_role: "",
       track_id: "doj_wcag_2027",
-      track_label: "DOJ WCAG 2.1 AA Cliff (April 26, 2027)",
-      clock: "April 26, 2027",
+      track_label: "DOJ ADA Title II WCAG 2.1 AA Compliance",
+      clock: "28 CFR 35.200 (as extended April 20, 2026)",
       acv_range: "$25,000 - $150,000",
       proof_angle: "Live axe-core audit",
       summary: "River County DMO mapped to DOJ WCAG 2.1 AA.",
@@ -235,11 +236,26 @@ describe("PlaybooksToolPanel", () => {
     });
     expect(onNotify).toHaveBeenCalled();
 
-    // Switch to Showrunner tab and open cached replay fallback
+    // Strict finite numeric validation blocks non-numeric Fast Quote submission (never silently coerces to 0)
+    fireEvent.change(screen.getByLabelText(/^Prospect Name \*$/), {
+      target: { value: "Bad Quote Co" },
+    });
+    fireEvent.change(screen.getByLabelText(/Monthly \(\$\)/), {
+      target: { value: "abc" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Draft Locked Fast Quote/ }),
+    );
+    expect(screen.getByText(/Monthly \(\$\) must be a finite number/i)).toBeTruthy();
+    expect(apiMocks.createFastQuote).not.toHaveBeenCalled();
+
+    // Switch to Showrunner tab, verify sandbox lock button is enabled after state loads, and open cached replay
     fireEvent.click(screen.getByRole("tab", { name: /Showrunner: Max Sandbox/ }));
     await waitFor(() => {
       expect(screen.getByText(/Demo 1: Local Service AI Front Desk/)).toBeTruthy();
     });
+    const lockBtn = screen.getByRole("button", { name: "Sandbox Isolation Lock" });
+    expect(lockBtn.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: /Cached Replay/ }));
     expect(
       screen.getByText(/Cached replay output ready in under 1 second/),
@@ -249,15 +265,60 @@ describe("PlaybooksToolPanel", () => {
     expect(onOpenTab).toHaveBeenCalledWith("rfp");
   });
 
-  it("renders Ops Desk Account Pulse and enforces blunt Ship Gate human check-offs", async () => {
+  it("keeps Sandbox Isolation Lock disabled until state loads (never fails open)", async () => {
+    navMocks.search = "role=showrunner";
+    apiMocks.getPlaybooksState.mockReturnValue(
+      new Promise(() => {
+        // Intentionally pending to assert disabled state during load.
+      }),
+    );
+    renderPanel();
+
+    const lockBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Sandbox Isolation Lock",
+    });
+    expect(lockBtn.disabled).toBe(true);
+    expect(screen.getByText("LOADING")).toBeTruthy();
+  });
+
+  it("persists Ship Gate human sign-off server-side and refuses clearing BLOCKED reports", async () => {
     navMocks.search = "role=ops";
-    apiMocks.runShipGate.mockResolvedValue({
+    apiMocks.runShipGate.mockResolvedValueOnce({
       id: "sg_01",
-      target_client: "Alpha Heating",
+      target_client: "Example Heating Demo",
       deliverable_title: "Monthly Recap",
       verdict: "FIX_REQUIRED",
       catches: 1,
       human_signoff_required: 1,
+      signed_off_rows: [],
+      signed_off_at: null,
+      rows: [
+        {
+          id: "client_firewall",
+          gate: "1. Client & Lane Firewall",
+          status: "PASS",
+          detail: "0 foreign clients detected.",
+          requires_human_tick: false,
+        },
+        {
+          id: "outcome_roi",
+          gate: "5. Outcome & ROI Framing",
+          status: "WARN",
+          detail: "Add concrete conversion metrics.",
+          requires_human_tick: true,
+        },
+      ],
+      checked_at: "2026-12-19T12:00:00Z",
+    });
+    apiMocks.recordShipGateSignoff.mockResolvedValueOnce({
+      id: "sg_01",
+      target_client: "Example Heating Demo",
+      deliverable_title: "Monthly Recap",
+      verdict: "FIX_REQUIRED",
+      catches: 1,
+      human_signoff_required: 1,
+      signed_off_rows: ["outcome_roi"],
+      signed_off_at: "2026-12-19T12:05:00Z",
       rows: [
         {
           id: "client_firewall",
@@ -279,11 +340,11 @@ describe("PlaybooksToolPanel", () => {
 
     renderPanel();
     await waitFor(() => {
-      expect(screen.getByText("Alpha Heating")).toBeTruthy();
+      expect(screen.getByText("Example Heating Demo")).toBeTruthy();
     });
 
     fireEvent.change(screen.getByLabelText(/Target Client \*/), {
-      target: { value: "Alpha Heating" },
+      target: { value: "Example Heating Demo" },
     });
     fireEvent.change(screen.getByLabelText(/Paste Client Copy/), {
       target: { value: "Quick status update with no metrics yet." },
@@ -297,8 +358,43 @@ describe("PlaybooksToolPanel", () => {
     });
 
     fireEvent.click(screen.getByLabelText("Reviewed"));
+    const saveBtn = screen.getByRole("button", { name: "Save Human Sign-Off" });
+    fireEvent.click(saveBtn);
+
     await waitFor(() => {
-      expect(screen.getByText(/Human Sign-Off Complete/)).toBeTruthy();
+      expect(apiMocks.recordShipGateSignoff).toHaveBeenCalledWith("sg_01", [
+        "outcome_roi",
+      ]);
+      expect(screen.getByText(/Cleared \(Signed Off\)/)).toBeTruthy();
     });
+
+    // BLOCKED run must never show Cleared or allow sign-off
+    apiMocks.runShipGate.mockResolvedValueOnce({
+      id: "sg_02",
+      target_client: "Example Heating Demo",
+      deliverable_title: "Leaked Draft",
+      verdict: "BLOCKED",
+      catches: 1,
+      human_signoff_required: 1,
+      signed_off_rows: [],
+      signed_off_at: null,
+      rows: [
+        {
+          id: "client_firewall",
+          gate: "1. Client & Lane Firewall",
+          status: "FAIL",
+          detail: "Cross-client leak detected.",
+          requires_human_tick: true,
+        },
+      ],
+      checked_at: "2026-12-19T12:10:00Z",
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Run 6-Gate Preflight Inspection/ }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/BLOCKED: Fix FAIL Rows and Re-Run/)).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Save Human Sign-Off" })).toBeNull();
   });
 });

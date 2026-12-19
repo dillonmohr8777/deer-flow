@@ -727,7 +727,6 @@ export function createFastQuote(
 
 export function runShowrunnerPreflight(payload?: {
   session_name?: string;
-  sandbox_isolation_locked?: boolean;
 }): Promise<ShowrunnerPreflightReport> {
   return toolsJson<ShowrunnerPreflightReport>(
     "/playbooks/showrunner/preflight",
@@ -776,6 +775,19 @@ export function runShipGate(payload: ShipGatePayload): Promise<ShipGateReport> {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function recordShipGateSignoff(
+  runId: string,
+  checkedRowIds: string[],
+): Promise<ShipGateReport> {
+  return toolsJson<ShipGateReport>(
+    `/playbooks/ops/ship-gate/${encodeURIComponent(runId)}/signoff`,
+    {
+      method: "POST",
+      body: JSON.stringify({ checked_row_ids: checkedRowIds }),
+    },
+  );
 }
 
 export function generatePartnerPulse(

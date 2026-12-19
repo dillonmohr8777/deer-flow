@@ -445,6 +445,59 @@ class ToolsHubStore:
                 (owner_scope, namespace, key, encoded, utc_now_iso()),
             )
 
+    def mutate_kv(
+        self,
+        owner_scope: str,
+        namespace: str,
+        key: str,
+        mutator: Any,
+    ) -> Any:
+        """Atomically read-modify-write a KV document under BEGIN IMMEDIATE."""
+        with self._lock:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=30.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """
+                    SELECT value_json FROM tools_kv
+                    WHERE owner_scope = ? AND namespace = ? AND key = ?
+                    """,
+                    (owner_scope, namespace, key),
+                ).fetchone()
+                current: dict[str, Any] = {}
+                if row is not None:
+                    parsed = json.loads(str(row["value_json"]))
+                    current = parsed if isinstance(parsed, dict) else {"value": parsed}
+                updated, result = mutator(current)
+                encoded = json.dumps(updated, separators=(",", ":"), sort_keys=True, allow_nan=False)
+                conn.execute(
+                    """
+                    INSERT INTO tools_kv (owner_scope, namespace, key, value_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_scope, namespace, key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (owner_scope, namespace, key, encoded, utc_now_iso()),
+                )
+                conn.execute("COMMIT")
+                return result
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
     def delete_kv(self, owner_scope: str, namespace: str, key: str | None = None) -> None:
         with self.connect() as conn:
             if key is None:

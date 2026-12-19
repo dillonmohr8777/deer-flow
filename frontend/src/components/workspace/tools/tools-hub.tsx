@@ -19,6 +19,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -27,6 +28,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { useIsClient, useIsRoleUnresolved } from "@/core/auth/AuthProvider";
 import { toolsQueryKeys, useToolsOverview } from "@/core/tools/hooks";
 import {
   isToolTab,
@@ -80,17 +82,40 @@ export function ToolsHub() {
     playbooks: null,
   });
 
+  const isClient = useIsClient();
+  const isRoleUnresolved = useIsRoleUnresolved();
+  const canAccessPlaybooks = !isClient && !isRoleUnresolved;
+  const visibleTabs = useMemo(
+    () =>
+      canAccessPlaybooks
+        ? TOOL_TABS
+        : TOOL_TABS.filter((tab) => tab.id !== "playbooks"),
+    [canAccessPlaybooks],
+  );
+
   const urlTabParam = searchParams.get("tab");
-  const initialTab: ToolTab = isToolTab(urlTabParam) ? urlTabParam : "linkedin";
-  const [activeTab, setActiveTab] = useState<ToolTab>(initialTab);
+  const resolveAllowedTab = useCallback(
+    (raw: string | null): ToolTab => {
+      if (!isToolTab(raw)) return "linkedin";
+      if (raw === "playbooks" && !canAccessPlaybooks) return "linkedin";
+      return raw;
+    },
+    [canAccessPlaybooks],
+  );
+  const [activeTab, setActiveTab] = useState<ToolTab>(() =>
+    resolveAllowedTab(urlTabParam),
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (isToolTab(urlTabParam)) {
-      setActiveTab(urlTabParam);
+      setActiveTab(resolveAllowedTab(urlTabParam));
     }
-  }, [urlTabParam]);
+  }, [urlTabParam, resolveAllowedTab]);
+
+  const effectiveTab: ToolTab =
+    activeTab === "playbooks" && !canAccessPlaybooks ? "linkedin" : activeTab;
 
   useEffect(() => {
     return () => {
@@ -115,24 +140,26 @@ export function ToolsHub() {
 
   const handleOpenTab = useCallback(
     (nextTab: ToolTab) => {
-      setActiveTab(nextTab);
+      const allowedTab =
+        nextTab === "playbooks" && !canAccessPlaybooks ? "linkedin" : nextTab;
+      setActiveTab(allowedTab);
       const params = new URLSearchParams(searchParams.toString());
-      params.set("tab", nextTab);
+      params.set("tab", allowedTab);
       const nextUrl = `${pathname || "/workspace/tools"}?${params.toString()}`;
       router.replace(nextUrl, { scroll: false });
-      tabRefs.current[nextTab]?.scrollIntoView?.({
+      tabRefs.current[allowedTab]?.scrollIntoView?.({
         block: "nearest",
         inline: "nearest",
       });
     },
-    [pathname, router, searchParams],
+    [canAccessPlaybooks, pathname, router, searchParams],
   );
 
   const handleTabKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) => {
-    const count = TOOL_TABS.length;
+    const count = visibleTabs.length;
     let targetIndex: number | null = null;
     if (event.key === "ArrowRight") {
       targetIndex = (index + 1) % count;
@@ -145,7 +172,7 @@ export function ToolsHub() {
     }
     if (targetIndex === null) return;
     event.preventDefault();
-    const targetTab = TOOL_TABS[targetIndex];
+    const targetTab = visibleTabs[targetIndex];
     if (targetTab) {
       tabRefs.current[targetTab.id]?.focus();
     }
@@ -231,8 +258,9 @@ export function ToolsHub() {
                   MomoBot Tools
                 </h1>
                 <p className="text-muted-foreground text-sm">
-                  LinkedIn Dev API and outreach, GoHighLevel API v2, RFP
-                  builder, Upwork MRR engine, and Playbook Studio.
+                  {canAccessPlaybooks
+                    ? "LinkedIn Dev API and outreach, GoHighLevel API v2, RFP builder, Upwork MRR engine, and Playbook Studio."
+                    : "LinkedIn Dev API and outreach, GoHighLevel API v2, RFP builder, and Upwork MRR engine."}
                 </p>
               </div>
             </div>
@@ -414,8 +442,8 @@ export function ToolsHub() {
                 aria-label="MomoBot Tools"
                 className="flex flex-nowrap items-center gap-1 overflow-x-auto pb-px"
               >
-                {TOOL_TABS.map((tab, index) => {
-                  const selected = activeTab === tab.id;
+                {visibleTabs.map((tab, index) => {
+                  const selected = effectiveTab === tab.id;
                   const tabId = `${tabBaseId}-tab-${tab.id}`;
                   return (
                     <button
@@ -427,6 +455,7 @@ export function ToolsHub() {
                       type="button"
                       role="tab"
                       aria-selected={selected}
+                      aria-controls={`${tabBaseId}-panel`}
                       tabIndex={selected ? 0 : -1}
                       onClick={() => handleOpenTab(tab.id)}
                       onKeyDown={(e) => handleTabKeyDown(e, index)}
@@ -446,35 +475,37 @@ export function ToolsHub() {
             </div>
 
             <div
+              id={`${tabBaseId}-panel`}
               role="tabpanel"
-              aria-labelledby={`${tabBaseId}-tab-${activeTab}`}
+              tabIndex={0}
+              aria-labelledby={`${tabBaseId}-tab-${effectiveTab}`}
               className="min-w-0"
             >
-              {activeTab === "linkedin" && (
+              {effectiveTab === "linkedin" && (
                 <LinkedInToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}
                 />
               )}
-              {activeTab === "ghl" && (
+              {effectiveTab === "ghl" && (
                 <GhlToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}
                 />
               )}
-              {activeTab === "rfp" && (
+              {effectiveTab === "rfp" && (
                 <RfpToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}
                 />
               )}
-              {activeTab === "upwork" && (
+              {effectiveTab === "upwork" && (
                 <UpworkToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}
                 />
               )}
-              {activeTab === "playbooks" && (
+              {effectiveTab === "playbooks" && canAccessPlaybooks && (
                 <PlaybooksToolPanel
                   onNotify={handleNotify}
                   onOpenTab={handleOpenTab}

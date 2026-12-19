@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import tools as tools_router
-from app.gateway.tools_hub.playbooks_engine import PlaybooksEngine
+from app.gateway.tools_hub.playbooks_engine import GRILL_QUESTIONS, PlaybooksEngine
 from app.gateway.tools_hub.store import ToolsError, ToolsHubStore, reset_tools_store_for_tests
 from deerflow.skills.slash import parse_slash_skill_reference
 
@@ -29,33 +30,50 @@ def test_whale_brief_escapes_html_and_rejects_unsafe_urls(engine: PlaybooksEngin
     brief = engine.create_whale_brief(
         "owner-sales",
         {
-            "target_name": "Acme <script>alert(1)</script> County",
-            "website_url": "acmecounty.gov",
+            "target_name": 'Acme <script>alert(1)</script><img src=x onerror=alert(1)> County',
+            "website_url": "acmecounty.example",
             "track_id": "doj_wcag_2027",
             "contact_name": "Jordan Lee",
         },
     )
     assert brief["track_id"] == "doj_wcag_2027"
-    assert brief["website_url"] == "https://acmecounty.gov"
+    assert brief["website_url"] == "https://acmecounty.example"
     assert "<script>" not in brief["export_html"]
+    assert "<img " not in brief["export_html"]
     assert "&lt;script&gt;" in brief["export_html"]
+    assert "&lt;img " in brief["export_html"]
+    assert "28 CFR 35.200" in brief["clock"]
     assert any("UNVERIFIED / NOT FOUND" in gap for gap in brief["unverified_gaps"])
 
-    with pytest.raises(ToolsError) as exc:
-        engine.create_whale_brief("owner-sales", {"target_name": "Bad", "website_url": "javascript:alert(1)"})
-    assert exc.value.code == "unsafe_url"
+    for bad_url in (
+        "javascript:alert(1)",
+        "http://127.0.0.1:8080",
+        "http://2130706433",
+        "http://0x7f000001",
+        "http://[::ffff:127.0.0.1]",
+    ):
+        with pytest.raises(ToolsError) as exc:
+            engine.create_whale_brief("owner-sales", {"target_name": "Bad", "website_url": bad_url})
+        assert exc.value.code == "unsafe_url"
 
-    with pytest.raises(ToolsError) as priv_exc:
-        engine.create_whale_brief("owner-sales", {"target_name": "Local", "website_url": "http://127.0.0.1:8080"})
-    assert priv_exc.value.code == "unsafe_url"
 
+def test_grill_me_walks_every_option_in_both_modes(engine: PlaybooksEngine) -> None:
+    # Regression test: every option across both deal and sop modes must evaluate cleanly with valid score
+    for mode, questions in GRILL_QUESTIONS.items():
+        for question in questions:
+            for opt in question["options"]:
+                assert "score" in opt
+                res = engine.evaluate_grill_me(
+                    "owner-grill",
+                    {"mode": mode, "subject": f"{mode}-{question['id']}-{opt['id']}", "answers": {question["id"]: opt["id"]}},
+                )
+                assert 0 <= res["score"] <= 100
 
-def test_grill_me_scores_deal_and_sop_modes_honestly(engine: PlaybooksEngine) -> None:
     ready = engine.evaluate_grill_me(
         "owner-sales",
         {
             "mode": "deal",
-            "subject": "Northstar Plumbing",
+            "subject": "Northstar Plumbing Demo",
             "answers": {
                 "champion_authority": "verified_eb",
                 "quantified_bleed": "hard_numbers",
@@ -69,17 +87,17 @@ def test_grill_me_scores_deal_and_sop_modes_honestly(engine: PlaybooksEngine) ->
     assert ready["verdict"] == "READY"
     assert ready["missing_answers"] == []
 
-    held = engine.evaluate_grill_me("owner-ops", {"mode": "sop", "subject": "Summit Dental Kickoff", "answers": {}})
+    held = engine.evaluate_grill_me("owner-ops", {"mode": "sop", "subject": "Demo Dental Kickoff", "answers": {}})
     assert held["score"] == 0
     assert held["verdict"] == "HOLD"
     assert len(held["missing_answers"]) == 5
 
 
-def test_fast_quote_enforces_price_floors_and_ama_gates(engine: PlaybooksEngine) -> None:
+def test_fast_quote_enforces_price_floors_bounds_and_ama_gates(engine: PlaybooksEngine) -> None:
     on_sheet = engine.create_fast_quote(
         "owner-sales",
         {
-            "prospect_name": "Summit HVAC",
+            "prospect_name": "Demo Service Co",
             "tier_id": "growth_ai_ops",
             "monthly_usd": 1500,
             "setup_usd": 2500,
@@ -88,6 +106,8 @@ def test_fast_quote_enforces_price_floors_and_ama_gates(engine: PlaybooksEngine)
         },
     )
     assert on_sheet["approval_status"] == "ON_SHEET_READY"
+    assert on_sheet["unit_monthly_usd"] == 1500.0
+    assert on_sheet["total_monthly_usd"] == 1500.0
     assert on_sheet["total_contract_value_usd"] == 11500.0
     assert on_sheet["ama_liability_gate_required"] is True
     assert on_sheet["never_hold_client_money"] is True
@@ -104,21 +124,49 @@ def test_fast_quote_enforces_price_floors_and_ama_gates(engine: PlaybooksEngine)
         },
     )
     assert escalated["approval_status"] == "NEEDS_LEADERSHIP_APPROVAL"
+    assert escalated["unit_monthly_usd"] == 250.0
+    assert escalated["total_monthly_usd"] == 500.0
     assert len(escalated["escalation_reasons"]) == 4
 
+    # Reject NaN, Infinity, overflow, boolean, and negatives with 422
+    for bad_payload in (
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": float("inf")},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": float("nan")},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": 1e308, "seats": 500},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "monthly_usd": -100},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "seats": float("inf")},
+        {"prospect_name": "Bad", "tier_id": "growth_ai_ops", "seats": True},
+    ):
+        with pytest.raises(ToolsError) as exc:
+            engine.create_fast_quote("owner-sales", bad_payload)
+        assert exc.value.status_code == 422
 
-def test_showrunner_preflight_and_teardown_scope_creep_detector(engine: PlaybooksEngine) -> None:
-    green = engine.run_showrunner_preflight("owner-sandbox", {"session_name": "Tuesday Sandbox", "sandbox_isolation_locked": True})
+
+def test_showrunner_preflight_uses_persisted_lock_and_teardown_flags_scope_creep(engine: PlaybooksEngine) -> None:
+    green = engine.run_showrunner_preflight("owner-sandbox", {"session_name": "Tuesday Sandbox"})
     assert green["verdict"] == "GREEN_READY_TO_PRESENT"
+    checks = {c["id"]: c for c in green["checks"]}
+    assert checks["pii_scrub"]["status"] == "MANUAL_CHECK"
 
-    red = engine.run_showrunner_preflight("owner-sandbox", {"session_name": "Unsafe Demo", "sandbox_isolation_locked": False})
+    # Non-bool lock rejected with 422
+    with pytest.raises(ToolsError) as exc:
+        engine.set_sandbox_isolation("owner-sandbox", "false")  # type: ignore[arg-type]
+    assert exc.value.status_code == 422
+
+    # Unlock via server state; preflight must ignore client-attested sandbox_isolation_locked=True
+    engine.set_sandbox_isolation("owner-sandbox", False)
+    red = engine.run_showrunner_preflight(
+        "owner-sandbox",
+        {"session_name": "Unsafe Demo", "sandbox_isolation_locked": True},
+    )
     assert red["verdict"] == "RED_FIX_BEFORE_SHOW"
+    assert red["sandbox_isolation_locked"] is False
 
     sow = engine.create_teardown_sow(
         "owner-sandbox",
         {
-            "prospect_name": "Regional Clinic",
-            "website_url": "clinic-demo.org",
+            "prospect_name": "Regional Clinic Demo",
+            "website_url": "clinic-demo.example",
             "workflow_summary": "Sync NetSuite ERP with HIPAA PHI records and hold client money in escrow",
             "sprint_fee_usd": 1500,
         },
@@ -128,7 +176,14 @@ def test_showrunner_preflight_and_teardown_scope_creep_detector(engine: Playbook
     assert {"erp", "netsuite", "hipaa", "phi", "hold client money", "sprint_floor"}.issubset(triggers)
 
 
-def test_account_pulse_missing_ne_zero_ship_gate_and_partner_pulse(engine: PlaybooksEngine) -> None:
+def test_account_pulse_ship_gate_firewall_signoff_and_partner_pulse(
+    engine: PlaybooksEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Negative telemetry must return 422
+    with pytest.raises(ToolsError) as neg_exc:
+        engine.upsert_ops_account("owner-ops", {"name": "Bad Telemetry", "slack_response_hours": -5})
+    assert neg_exc.value.status_code == 422
+
     engine.upsert_ops_account(
         "owner-ops",
         {
@@ -147,15 +202,16 @@ def test_account_pulse_missing_ne_zero_ship_gate_and_partner_pulse(engine: Playb
     engine.upsert_ops_account(
         "owner-ops",
         {
-            "name": "Beta Dental",
+            "name": "Acme Co.",
             "owner": "Taylor",
             "monthly_retainer_usd": 2000,
         },
     )
+    # Prefix entry "Alpha" should NOT false-fail drafts for "Alpha Heating"
     engine.upsert_ops_account(
         "owner-ops",
         {
-            "name": "Gamma Roofing",
+            "name": "Alpha",
             "owner": "Alex",
             "monthly_retainer_usd": 2500,
             "slack_response_hours": 4,
@@ -171,30 +227,54 @@ def test_account_pulse_missing_ne_zero_ship_gate_and_partner_pulse(engine: Playb
     pulse = state["account_pulse"]
     by_name = {a["name"]: a for a in pulse["accounts"]}
     assert by_name["Alpha Heating"]["status"] == "RED"
-    assert by_name["Beta Dental"]["status"] == "DATA_MISSING"
-    assert by_name["Gamma Roofing"]["status"] == "GREEN"
+    assert by_name["Acme Co."]["status"] == "DATA_MISSING"
+    assert by_name["Alpha"]["status"] == "GREEN"
     assert pulse["revenue_at_risk_usd"] == 3500.0
 
+    # Oversized other_client_names rejected with 422
+    with pytest.raises(ToolsError) as cap_exc:
+        engine.run_ship_gate(
+            "owner-ops",
+            {
+                "target_client": "Alpha Heating",
+                "draft_text": "Hello",
+                "other_client_names": [f"Client {i}" for i in range(205)],
+            },
+        )
+    assert cap_exc.value.status_code == 422
+
+    # Env-configured banned brand + punctuated foreign client ("Acme Co.") + exact CC mismatch ("jimbob@example.com.evil")
+    monkeypatch.setenv("TOOLS_SHIP_GATE_BANNED_BRANDS", "separate-brand-x")
     synthetic_token = "".join(["sk", "-", "1234567890", "abcdef1234"])
     blocked = engine.run_ship_gate(
         "owner-ops",
         {
             "target_client": "Alpha Heating",
             "deliverable_title": "Monthly Recap",
-            "draft_text": f"Update \u2014 this illustrative concept mentions Beta Dental, key {synthetic_token}, and [TBD] price.",
-            "cc_list": "someoneelse@example.com",
+            "draft_text": (
+                f"Update \u2014 this illustrative concept mentions Acme Co. renewed and separate-brand-x, "
+                f"key {synthetic_token}, and [TBD] price."
+            ),
+            "cc_list": "fakeops@example.com.evil",
         },
     )
     assert blocked["verdict"] == "BLOCKED"
     rows = {r["id"]: r for r in blocked["rows"]}
     assert rows["client_firewall"]["status"] == "FAIL"
+    assert "Acme Co." in rows["client_firewall"]["detail"]
+    assert "separate-brand-x" in rows["client_firewall"]["detail"]
     assert rows["voice_hygiene"]["status"] == "FAIL"
     assert rows["secrets_pii"]["status"] == "FAIL"
     assert rows["placeholders_links"]["status"] == "FAIL"
     assert rows["outcome_roi"]["status"] == "WARN"
     assert rows["holds_cc"]["status"] == "FAIL"
-    assert blocked["human_signoff_required"] == 6
 
+    # Signing off a BLOCKED report must fail with 422
+    with pytest.raises(ToolsError) as blk_exc:
+        engine.record_ship_gate_signoff("owner-ops", blocked["id"], ["outcome_roi"])
+    assert blk_exc.value.status_code == 422
+
+    # Clean draft for Alpha Heating must NOT false-fail on roster prefix "Alpha"
     clean = engine.run_ship_gate(
         "owner-ops",
         {
@@ -207,20 +287,40 @@ def test_account_pulse_missing_ne_zero_ship_gate_and_partner_pulse(engine: Playb
     assert clean["verdict"] == "PASS"
     assert clean["human_signoff_required"] == 0
 
+    # FIX_REQUIRED run supports persistent server-side sign-off
+    warn_run = engine.run_ship_gate(
+        "owner-ops",
+        {
+            "target_client": "Alpha Heating",
+            "deliverable_title": "No Metrics Update",
+            "draft_text": "Alpha Heating monthly check-in call is confirmed for Friday.",
+            "cc_list": "ops@example.com",
+        },
+    )
+    assert warn_run["verdict"] == "FIX_REQUIRED"
+    signed = engine.record_ship_gate_signoff("owner-ops", warn_run["id"], ["outcome_roi"])
+    assert signed["signed_off_rows"] == ["outcome_roi"]
+    assert signed["signed_off_at"] is not None
+    reloaded = engine.get_state("owner-ops")["ship_gate_runs"][0]
+    assert reloaded["signed_off_at"] == signed["signed_off_at"]
+
     partner = engine.generate_partner_pulse("owner-ops", {"week_label": "2026-12-19", "decisions_needed": "Approve Alpha save call"})
     assert len(partner["summary_lines"]) == 5
     assert "Alpha Heating" in partner["export_html"]
-    assert "Beta Dental" in partner["missing_data_accounts"]
+    assert "Acme Co." in partner["missing_data_accounts"]
 
 
-def test_strict_owner_scope_isolation_via_http_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_strict_owner_scope_isolation_and_staff_boundary_via_http_router(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reset_tools_store_for_tests()
     monkeypatch.setenv("TOOLS_HUB_DB_PATH", str(tmp_path / "router_playbooks.sqlite3"))
     monkeypatch.setenv("TOOLS_HUB_CIPHER_KEY", "synthetic-router-key-32bytes-0001")
 
-    active_owner = {"scope": "user-a"}
+    active_owner = {"scope": "user-a", "role": "admin"}
 
-    async def fake_scope(_request, *, require_browser_session: bool = False) -> str:
+    async def fake_scope(request, *, require_browser_session: bool = False) -> str:
+        request.state.user = SimpleNamespace(system_role=active_owner["role"])
         return active_owner["scope"]
 
     monkeypatch.setattr(tools_router, "_resolve_owner_scope", fake_scope)
@@ -234,7 +334,11 @@ def test_strict_owner_scope_isolation_via_http_router(tmp_path: Path, monkeypatc
     assert res.headers.get("cache-control") == "private, no-store"
     brief_id = res.json()["id"]
 
-    # Owner B must see 0 of Owner A's briefs and get 404 trying to delete it
+    # Sandbox-lock must reject string "false" with 422
+    bad_lock = client.put("/api/tools/playbooks/showrunner/sandbox-lock", json={"locked": "false"})
+    assert bad_lock.status_code == 422
+
+    # Owner B (staff) must see 0 of Owner A's briefs and get 404 trying to delete it
     active_owner["scope"] = "user-b"
     state_b = client.get("/api/tools/playbooks/state")
     assert state_b.status_code == 200
@@ -242,8 +346,19 @@ def test_strict_owner_scope_isolation_via_http_router(tmp_path: Path, monkeypatc
     del_b = client.delete(f"/api/tools/playbooks/whale-brief/{brief_id}")
     assert del_b.status_code == 404
 
-    # Overview includes playbooks metrics
+    # External `client` role gets 403 staff_only on all Playbook Studio endpoints and no playbooks in overview
+    active_owner["scope"] = "client-user-1"
+    active_owner["role"] = "client"
+    client_state = client.get("/api/tools/playbooks/state")
+    assert client_state.status_code == 403
+    assert client_state.json()["detail"]["code"] == "staff_only"
+    client_overview = client.get("/api/tools/overview")
+    assert client_overview.status_code == 200
+    assert "playbooks" not in client_overview.json()
+
+    # Staff overview includes playbooks metrics
     active_owner["scope"] = "user-a"
+    active_owner["role"] = "admin"
     overview = client.get("/api/tools/overview")
     assert overview.status_code == 200
     assert overview.json()["playbooks"]["whale_briefs_count"] == 1

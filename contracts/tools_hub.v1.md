@@ -202,3 +202,19 @@ class UpworkEngine:
 - `RfpToolPanel` from `./rfp-tool-panel` -> props `{ onNotify?: (msg: string) => void; onOpenTab?: (tab: ToolTab) => void }`
 - `UpworkToolPanel` from `./upwork-tool-panel` -> props `{ onNotify?: (msg: string) => void; onOpenTab?: (tab: ToolTab) => void }`
 where `export type ToolTab = "linkedin" | "ghl" | "rfp" | "upwork";` lives in `frontend/src/core/tools/types.ts`.
+
+
+## 6. Playbook Studio Amendment (Staff-Only Internal Extension, Dec 19, 2026)
+
+- **Access Boundary (Staff Only):** Unlike the four customer-safe Tools Hub tabs (`linkedin`, `ghl`, `rfp`, `upwork`), Playbook Studio (`/api/tools/playbooks/*` and the `playbooks` tab in `ToolsHub`) exposes internal sales talk tracks, locked price floors, Showrunner controls, and Ops Desk account-health rosters. It is **strictly excluded** from `client_boundary.py` (`client` system role receives HTTP `403`, enforced by both `AuthMiddleware` and `_require_staff_owner_scope` in `routers/tools.py`), omitted from `GET /api/tools/overview` for `client` principals, and hidden in `ToolsHub` whenever `useIsClient()` or `useIsRoleUnresolved()` is true.
+- **Endpoints:**
+  - `GET /api/tools/playbooks/state`
+  - `POST /api/tools/playbooks/whale-brief`, `DELETE /api/tools/playbooks/whale-brief/{brief_id}`
+  - `POST /api/tools/playbooks/grill-me`
+  - `POST /api/tools/playbooks/fast-quote`
+  - `POST /api/tools/playbooks/showrunner/preflight`, `PUT /api/tools/playbooks/showrunner/sandbox-lock`
+  - `POST /api/tools/playbooks/teardown-sow`
+  - `POST /api/tools/playbooks/ops/accounts`, `DELETE /api/tools/playbooks/ops/accounts/{account_id}`
+  - `POST /api/tools/playbooks/ops/ship-gate`, `POST /api/tools/playbooks/ops/ship-gate/{run_id}/signoff`
+  - `POST /api/tools/playbooks/ops/partner-pulse`
+- **Hard Invariants:** Atomic `BEGIN IMMEDIATE` KV updates (`store.mutate_kv`); strict finite/bounded numeric parsing (`422` on `NaN`/`Infinity`/overflow/negatives); strict boolean validation on `sandbox-lock`; server-persisted lock read during preflight (never client-attested); server-persisted Ship Gate sign-off (refuses `BLOCKED` reports); `application/octet-stream` downloads with sanitized filenames; zero hardcoded private brand names (configured via `TOOLS_SHIP_GATE_BANNED_BRANDS`).

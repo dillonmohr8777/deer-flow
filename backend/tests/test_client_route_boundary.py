@@ -149,18 +149,6 @@ CLIENT_REACHABLE_ROUTES = [
     "PUT /api/tools/ghl/config",
     "PUT /api/tools/linkedin/config",
     "PUT /api/tools/upwork/profile",
-    "DELETE /api/tools/playbooks/ops/accounts/{account_id}",
-    "DELETE /api/tools/playbooks/whale-brief/{brief_id}",
-    "GET /api/tools/playbooks/state",
-    "POST /api/tools/playbooks/fast-quote",
-    "POST /api/tools/playbooks/grill-me",
-    "POST /api/tools/playbooks/ops/accounts",
-    "POST /api/tools/playbooks/ops/partner-pulse",
-    "POST /api/tools/playbooks/ops/ship-gate",
-    "POST /api/tools/playbooks/showrunner/preflight",
-    "POST /api/tools/playbooks/teardown-sow",
-    "POST /api/tools/playbooks/whale-brief",
-    "PUT /api/tools/playbooks/showrunner/sandbox-lock",
 ]
 
 # One representative call per internal surface, including every class Dillon
@@ -170,6 +158,9 @@ CLIENT_REACHABLE_ROUTES = [
 INTERNAL_CALLS = [
     ("GET", "/api/team/channels"),
     ("POST", "/api/team/channels"),
+    ("GET", "/api/tools/playbooks/state"),
+    ("POST", "/api/tools/playbooks/whale-brief"),
+    ("POST", "/api/tools/playbooks/ops/ship-gate"),
     ("GET", "/api/academy"),
     ("POST", "/api/academy/lessons/x/progress"),
     ("GET", "/api/board/threads"),

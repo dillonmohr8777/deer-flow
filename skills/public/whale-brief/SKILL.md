@@ -11,7 +11,7 @@ Build a single-page, evidence-backed sales battlecard before any discovery or cl
 
 1. **Lock the target and signal track:** Capture exact organization name, website domain, and primary trigger track:
    - `BluWave / PE Roll-Up` (multi-location portfolio AI intake and digital growth)
-   - `DOJ WCAG 2.1 AA (April 26, 2027)` (state/local/DMO/WIOA public entities >=50k population facing statutory compliance deadline)
+   - `DOJ WCAG 2.1 AA (28 CFR 35.200)` (as extended by the April 2026 DOJ Interim Final Rule: April 26, 2027 for public entities >=50k pop; April 26, 2028 for <50k pop and special districts)
    - `Legistar Pre-RFP / WIOA / DMO` (agenda-stage budget approvals 3 to 9 months before RFP release)
    - `SEC Form D Growth Capital` (operating companies raising $1M-$100M+ fresh capital)
    - `GEO AI Search Invisibility` (brand missing in AI recommendations while ranking on Google)

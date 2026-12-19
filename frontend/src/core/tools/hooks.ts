@@ -46,6 +46,7 @@ import {
   pushRfpToGhl,
   pushUpworkGigToGhl,
   recordLinkedInIntentOutcome,
+  recordShipGateSignoff,
   renderLinkedInPreview,
   runShipGate,
   runShowrunnerPreflight,
@@ -841,10 +842,8 @@ export function useCreateFastQuote() {
 export function useRunShowrunnerPreflight() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (payload?: {
-      session_name?: string;
-      sandbox_isolation_locked?: boolean;
-    }) => runShowrunnerPreflight(payload),
+    mutationFn: (payload?: { session_name?: string }) =>
+      runShowrunnerPreflight(payload),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
@@ -900,6 +899,23 @@ export function useRunShipGate() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (payload: ShipGatePayload) => runShipGate(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
+      void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });
+    },
+  });
+}
+
+export function useRecordShipGateSignoff() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      runId,
+      checkedRowIds,
+    }: {
+      runId: string;
+      checkedRowIds: string[];
+    }) => recordShipGateSignoff(runId, checkedRowIds),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.playbooksState() });
       void qc.invalidateQueries({ queryKey: toolsQueryKeys.overview() });

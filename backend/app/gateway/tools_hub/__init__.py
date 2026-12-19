@@ -5,7 +5,6 @@ GoHighLevel API v2, RFP & Proposal Builder, Upwork MRR Gig Engine, and Playbook
 Studio (Whale Brief, Max Showrunner, and Ops Desk).
 """
 
-from app.gateway.tools_hub.playbooks_engine import PlaybooksEngine
 from app.gateway.tools_hub.store import (
     ToolsError,
     ToolsHubStore,
@@ -16,7 +15,6 @@ from app.gateway.tools_hub.store import (
 )
 
 __all__ = [
-    "PlaybooksEngine",
     "ToolsError",
     "ToolsHubStore",
     "compute_owner_scope",

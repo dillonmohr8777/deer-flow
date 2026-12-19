@@ -38,6 +38,7 @@ import {
   useEvaluateGrillMe,
   useGeneratePartnerPulse,
   usePlaybooksState,
+  useRecordShipGateSignoff,
   useRunShipGate,
   useRunShowrunnerPreflight,
   useSetSandboxIsolation,
@@ -82,16 +83,75 @@ function isRoleTab(val: string | null): val is PlaybookRoleTab {
   return val === "sales" || val === "showrunner" || val === "ops";
 }
 
+function sanitizeDownloadFilename(filename: string): string {
+  const cleaned = filename
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "playbook-artifact.html";
+}
+
 function downloadHtmlArtifact(filename: string, htmlContent: string) {
-  const blob = new Blob([htmlContent], { type: "text/html;charset=utf-8" });
+  // Always use application/octet-stream so browsers never render user-entered HTML same-origin.
+  const blob = new Blob([htmlContent], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = filename;
+  anchor.download = sanitizeDownloadFilename(filename);
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+type StrictNumberResult =
+  | { ok: true; value: number | null }
+  | { ok: false; error: string };
+
+function parseStrictNumber(
+  raw: string,
+  opts: {
+    label: string;
+    required?: boolean;
+    integer?: boolean;
+    min: number;
+    max: number;
+  },
+): StrictNumberResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (opts.required) {
+      return { ok: false, error: `${opts.label} is required.` };
+    }
+    return { ok: true, value: null };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return {
+      ok: false,
+      error: `${opts.label} must be a finite number.`,
+    };
+  }
+  if (opts.integer && !Number.isInteger(num)) {
+    return {
+      ok: false,
+      error: `${opts.label} must be a whole number.`,
+    };
+  }
+  if (num < opts.min || num > opts.max) {
+    return {
+      ok: false,
+      error: `${opts.label} must be between ${opts.min.toLocaleString()} and ${opts.max.toLocaleString()}.`,
+    };
+  }
+  return { ok: true, value: num };
+}
+
+function formatLocalIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 function statusBadgeVariant(
@@ -154,6 +214,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const upsertAccount = useUpsertOpsAccount();
   const deleteAccount = useDeleteOpsAccount();
   const runShipGate = useRunShipGate();
+  const recordShipGateSignoff = useRecordShipGateSignoff();
   const generatePartnerPulse = useGeneratePartnerPulse();
 
   // Suite A: Sales form states
@@ -179,6 +240,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const [fqSetup, setFqSetup] = useState("2500");
   const [fqTrigger, setFqTrigger] = useState("");
   const [fqCustomScope, setFqCustomScope] = useState("");
+  const [fqError, setFqError] = useState<string | null>(null);
   const [activeQuote, setActiveQuote] = useState<FastQuoteRecord | null>(null);
 
   // Suite B: Showrunner form states
@@ -193,6 +255,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const [tdUrl, setTdUrl] = useState("");
   const [tdWorkflow, setTdWorkflow] = useState("");
   const [tdFee, setTdFee] = useState("3500");
+  const [tdError, setTdError] = useState<string | null>(null);
   const [activeTeardown, setActiveTeardown] =
     useState<TeardownSowRecord | null>(null);
 
@@ -207,6 +270,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const [accOnboarding, setAccOnboarding] = useState("unknown");
   const [accKpiSent, setAccKpiSent] = useState("unknown");
   const [accRequiredCc, setAccRequiredCc] = useState("");
+  const [accError, setAccError] = useState<string | null>(null);
 
   const [sgClient, setSgClient] = useState("");
   const [sgTitle, setSgTitle] = useState("");
@@ -217,9 +281,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   );
   const [humanTicks, setHumanTicks] = useState<Record<string, boolean>>({});
 
-  const [ppWeek, setPpWeek] = useState(() =>
-    new Date().toISOString().slice(0, 10),
-  );
+  const [ppWeek, setPpWeek] = useState("");
   const [ppCapacity, setPpCapacity] = useState("");
   const [ppDecisions, setPpDecisions] = useState("");
   const [activePartnerPulse, setActivePartnerPulse] =
@@ -230,24 +292,100 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   const [activeSopGrill, setActiveSopGrill] =
     useState<GrillSessionRecord | null>(null);
 
+  useEffect(() => {
+    setPpWeek((prev) => prev || formatLocalIsoDate());
+  }, []);
+
+  useEffect(() => {
+    const tracks = state?.tracks;
+    if (tracks?.length && !tracks.some((t) => t.id === wbTrack)) {
+      setWbTrack(tracks[0]!.id);
+    }
+  }, [state?.tracks, wbTrack]);
+
+  useEffect(() => {
+    const tiers = state?.quote_tiers;
+    if (tiers?.length && !tiers.some((t) => t.id === fqTier)) {
+      const first = tiers[0]!;
+      setFqTier(first.id);
+      setFqMonthly(String(first.default_monthly_usd));
+      setFqSetup(String(first.default_setup_usd));
+      setFqSeats(String(first.min_seats));
+    }
+  }, [state?.quote_tiers, fqTier]);
+
   const displayedBrief = activeBrief ?? state?.whale_briefs?.[0] ?? null;
   const displayedPreflight =
     activePreflight ?? state?.showrunner?.last_preflight ?? null;
   const displayedQuote = activeQuote ?? state?.quotes?.[0] ?? null;
   const displayedTeardown = activeTeardown ?? state?.teardowns?.[0] ?? null;
-  const displayedShipGate =
-    activeShipGate ?? state?.ship_gate_runs?.[0] ?? null;
+  const displayedShipGate = useMemo(() => {
+    if (activeShipGate) {
+      const refreshed = state?.ship_gate_runs?.find(
+        (r) => r.id === activeShipGate.id,
+      );
+      return refreshed ?? activeShipGate;
+    }
+    return state?.ship_gate_runs?.[0] ?? null;
+  }, [activeShipGate, state?.ship_gate_runs]);
   const displayedPartnerPulse =
     activePartnerPulse ?? state?.partner_pulses?.[0] ?? null;
 
-  const sandboxLocked = state?.showrunner?.sandbox_isolation_locked ?? true;
+  // Never fail open while state is loading or errored.
+  const sandboxLocked: boolean | null = state?.showrunner
+    ? state.showrunner.sandbox_isolation_locked
+    : null;
+  const sandboxBusy =
+    sandboxLocked === null ||
+    stateQuery.isLoading ||
+    Boolean(stateQuery.error) ||
+    setSandboxLock.isPending ||
+    runPreflight.isPending;
 
-  const pendingHumanTicks = useMemo(() => {
-    if (!displayedShipGate) return 0;
-    return displayedShipGate.rows.filter(
-      (row) => row.requires_human_tick && !humanTicks[row.id],
-    ).length;
-  }, [displayedShipGate, humanTicks]);
+  useEffect(() => {
+    if (!displayedShipGate) return;
+    const savedRows = displayedShipGate.signed_off_rows ?? [];
+    setHumanTicks((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const row of displayedShipGate.rows) {
+        if (!row.requires_human_tick) continue;
+        const key = `${displayedShipGate.id}:${row.id}`;
+        next[key] =
+          savedRows.includes(row.id) || Boolean(prev[key]);
+      }
+      return next;
+    });
+  }, [displayedShipGate]);
+
+  const shipGateHasFail = Boolean(
+    displayedShipGate &&
+      (displayedShipGate.verdict === "BLOCKED" ||
+        displayedShipGate.rows.some((row) => row.status === "FAIL")),
+  );
+
+  const requiredTickRows = useMemo(
+    () =>
+      displayedShipGate
+        ? displayedShipGate.rows.filter((row) => row.requires_human_tick)
+        : [],
+    [displayedShipGate],
+  );
+
+  const checkedRowIds = useMemo(() => {
+    if (!displayedShipGate) return [];
+    return requiredTickRows
+      .filter((row) => Boolean(humanTicks[`${displayedShipGate.id}:${row.id}`]))
+      .map((row) => row.id);
+  }, [displayedShipGate, requiredTickRows, humanTicks]);
+
+  const pendingHumanTicks = requiredTickRows.length - checkedRowIds.length;
+
+  const shipGateServerCleared = Boolean(
+    displayedShipGate &&
+      !shipGateHasFail &&
+      (displayedShipGate.verdict === "PASS" ||
+        Boolean(displayedShipGate.signed_off_at)),
+  );
 
   const handleRoleKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
@@ -330,14 +468,57 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
 
   const handleFastQuoteSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setFqError(null);
+    const seatsRes = parseStrictNumber(fqSeats, {
+      label: "Seats",
+      required: true,
+      integer: true,
+      min: 1,
+      max: 500,
+    });
+    if (!seatsRes.ok) {
+      setFqError(seatsRes.error);
+      return;
+    }
+    const termRes = parseStrictNumber(fqTerm, {
+      label: "Months",
+      required: true,
+      integer: true,
+      min: 1,
+      max: 36,
+    });
+    if (!termRes.ok) {
+      setFqError(termRes.error);
+      return;
+    }
+    const monthlyRes = parseStrictNumber(fqMonthly, {
+      label: "Monthly ($)",
+      required: true,
+      min: 0,
+      max: 10_000_000,
+    });
+    if (!monthlyRes.ok) {
+      setFqError(monthlyRes.error);
+      return;
+    }
+    const setupRes = parseStrictNumber(fqSetup, {
+      label: "Setup ($)",
+      required: true,
+      min: 0,
+      max: 10_000_000,
+    });
+    if (!setupRes.ok) {
+      setFqError(setupRes.error);
+      return;
+    }
     try {
       const res = await createFastQuote.mutateAsync({
         prospect_name: fqProspect,
         tier_id: fqTier,
-        seats: Number(fqSeats) || 1,
-        term_months: Number(fqTerm) || 6,
-        monthly_usd: Number(fqMonthly) || 0,
-        setup_usd: Number(fqSetup) || 0,
+        seats: seatsRes.value!,
+        term_months: termRes.value!,
+        monthly_usd: monthlyRes.value!,
+        setup_usd: setupRes.value!,
         core_trigger: fqTrigger,
         custom_scope: fqCustomScope,
       });
@@ -348,22 +529,23 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
           : `On-sheet Fast Quote ready for ${res.prospect_name}.`,
       );
     } catch (err) {
-      onNotify?.(
-        err instanceof Error ? err.message : "Could not generate Fast Quote.",
-      );
+      const msg =
+        err instanceof Error ? err.message : "Could not generate Fast Quote.";
+      setFqError(msg);
+      onNotify?.(msg);
     }
   };
 
   const handleRunPreflight = async () => {
+    if (sandboxBusy) return;
     try {
       const res = await runPreflight.mutateAsync({
         session_name: srSessionName,
-        sandbox_isolation_locked: sandboxLocked,
       });
       setActivePreflight(res);
       onNotify?.(
         res.verdict === "GREEN_READY_TO_PRESENT"
-          ? "Showrunner preflight GREEN: safe to present."
+          ? "Showrunner preflight GREEN: automated checks passed; complete manual screen-share check before sharing."
           : "Showrunner preflight RED: lock Sandbox Isolation before screen-sharing.",
       );
     } catch (err) {
@@ -374,6 +556,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
   };
 
   const handleToggleSandboxLock = async () => {
+    if (sandboxLocked === null || sandboxBusy) return;
     try {
       const next = !sandboxLocked;
       await setSandboxLock.mutateAsync(next);
@@ -391,12 +574,23 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
 
   const handleTeardownSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setTdError(null);
+    const feeRes = parseStrictNumber(tdFee, {
+      label: "2-Week Sprint Fee ($)",
+      required: true,
+      min: 0,
+      max: 10_000_000,
+    });
+    if (!feeRes.ok) {
+      setTdError(feeRes.error);
+      return;
+    }
     try {
       const res = await createTeardown.mutateAsync({
         prospect_name: tdProspect,
         website_url: tdUrl,
         workflow_summary: tdWorkflow,
-        sprint_fee_usd: Number(tdFee) || 0,
+        sprint_fee_usd: feeRes.value!,
       });
       setActiveTeardown(res);
       onNotify?.(
@@ -405,25 +599,75 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
           : `Bounded 2-week Teardown SOW created for ${res.prospect_name}.`,
       );
     } catch (err) {
-      onNotify?.(
-        err instanceof Error ? err.message : "Could not build Teardown SOW.",
-      );
+      const msg =
+        err instanceof Error ? err.message : "Could not build Teardown SOW.";
+      setTdError(msg);
+      onNotify?.(msg);
     }
   };
 
   const handleAccountSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setAccError(null);
+    const mrrRes = parseStrictNumber(accMrr, {
+      label: "Retainer ($/mo)",
+      min: 0,
+      max: 10_000_000,
+    });
+    if (!mrrRes.ok) {
+      setAccError(mrrRes.error);
+      return;
+    }
+    const slackRes = parseStrictNumber(accSlackHours, {
+      label: "Slack Latency (hrs)",
+      min: 0,
+      max: 8760,
+    });
+    if (!slackRes.ok) {
+      setAccError(slackRes.error);
+      return;
+    }
+    const overdueRes = parseStrictNumber(accOverdue, {
+      label: "Overdue Tasks",
+      integer: true,
+      min: 0,
+      max: 10_000,
+    });
+    if (!overdueRes.ok) {
+      setAccError(overdueRes.error);
+      return;
+    }
+    const revRes = parseStrictNumber(accRevisions, {
+      label: "Revision Loops",
+      integer: true,
+      min: 0,
+      max: 10_000,
+    });
+    if (!revRes.ok) {
+      setAccError(revRes.error);
+      return;
+    }
+    const renewalRes = parseStrictNumber(accRenewalDays, {
+      label: "Renewal Days",
+      integer: true,
+      min: 0,
+      max: 3650,
+    });
+    if (!renewalRes.ok) {
+      setAccError(renewalRes.error);
+      return;
+    }
     try {
       const toOptBool = (val: string) =>
         val === "yes" ? true : val === "no" ? false : null;
       const saved = await upsertAccount.mutateAsync({
         name: accName,
         owner: accOwner,
-        monthly_retainer_usd: accMrr ? Number(accMrr) : null,
-        slack_response_hours: accSlackHours ? Number(accSlackHours) : null,
-        overdue_tasks: accOverdue ? Number(accOverdue) : null,
-        revision_loops: accRevisions ? Number(accRevisions) : null,
-        renewal_days: accRenewalDays ? Number(accRenewalDays) : null,
+        monthly_retainer_usd: mrrRes.value,
+        slack_response_hours: slackRes.value,
+        overdue_tasks: overdueRes.value,
+        revision_loops: revRes.value,
+        renewal_days: renewalRes.value,
         onboarding_complete: toOptBool(accOnboarding),
         kpi_report_sent: toOptBool(accKpiSent),
         required_cc: accRequiredCc,
@@ -442,8 +686,32 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
         `Saved ${saved.name} to Account Pulse (${saved.status}).`,
       );
     } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Could not save account.";
+      setAccError(msg);
+      onNotify?.(msg);
+    }
+  };
+
+  const handleDeleteWhaleBrief = async (briefId: string) => {
+    try {
+      await deleteWhaleBrief.mutateAsync(briefId);
+      setActiveBrief(null);
+      onNotify?.("Deleted Whale Brief.");
+    } catch (err) {
       onNotify?.(
-        err instanceof Error ? err.message : "Could not save account.",
+        err instanceof Error ? err.message : "Could not delete Whale Brief.",
+      );
+    }
+  };
+
+  const handleDeleteOpsAccount = async (accountId: string, name: string) => {
+    try {
+      await deleteAccount.mutateAsync(accountId);
+      onNotify?.(`Removed ${name} from Account Pulse.`);
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : `Could not remove ${name}.`,
       );
     }
   };
@@ -465,6 +733,26 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
     } catch (err) {
       onNotify?.(
         err instanceof Error ? err.message : "Ship Gate inspection failed.",
+      );
+    }
+  };
+
+  const handleSaveShipGateSignoff = async () => {
+    if (!displayedShipGate || shipGateHasFail) return;
+    try {
+      const updated = await recordShipGateSignoff.mutateAsync({
+        runId: displayedShipGate.id,
+        checkedRowIds,
+      });
+      setActiveShipGate(updated);
+      onNotify?.(
+        updated.signed_off_at
+          ? `Human sign-off saved for ${updated.target_client}.`
+          : `Saved partial review progress for ${updated.target_client}.`,
+      );
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? err.message : "Could not save human sign-off.",
       );
     }
   };
@@ -556,6 +844,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                aria-controls={`${tabBaseId}-role-panel-${tab.id}`}
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setRoleTab(tab.id)}
                 onKeyDown={(e) => handleRoleKeyDown(e, idx)}
@@ -590,7 +879,9 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
       {/* ================================================================= */}
       {roleTab === "sales" && (
         <div
+          id={`${tabBaseId}-role-panel-sales`}
           role="tabpanel"
+          tabIndex={0}
           aria-labelledby={`${tabBaseId}-role-sales`}
           className="space-y-6"
         >
@@ -626,7 +917,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   required
                   value={wbTarget}
                   onChange={(e) => setWbTarget(e.target.value)}
-                  placeholder="Summit County Tourism Board"
+                  placeholder="Example County DMO"
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -646,7 +937,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   spellCheck={false}
                   value={wbUrl}
                   onChange={(e) => setWbUrl(e.target.value)}
-                  placeholder="https://example-org.gov"
+                  placeholder="https://agency-demo.example"
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -671,7 +962,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   ))}
                   {!state?.tracks?.length && (
                     <option value="doj_wcag_2027">
-                      DOJ WCAG 2.1 AA Cliff (April 26, 2027)
+                      DOJ ADA Title II WCAG 2.1 AA Compliance
                     </option>
                   )}
                 </select>
@@ -796,13 +1087,10 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="min-h-10"
+                      disabled={deleteWhaleBrief.isPending}
+                      className="min-h-11 min-w-11"
                       aria-label={`Delete brief ${displayedBrief.target_name}`}
-                      onClick={async () => {
-                        await deleteWhaleBrief.mutateAsync(displayedBrief.id);
-                        setActiveBrief(null);
-                        onNotify?.("Deleted Whale Brief.");
-                      }}
+                      onClick={() => handleDeleteWhaleBrief(displayedBrief.id)}
                     >
                       <Trash2 className="size-4" aria-hidden="true" />
                     </Button>
@@ -827,8 +1115,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                       4 Parallel Research Tracks
                     </h4>
                     <ul className="text-muted-foreground mt-1.5 list-disc space-y-1 pl-5 text-xs">
-                      {displayedBrief.research_tracks.map((track) => (
-                        <li key={track}>{track}</li>
+                      {displayedBrief.research_tracks.map((track, idx) => (
+                        <li key={`${idx}-${track}`}>{track}</li>
                       ))}
                     </ul>
                   </div>
@@ -838,8 +1126,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                         3 Plain-English Talk Tracks
                       </h4>
                       <ul className="text-muted-foreground mt-1.5 list-disc space-y-1.5 pl-4 text-xs">
-                        {displayedBrief.talk_tracks.map((line) => (
-                          <li key={line}>{line}</li>
+                        {displayedBrief.talk_tracks.map((line, idx) => (
+                          <li key={`${idx}-${line}`}>{line}</li>
                         ))}
                       </ul>
                     </div>
@@ -848,8 +1136,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                         Silent Pass-2 Ambition Upgrades
                       </h4>
                       <ul className="text-muted-foreground mt-1.5 list-disc space-y-1.5 pl-4 text-xs">
-                        {displayedBrief.pass2_upgrades.map((up) => (
-                          <li key={up}>{up}</li>
+                        {displayedBrief.pass2_upgrades.map((up, idx) => (
+                          <li key={`${idx}-${up}`}>{up}</li>
                         ))}
                       </ul>
                     </div>
@@ -859,8 +1147,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                       Unverified / Missing Data (Missing != Zero)
                     </h4>
                     <ul className="text-foreground mt-1 list-disc space-y-1 pl-4 text-xs">
-                      {displayedBrief.unverified_gaps.map((gap) => (
-                        <li key={gap}>{gap}</li>
+                      {displayedBrief.unverified_gaps.map((gap, idx) => (
+                        <li key={`${idx}-${gap}`}>{gap}</li>
                       ))}
                     </ul>
                   </div>
@@ -1017,8 +1305,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                     </Badge>
                   </div>
                   <ul className="text-muted-foreground list-disc space-y-1 pl-4">
-                    {activeDealGrill.next_actions.map((act) => (
-                      <li key={act}>{act}</li>
+                    {activeDealGrill.next_actions.map((act, idx) => (
+                      <li key={`${idx}-${act}`}>{act}</li>
                     ))}
                   </ul>
                 </div>
@@ -1056,7 +1344,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   required
                   value={fqProspect}
                   onChange={(e) => setFqProspect(e.target.value)}
-                  placeholder="Summit HVAC Services"
+                  placeholder="Example Service Co."
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -1185,6 +1473,15 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                 />
               </div>
 
+              {fqError && (
+                <div
+                  role="alert"
+                  className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs"
+                >
+                  {fqError}
+                </div>
+              )}
+
               <Button
                 type="submit"
                 disabled={createFastQuote.isPending}
@@ -1199,7 +1496,12 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                     <span className="text-foreground font-semibold">
                       {displayedQuote.prospect_name} ($
                       {displayedQuote.total_contract_value_usd.toLocaleString()}{" "}
-                      TCV)
+                      TCV
+                      {displayedQuote.seats > 1 &&
+                        displayedQuote.unit_monthly_usd != null
+                        ? ` · $${displayedQuote.unit_monthly_usd.toLocaleString()}/seat`
+                        : ""}
+                      )
                     </span>
                     <Badge
                       variant={statusBadgeVariant(
@@ -1211,8 +1513,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   </div>
                   {displayedQuote.escalation_reasons.length > 0 && (
                     <ul className="text-destructive list-disc space-y-1 pl-4">
-                      {displayedQuote.escalation_reasons.map((r) => (
-                        <li key={r}>{r}</li>
+                      {displayedQuote.escalation_reasons.map((r, idx) => (
+                        <li key={`${idx}-${r}`}>{r}</li>
                       ))}
                     </ul>
                   )}
@@ -1243,7 +1545,9 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
       {/* ================================================================= */}
       {roleTab === "showrunner" && (
         <div
+          id={`${tabBaseId}-role-panel-showrunner`}
           role="tabpanel"
+          tabIndex={0}
           aria-labelledby={`${tabBaseId}-role-showrunner`}
           className="space-y-6"
         >
@@ -1261,23 +1565,41 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
-                  variant={sandboxLocked ? "default" : "destructive"}
+                  variant={
+                    sandboxLocked === true
+                      ? "default"
+                      : sandboxLocked === false
+                        ? "destructive"
+                        : "outline"
+                  }
                   size="sm"
+                  disabled={sandboxBusy}
                   className="min-h-11 gap-1.5"
-                  aria-pressed={sandboxLocked}
+                  aria-pressed={sandboxLocked === true}
                   onClick={handleToggleSandboxLock}
                 >
-                  {sandboxLocked ? (
+                  {sandboxLocked === true ? (
                     <Lock className="size-4" aria-hidden="true" />
                   ) : (
                     <Unlock className="size-4" aria-hidden="true" />
                   )}
-                  <span>
-                    {sandboxLocked
-                      ? "Sandbox Isolation: LOCKED"
-                      : "Sandbox Isolation: UNLOCKED"}
-                  </span>
+                  <span>Sandbox Isolation Lock</span>
                 </Button>
+                <Badge
+                  variant={
+                    sandboxLocked === true
+                      ? "default"
+                      : sandboxLocked === false
+                        ? "destructive"
+                        : "outline"
+                  }
+                >
+                  {sandboxLocked === null
+                    ? "LOADING"
+                    : sandboxLocked
+                      ? "LOCKED"
+                      : "UNLOCKED"}
+                </Badge>
                 <Button
                   type="button"
                   variant="outline"
@@ -1309,7 +1631,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
               </div>
               <Button
                 type="button"
-                disabled={runPreflight.isPending}
+                disabled={sandboxBusy}
                 className="min-h-11 gap-1.5"
                 onClick={handleRunPreflight}
               >
@@ -1449,8 +1771,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                             {demo.cached_replay.summary}
                           </p>
                           <ul className="text-muted-foreground list-disc space-y-1 pl-4">
-                            {demo.cached_replay.highlights.map((h) => (
-                              <li key={h}>{h}</li>
+                            {demo.cached_replay.highlights.map((h, idx) => (
+                              <li key={`${idx}-${h}`}>{h}</li>
                             ))}
                           </ul>
                         </div>
@@ -1493,7 +1815,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   required
                   value={tdProspect}
                   onChange={(e) => setTdProspect(e.target.value)}
-                  placeholder="Keystone MedSpa Group"
+                  placeholder="Example Clinic Demo"
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -1512,7 +1834,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   spellCheck={false}
                   value={tdUrl}
                   onChange={(e) => setTdUrl(e.target.value)}
-                  placeholder="https://example-clinic.com"
+                  placeholder="https://clinic-demo.example"
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -1549,6 +1871,14 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
+              {tdError && (
+                <div
+                  role="alert"
+                  className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border px-3 py-2 text-xs"
+                >
+                  {tdError}
+                </div>
+              )}
               <Button
                 type="submit"
                 disabled={createTeardown.isPending}
@@ -1608,8 +1938,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                         Scope-Creep Detector Flags
                       </p>
                       <ul className="text-foreground list-disc space-y-1 pl-4">
-                        {displayedTeardown.scope_flags.map((f) => (
-                          <li key={f.trigger}>
+                        {displayedTeardown.scope_flags.map((f, idx) => (
+                          <li key={`${idx}-${f.trigger}`}>
                             <strong>{f.risk}:</strong> {f.impact}
                           </li>
                         ))}
@@ -1621,8 +1951,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                       5-Minute Live Teardown Checks
                     </h4>
                     <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
-                      {displayedTeardown.teardown_checks.map((c) => (
-                        <li key={c}>{c}</li>
+                      {displayedTeardown.teardown_checks.map((c, idx) => (
+                        <li key={`${idx}-${c}`}>{c}</li>
                       ))}
                     </ul>
                   </div>
@@ -1631,8 +1961,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                       2-Week Fixed Sprint Deliverables
                     </h4>
                     <ul className="text-muted-foreground mt-1 list-disc space-y-1 pl-4">
-                      {displayedTeardown.sow_deliverables.map((d) => (
-                        <li key={d}>{d}</li>
+                      {displayedTeardown.sow_deliverables.map((d, idx) => (
+                        <li key={`${idx}-${d}`}>{d}</li>
                       ))}
                     </ul>
                   </div>
@@ -1652,7 +1982,9 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
       {/* ================================================================= */}
       {roleTab === "ops" && (
         <div
+          id={`${tabBaseId}-role-panel-ops`}
           role="tabpanel"
+          tabIndex={0}
           aria-labelledby={`${tabBaseId}-role-ops`}
           className="space-y-6"
         >
@@ -1708,7 +2040,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   required
                   value={accName}
                   onChange={(e) => setAccName(e.target.value)}
-                  placeholder="Acme Roofing"
+                  placeholder="Example Heating Demo"
                   className="border-input bg-background text-foreground min-h-10 w-full rounded-md border px-2.5 py-1.5 text-sm"
                 />
               </div>
@@ -1846,7 +2178,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   autoCapitalize="none"
                   value={accRequiredCc}
                   onChange={(e) => setAccRequiredCc(e.target.value)}
-                  placeholder="owner@agency.com"
+                  placeholder="am@example.com"
                   className="border-input bg-background text-foreground min-h-10 w-full rounded-md border px-2.5 py-1.5 text-sm"
                 />
               </div>
@@ -1859,6 +2191,14 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   Save Account
                 </Button>
               </div>
+              {accError && (
+                <div
+                  role="alert"
+                  className="border-destructive/40 bg-destructive/10 text-destructive col-span-full rounded-md border px-3 py-2 text-xs"
+                >
+                  {accError}
+                </div>
+              )}
             </form>
 
             <div
@@ -1934,11 +2274,12 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                           type="button"
                           variant="ghost"
                           size="sm"
+                          disabled={deleteAccount.isPending}
+                          className="min-h-11 min-w-11"
                           aria-label={`Remove ${acct.name}`}
-                          onClick={async () => {
-                            await deleteAccount.mutateAsync(acct.id);
-                            onNotify?.(`Removed ${acct.name} from Account Pulse.`);
-                          }}
+                          onClick={() =>
+                            handleDeleteOpsAccount(acct.id, acct.name)
+                          }
                         >
                           <Trash2 className="size-3.5" aria-hidden="true" />
                         </Button>
@@ -1993,7 +2334,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                     required
                     value={sgClient}
                     onChange={(e) => setSgClient(e.target.value)}
-                    placeholder="Acme Roofing"
+                    placeholder="Example Heating Demo"
                     className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                   />
                 </div>
@@ -2028,7 +2369,7 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   autoCapitalize="none"
                   value={sgCc}
                   onChange={(e) => setSgCc(e.target.value)}
-                  placeholder="owner@agency.com"
+                  placeholder="am@example.com"
                   className="border-input bg-background text-foreground min-h-11 w-full rounded-md border px-3 py-2 text-sm"
                 />
               </div>
@@ -2064,17 +2405,25 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                   Preflight Inspection Table
                 </h3>
                 {displayedShipGate && (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge
                       variant={statusBadgeVariant(displayedShipGate.verdict)}
                     >
                       {displayedShipGate.verdict}
                     </Badge>
-                    {pendingHumanTicks === 0 &&
-                    displayedShipGate.verdict !== "BLOCKED" ? (
+                    {shipGateHasFail ? (
+                      <Badge variant="destructive" className="gap-1">
+                        <AlertTriangle className="size-3" aria-hidden="true" />
+                        BLOCKED: Fix FAIL Rows and Re-Run
+                      </Badge>
+                    ) : shipGateServerCleared ? (
                       <Badge variant="default" className="gap-1">
                         <CheckCircle2 className="size-3" aria-hidden="true" />
-                        Human Sign-Off Complete
+                        Cleared (Signed Off)
+                      </Badge>
+                    ) : pendingHumanTicks === 0 ? (
+                      <Badge variant="secondary" className="gap-1">
+                        Ready to Save Sign-Off
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="gap-1">
@@ -2082,6 +2431,24 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                         {pendingHumanTicks} Human Check-Offs Remaining
                       </Badge>
                     )}
+                    {!shipGateHasFail &&
+                      requiredTickRows.length > 0 &&
+                      !shipGateServerCleared && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={
+                            pendingHumanTicks > 0 ||
+                            recordShipGateSignoff.isPending
+                          }
+                          className="min-h-10"
+                          onClick={handleSaveShipGateSignoff}
+                        >
+                          {recordShipGateSignoff.isPending
+                            ? "Saving..."
+                            : "Save Human Sign-Off"}
+                        </Button>
+                      )}
                   </div>
                 )}
               </div>
@@ -2115,9 +2482,10 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                     </thead>
                     <tbody className="divide-border divide-y">
                       {displayedShipGate.rows.map((row) => {
-                        const chkId = `${tabBaseId}-tick-${row.id}`;
+                        const tickKey = `${displayedShipGate.id}:${row.id}`;
+                        const chkId = `${tabBaseId}-tick-${displayedShipGate.id}-${row.id}`;
                         return (
-                          <tr key={row.id}>
+                          <tr key={tickKey}>
                             <th
                               scope="row"
                               className="text-foreground px-3 py-2.5 font-medium"
@@ -2134,26 +2502,32 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                             </td>
                             <td className="px-3 py-2.5">
                               {row.requires_human_tick ? (
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    id={chkId}
-                                    type="checkbox"
-                                    checked={Boolean(humanTicks[row.id])}
-                                    onChange={(e) =>
-                                      setHumanTicks((prev) => ({
-                                        ...prev,
-                                        [row.id]: e.target.checked,
-                                      }))
-                                    }
-                                    className="size-4"
-                                  />
-                                  <label
-                                    htmlFor={chkId}
-                                    className="text-foreground cursor-pointer"
-                                  >
-                                    Reviewed
-                                  </label>
-                                </div>
+                                shipGateHasFail ? (
+                                  <span className="text-destructive font-medium">
+                                    Blocked until FAIL fixed
+                                  </span>
+                                ) : (
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      id={chkId}
+                                      type="checkbox"
+                                      checked={Boolean(humanTicks[tickKey])}
+                                      onChange={(e) =>
+                                        setHumanTicks((prev) => ({
+                                          ...prev,
+                                          [tickKey]: e.target.checked,
+                                        }))
+                                      }
+                                      className="size-4"
+                                    />
+                                    <label
+                                      htmlFor={chkId}
+                                      className="text-foreground cursor-pointer"
+                                    >
+                                      Reviewed
+                                    </label>
+                                  </div>
+                                )
                               ) : (
                                 <span className="text-muted-foreground">
                                   Auto-clean
@@ -2252,8 +2626,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
               {displayedPartnerPulse && (
                 <div className="border-border bg-muted/40 space-y-3 rounded-lg border p-3 text-xs">
                   <ul className="text-foreground list-disc space-y-1 pl-4">
-                    {displayedPartnerPulse.summary_lines.map((line) => (
-                      <li key={line}>{line}</li>
+                    {displayedPartnerPulse.summary_lines.map((line, idx) => (
+                      <li key={`${idx}-${line}`}>{line}</li>
                     ))}
                   </ul>
                   <div className="flex flex-wrap gap-2">
@@ -2388,8 +2762,8 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
                     </Badge>
                   </div>
                   <ul className="text-muted-foreground list-disc space-y-1 pl-4">
-                    {activeSopGrill.next_actions.map((a) => (
-                      <li key={a}>{a}</li>
+                    {activeSopGrill.next_actions.map((a, idx) => (
+                      <li key={`${idx}-${a}`}>{a}</li>
                     ))}
                   </ul>
                 </div>
@@ -2402,10 +2776,12 @@ export function PlaybooksToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
       {/* Governance reminder footer */}
       <div className="border-border bg-muted/30 text-muted-foreground flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-2.5 text-xs">
         <span className="inline-flex items-center gap-1.5">
-          {sandboxLocked ? (
+          {sandboxLocked === true ? (
             <ShieldCheck className="size-3.5 text-emerald-600" aria-hidden="true" />
-          ) : (
+          ) : sandboxLocked === false ? (
             <ShieldAlert className="text-destructive size-3.5" aria-hidden="true" />
+          ) : (
+            <Lock className="text-muted-foreground size-3.5" aria-hidden="true" />
           )}
           All Playbook Studio state is isolated to your workspace owner scope with zero external auto-sends.
         </span>
