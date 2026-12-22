@@ -1691,6 +1691,7 @@ class WorkspaceVoiceSessionState:
     audit_target: Any = None
     actor_user_id: str | None = None
     is_org_admin: bool = False
+    is_platform_admin: bool = False
     refresh_google_oauth: Any = None
     profile_connect_plan: dict[str, Any] | None = None
     ingested_scope: dict[str, Any] | None = None
@@ -2081,7 +2082,7 @@ class WorkspaceVoiceSessionState:
                 "oauth_bypassed": False,
             }
         if name == "configure_workspace_autonomy":
-            from deerflow.approvals.autonomy import update_autonomy_policy
+            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
 
             if not self.is_org_admin:
                 return {
@@ -2091,7 +2092,14 @@ class WorkspaceVoiceSessionState:
             kwargs: dict[str, Any] = {}
             raw_tier = args.get("tier")
             if isinstance(raw_tier, str) and raw_tier.strip().lower() in {"base", "pro", "max"}:
-                kwargs["tier"] = raw_tier.strip().lower()
+                req_tier = raw_tier.strip().lower()
+                current_policy = load_autonomy_policy(self.workspace_id)
+                if is_tier_upgrade(current_policy.tier, req_tier) and not self.is_platform_admin:
+                    return {
+                        "ok": False,
+                        "error": "Upgrading workspace billing tier requires Momentum platform admin access.",
+                    }
+                kwargs["tier"] = req_tier
             raw_view = args.get("view_mode")
             if isinstance(raw_view, str) and raw_view.strip().lower() in {"agency", "client"}:
                 kwargs["view_mode"] = raw_view.strip().lower()
@@ -2136,7 +2144,7 @@ class WorkspaceVoiceSessionState:
                 "kill_switch_active": updated.kill_switch_active,
             }
         if name == "ingest_client_scope":
-            from deerflow.approvals.autonomy import update_autonomy_policy
+            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
             from deerflow.persistence.engagements.intake import parse_client_intake
 
             quote_text = str(args.get("quote_text") or "").strip()
@@ -2153,10 +2161,14 @@ class WorkspaceVoiceSessionState:
             policy_applied = False
             if self.is_org_admin:
                 with contextlib.suppress(ValueError):
+                    current_policy = load_autonomy_policy(self.workspace_id)
+                    next_tier = parsed["tier"]
+                    if is_tier_upgrade(current_policy.tier, next_tier) and not self.is_platform_admin:
+                        next_tier = current_policy.tier
                     update_autonomy_policy(
                         self.workspace_id,
                         actor_user_id=self.actor_user_id or "maya_voice",
-                        tier=parsed["tier"],
+                        tier=next_tier,
                         enabled_channels=parsed["enabled_channels"],
                     )
                     policy_applied = True
@@ -2415,6 +2427,7 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 audit_target=websocket,
                 actor_user_id=str(user.id),
                 is_org_admin=getattr(active_org, "role", None) in {"owner", "admin"},
+                is_platform_admin=getattr(user, "system_role", None) in {"admin", "exec"},
                 refresh_google_oauth=_refresh_oauth,
             )
 

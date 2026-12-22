@@ -19,6 +19,7 @@ import fcntl
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +32,28 @@ from deerflow.config.momobot_max_config import MomobotTier, tier_capabilities
 
 ExecutionMode = Literal["approve_first", "full_approval_autopilot"]
 ViewMode = Literal["agency", "client"]
+
+TIER_RANK: dict[str, int] = {"base": 0, "pro": 1, "max": 2}
+
+
+def is_tier_upgrade(current_tier: str, target_tier: str) -> bool:
+    return TIER_RANK.get(target_tier, 0) > TIER_RANK.get(current_tier, 0)
+
+
+_AUTOPILOT_EXECUTOR: Callable[[dict[str, Any]], Awaitable[Any]] | None = None
+
+
+def set_autopilot_executor(executor: Callable[[dict[str, Any]], Awaitable[Any]] | None) -> None:
+    """Register the gateway execution door (``execute_approved``) for Full-Approval Autopilot."""
+    global _AUTOPILOT_EXECUTOR
+    _AUTOPILOT_EXECUTOR = executor
+
+
+def has_persisted_autonomy_policy(organization_id: str | None, *, base_dir: Path | None = None) -> bool:
+    org_id = (organization_id or "").strip()
+    if not org_id or not _SAFE_ORG_ID_RE.fullmatch(org_id):
+        return False
+    return _policy_path(org_id, base_dir, create=False).exists()
 
 _SAFE_ORG_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
@@ -465,3 +488,60 @@ def can_auto_execute(
         if not ok:
             return False, why
     return True, "full_approval_autopilot_allowed"
+
+
+async def maybe_auto_execute_proposal(
+    repo: Any,
+    row: dict[str, Any],
+    *,
+    organization_id: str | None,
+    fact_check_gate: str | None = None,
+    executor: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+    base_dir: Path | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """If the workspace has Full-Approval Autopilot granted and every guard passes,
+    atomically approve and execute *row*; otherwise keep it pending for human review.
+    """
+    org_id = (organization_id or row.get("organization_id") or "").strip()
+    if not org_id or not _SAFE_ORG_ID_RE.fullmatch(org_id):
+        return row, False
+    action_type = str(row.get("action_type") or "").strip().lower()
+    if not action_type or action_type == "composio_tool_call":
+        return row, False
+    if fact_check_gate in {"blocked", "contradicted", "refused"}:
+        return row, False
+    run_executor = executor or _AUTOPILOT_EXECUTOR
+    if run_executor is None:
+        return row, False
+    policy = load_autonomy_policy(org_id, base_dir=base_dir)
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    raw_budget = payload.get("daily_budget_usd")
+    est_spend = float(raw_budget) if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) and raw_budget > 0 else 0.0
+    raw_prev = payload.get("previous_daily_budget_usd")
+    prev_budget = float(raw_prev) if isinstance(raw_prev, (int, float)) and not isinstance(raw_prev, bool) and raw_prev > 0 else None
+    channel_override = None
+    if action_type == "buffer_post":
+        svc = str(payload.get("service") or "").strip().lower()
+        channel_override = {
+            "facebook": "meta_profiles",
+            "instagram": "meta_profiles",
+            "googlebusiness": "gbp",
+            "googlebusinessprofile": "gbp",
+            "gbp": "gbp",
+        }.get(svc, svc or None)
+    ok, _why = can_auto_execute(
+        policy,
+        action_type,
+        estimated_spend_usd=est_spend,
+        previous_daily_budget_usd=prev_budget,
+        channel_override=channel_override,
+    )
+    if not ok:
+        return row, False
+    decider = f"autopilot:{policy.full_approval_granted_by or 'org_admin'}"
+    approved = await repo.decide(row["id"], approve=True, decided_by=decider)
+    if approved is None:
+        return row, False
+    outcome = await run_executor(approved)
+    settled = await repo.record_outcome(row["id"], status=outcome.status, result=outcome.detail, error=outcome.error)
+    return (settled or approved), True

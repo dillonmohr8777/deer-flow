@@ -113,8 +113,9 @@ register_adapter(WORDPRESS_DRAFT_ACTION_TYPE, WordPressDraftAdapter())
 
 async def execute_approved(action: dict[str, Any]) -> AdapterOutcome:
     from deerflow.approvals.autonomy import is_kill_switch_active
+    from deerflow.runtime.user_context import resolve_organization_id
 
-    ws_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
+    ws_id = str(action.get("organization_id") or action.get("workspace_id") or resolve_organization_id() or "").strip()
     if ws_id and is_kill_switch_active(ws_id):
         return AdapterOutcome(
             "failed",

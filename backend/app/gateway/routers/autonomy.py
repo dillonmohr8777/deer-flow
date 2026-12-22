@@ -24,6 +24,7 @@ from deerflow.approvals.autonomy import (
     ExecutionMode,
     ViewMode,
     WorkspaceAutonomyPolicy,
+    is_tier_upgrade,
     load_autonomy_policy,
     set_kill_switch,
     update_autonomy_policy,
@@ -396,6 +397,10 @@ async def put_autonomy_policy(body: AutonomyPolicyUpdateRequest, request: Reques
     if not await _is_active_org_admin(actor_id):
         raise HTTPException(403, "Only an active organization owner or admin can modify workspace autonomy policy.")
     org_id = _require_org_id()
+    is_platform_staff = getattr(user, "system_role", None) in {"admin", "exec"}
+    current = load_autonomy_policy(org_id)
+    if body.tier is not None and is_tier_upgrade(current.tier, body.tier) and not is_platform_staff:
+        raise HTTPException(403, "Upgrading workspace billing tier requires Momentum platform admin access.")
     try:
         policy = update_autonomy_policy(
             org_id,

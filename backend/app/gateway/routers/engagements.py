@@ -392,12 +392,20 @@ async def post_client_intake(client_id: str, body: IntakeBody, request: Request,
     )
     policy_applied = False
     if body.apply_workspace_policy and await _is_active_org_admin(actor_id):
+        from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy
+
         org_id = resolve_organization_id()
         if org_id:
+            user = await get_current_user_from_request(request)
+            is_platform_staff = getattr(user, "system_role", None) in {"admin", "exec"}
+            current_policy = load_autonomy_policy(org_id)
+            next_tier = parsed["tier"]
+            if is_tier_upgrade(current_policy.tier, next_tier) and not is_platform_staff:
+                next_tier = current_policy.tier
             update_autonomy_policy(
                 org_id,
                 actor_user_id=actor_id,
-                tier=parsed["tier"],
+                tier=next_tier,
                 enabled_channels=parsed["enabled_channels"],
             )
             policy_applied = True

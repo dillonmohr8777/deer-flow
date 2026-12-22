@@ -14,8 +14,21 @@ from deerflow.approvals import InvalidPayloadError, register_action_type
 
 SITE_PREVIEW_ACTION_TYPE = "site_preview_deploy"
 WORDPRESS_DRAFT_ACTION_TYPE = "wordpress_draft"
+META_AD_CHANGE_ACTION_TYPE = "meta_ad_change"
 PREVIEW_BRANCH_DEFAULT = "momo-preview"
 PREVIEW_BRANCH_PREFIX = "momo-preview-"
+
+ALLOWED_META_ADS_OPERATIONS = frozenset(
+    {
+        "draft_campaign",
+        "draft_ad_set",
+        "draft_creative",
+        "update_audience",
+        "retargeting_rule",
+        "adjust_budget",
+        "pause_campaign",
+    }
+)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
@@ -101,5 +114,24 @@ def validate_wordpress_draft_payload(target: str, payload: dict[str, Any]) -> No
         raise InvalidPayloadError("wordpress_draft payload.slug must be a lowercase URL slug")
 
 
+def validate_meta_ad_change_payload(target: str, payload: dict[str, Any]) -> None:
+    """Approvals validator registered for ``meta_ad_change``."""
+    acct = (target or "").strip()
+    if not acct:
+        raise InvalidPayloadError("meta_ad_change requires a target Meta Ad Account ID (e.g. act_123456789)")
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("meta_ad_change payload must be a JSON object")
+    operation = str(payload.get("operation") or "draft_campaign").strip().lower()
+    if operation not in ALLOWED_META_ADS_OPERATIONS:
+        raise InvalidPayloadError(f"Unsupported Meta Ads operation {operation!r}; allowed: {sorted(ALLOWED_META_ADS_OPERATIONS)}")
+    status_req = str(payload.get("status") or "PAUSED").strip().upper()
+    if status_req != "PAUSED":
+        raise InvalidPayloadError("Meta Ads drafts must remain PAUSED until explicitly activated in Meta Ads Manager")
+    budget = payload.get("daily_budget_usd")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
+        raise InvalidPayloadError("meta_ad_change daily_budget_usd must be a positive number")
+
+
 register_action_type(SITE_PREVIEW_ACTION_TYPE, validate_site_preview_payload)
 register_action_type(WORDPRESS_DRAFT_ACTION_TYPE, validate_wordpress_draft_payload)
+register_action_type(META_AD_CHANGE_ACTION_TYPE, validate_meta_ad_change_payload)

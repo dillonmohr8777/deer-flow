@@ -280,6 +280,18 @@ async def test_maya_connect_all_profiles_and_admin_autonomy_gate(monkeypatch, tm
     assert scope_res["enabled_channels"]["meta_ads"] is True
     assert "google_ads" in scope_res["excluded_channels"]
 
+    # Non-platform org admin cannot self-upgrade a pro workspace to max via Maya.
+    pro_admin = WorkspaceVoiceSessionState(
+        workspace_id="org-pro-only",
+        workspace_name="Pro Bike Shop",
+        actor_user_id="owner-2",
+        is_org_admin=True,
+        is_platform_admin=False,
+    )
+    denied_tier = await pro_admin.run_tool("configure_workspace_autonomy", {"tier": "max"})
+    assert denied_tier["ok"] is False
+    assert "platform admin" in denied_tier["error"].lower()
+
 
 # --- 3. GBP Photos, Q&A, and Holiday Special Hours ---
 
@@ -423,14 +435,14 @@ async def test_google_and_meta_ads_enforce_workspace_spend_caps(monkeypatch, tmp
     )
 
     g_adapter = GoogleAdsDraftAdapter(env_getter=lambda: {"GOOGLE_ADS_WORKSPACE_CUSTOMERS": json.dumps({"ws-ads": ["123-456-7890"]})})
-    # Within cap + valid operation (add_negative_keywords) passes
+    # Within cap + valid operation (add_negative_keywords) passes and records $25 spend
     ok_g = await g_adapter.execute(
         {
             "id": "g1",
             "organization_id": "ws-ads",
             "action_type": "ad_change",
             "target": "123-456-7890",
-            "payload": {"operation": "add_negative_keywords", "status": "PAUSED", "daily_budget_usd": 50.0},
+            "payload": {"operation": "add_negative_keywords", "status": "PAUSED", "daily_budget_usd": 25.0},
         }
     )
     assert ok_g.status == "approved"
@@ -449,6 +461,7 @@ async def test_google_and_meta_ads_enforce_workspace_spend_caps(monkeypatch, tmp
     assert bad_g.status == "failed"
     assert bad_g.detail["state"] == "workspace_spend_cap_exceeded"
 
+    # Second Meta Ads action ($25) brings cumulative ledger to $50 <= $60 and passes
     m_adapter = MetaAdsChangeAdapter(env_getter=lambda: {"META_ADS_WORKSPACE_ACCOUNTS": json.dumps({"ws-ads": ["act_987654321"]})})
     ok_m = await m_adapter.execute(
         {
@@ -456,23 +469,40 @@ async def test_google_and_meta_ads_enforce_workspace_spend_caps(monkeypatch, tmp
             "organization_id": "ws-ads",
             "action_type": "meta_ad_change",
             "target": "act_987654321",
-            "payload": {"operation": "retargeting_rule", "status": "PAUSED", "audience_name": "30d Website Visitors", "daily_budget_usd": 45.0},
+            "payload": {"operation": "retargeting_rule", "status": "PAUSED", "audience_name": "30d Website Visitors", "daily_budget_usd": 25.0},
         }
     )
     assert ok_m.status == "approved"
     assert ok_m.detail["ad_account_id"] == "act_987654321"
+    assert load_autonomy_policy("ws-ads").spend_ledger.daily_usd == 50.0
 
-    bad_m = await m_adapter.execute(
+    # Cumulative ledger ($50 + $20 = $70 > $60) blocks a third spend request even when single request < $60
+    bad_cum = await m_adapter.execute(
         {
             "id": "m2",
             "organization_id": "ws-ads",
             "action_type": "meta_ad_change",
             "target": "act_987654321",
-            "payload": {"operation": "adjust_budget", "status": "PAUSED", "daily_budget_usd": 85.0},
+            "payload": {"operation": "adjust_budget", "status": "PAUSED", "daily_budget_usd": 20.0},
         }
     )
-    assert bad_m.status == "failed"
-    assert bad_m.detail["state"] == "workspace_spend_cap_exceeded"
+    assert bad_cum.status == "failed"
+    assert bad_cum.detail["state"] == "workspace_spend_cap_exceeded"
+    assert "daily cap" in (bad_cum.error or "").lower()
+
+    # Unconfigured Meta Ads still enforces workspace spend caps rather than blindly approving
+    unconf_m = MetaAdsChangeAdapter(env_getter=lambda: {})
+    bad_unconf = await unconf_m.execute(
+        {
+            "id": "m3",
+            "organization_id": "ws-ads",
+            "action_type": "meta_ad_change",
+            "target": "act_987654321",
+            "payload": {"operation": "adjust_budget", "status": "PAUSED", "daily_budget_usd": 20.0},
+        }
+    )
+    assert bad_unconf.status == "failed"
+    assert bad_unconf.detail["state"] == "workspace_spend_cap_exceeded"
 
 
 # --- 6. AEO Audit & 17hats Scope Intake ---
@@ -561,10 +591,13 @@ def test_autonomy_and_publishing_http_routers_enforce_roles_and_workspace_isolat
     monkeypatch.setattr(paths_mod, "get_paths", lambda: type("P", (), {"base_dir": tmp_path})())
     monkeypatch.setenv("META_ADS_WORKSPACE_ACCOUNTS", json.dumps({"org-other": ["act_111111"]}))
 
-    role_state = {"is_client": False, "is_admin": False, "org_id": "org-http-1"}
+    role_state = {"is_client": False, "is_admin": False, "system_role": "user", "org_id": "org-http-1"}
 
     async def _fake_user(_req):
-        return SimpleNamespace(id="u-http-1", system_role="client" if role_state["is_client"] else "user")
+        return SimpleNamespace(
+            id="u-http-1",
+            system_role="client" if role_state["is_client"] else role_state["system_role"],
+        )
 
     async def _fake_is_client(_user):
         return role_state["is_client"]
@@ -633,8 +666,13 @@ def test_autonomy_and_publishing_http_routers_enforce_roles_and_workspace_isolat
         assert client.put("/api/autonomy/policy", json={"tier": "max"}).status_code == 403
         assert client.post("/api/autonomy/kill-switch", json={"active": True}).status_code == 403
 
-        # 3. Admin can upgrade to max + autopilot (only with explicit full_approval_granted=True) and trip kill switch.
+        # 3. Non-platform org admin CANNOT self-upgrade billing tier from pro -> max (403).
         role_state["is_admin"] = True
+        role_state["system_role"] = "user"
+        assert client.put("/api/autonomy/policy", json={"tier": "max"}).status_code == 403
+
+        # Platform admin CAN upgrade to max + autopilot (only with explicit full_approval_granted=True).
+        role_state["system_role"] = "admin"
         r_bad = client.put(
             "/api/autonomy/policy",
             json={"tier": "max", "execution_mode": "full_approval_autopilot", "full_approval_granted": False},
@@ -685,3 +723,95 @@ def test_autonomy_and_publishing_http_routers_enforce_roles_and_workspace_isolat
         # 8. AEO audit endpoint rejects SSRF loopback target with 422.
         r_ssrf = client.post("/api/publishing/aeo-audit", json={"url": "https://127.0.0.1/secret"})
         assert r_ssrf.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_autopilot_auto_executes_proposals_and_kill_switch_halts_scheduler(monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+
+    from app.scheduler.service import ScheduledTaskService
+    from deerflow.approvals import AdapterOutcome
+    from deerflow.approvals.autonomy import maybe_auto_execute_proposal
+    from deerflow.config import paths as paths_mod
+
+    monkeypatch.setattr(paths_mod, "get_paths", lambda: type("P", (), {"base_dir": tmp_path})())
+
+    class _MemApprovalRepo:
+        def __init__(self) -> None:
+            self.rows: dict[str, dict] = {}
+
+        async def decide(self, action_id: str, *, approve: bool, decided_by: str):
+            row = self.rows.get(action_id)
+            if row is None or row["status"] != "pending":
+                return None
+            row = {**row, "status": "approved" if approve else "rejected", "decided_by": decided_by}
+            self.rows[action_id] = row
+            return row
+
+        async def record_outcome(self, action_id: str, *, status: str, result: dict | None, error: str | None):
+            row = {**self.rows[action_id], "status": status, "execution_result": result, "error": error}
+            self.rows[action_id] = row
+            return row
+
+    repo = _MemApprovalRepo()
+    executed_ids: list[str] = []
+
+    async def _fake_exec(action: dict):
+        executed_ids.append(action["id"])
+        return AdapterOutcome("executed", {"state": "published", "id": action["id"]})
+
+    # 1. Default approve_first keeps proposals pending.
+    row1 = {"id": "p-1", "organization_id": "org-auto", "action_type": "gbp_post", "status": "pending", "payload": {}}
+    repo.rows["p-1"] = row1
+    res1, ran1 = await maybe_auto_execute_proposal(repo, row1, organization_id="org-auto", executor=_fake_exec)
+    assert ran1 is False
+    assert res1["status"] == "pending"
+    assert executed_ids == []
+
+    # 2. Granting Full-Approval Autopilot on Max auto-approves and executes allowlisted actions.
+    update_autonomy_policy(
+        "org-auto",
+        actor_user_id="owner-1",
+        tier="max",
+        execution_mode="full_approval_autopilot",
+        full_approval_granted=True,
+    )
+    res2, ran2 = await maybe_auto_execute_proposal(repo, row1, organization_id="org-auto", executor=_fake_exec)
+    assert ran2 is True
+    assert res2["status"] == "executed"
+    assert res2["decided_by"] == "autopilot:owner-1"
+    assert executed_ids == ["p-1"]
+
+    # 3. Tripping kill switch halts BOTH autopilot proposals AND scheduled task dispatch!
+    set_kill_switch("org-auto", active=True, actor_user_id="owner-1", reason="Stop everything")
+    row2 = {"id": "p-2", "organization_id": "org-auto", "action_type": "gbp_post", "status": "pending", "payload": {}}
+    repo.rows["p-2"] = row2
+    res3, ran3 = await maybe_auto_execute_proposal(repo, row2, organization_id="org-auto", executor=_fake_exec)
+    assert ran3 is False
+    assert res3["status"] == "pending"
+
+    released: list[str] = []
+
+    class _FakeTaskRepo:
+        async def release_dispatch_lease(self, task_id: str, **_kw):
+            released.append(task_id)
+
+        async def pause_all_for_organization(self, organization_id: str, **_kw):
+            return 3 if organization_id == "org-auto" else 0
+
+    svc = ScheduledTaskService(
+        task_repo=_FakeTaskRepo(),
+        task_run_repo=SimpleNamespace(),
+        launch_run=AsyncMock(),
+        poll_interval_seconds=10,
+        lease_seconds=30,
+        max_concurrent_runs=2,
+    )
+    assert await svc.pause_all_for_organization("org-auto") == 3
+    disp = await svc.dispatch_task(
+        {"id": "task-1", "organization_id": "org-auto", "thread_id": "t-1", "status": "enabled"},
+        now=datetime.now(UTC),
+        trigger="scheduled",
+    )
+    assert disp["outcome"] == "halted_by_kill_switch"
+    assert released == ["task-1"]
