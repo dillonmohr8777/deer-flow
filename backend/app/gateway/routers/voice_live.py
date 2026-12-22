@@ -1692,6 +1692,7 @@ class WorkspaceVoiceSessionState:
     actor_user_id: str | None = None
     is_org_admin: bool = False
     is_platform_admin: bool = False
+    check_admin_roles: Any = None
     refresh_google_oauth: Any = None
     profile_connect_plan: dict[str, Any] | None = None
     ingested_scope: dict[str, Any] | None = None
@@ -2084,6 +2085,13 @@ class WorkspaceVoiceSessionState:
         if name == "configure_workspace_autonomy":
             from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
 
+            if callable(self.check_admin_roles):
+                try:
+                    live_org_admin, live_platform_admin = await self.check_admin_roles()
+                    self.is_org_admin = bool(live_org_admin)
+                    self.is_platform_admin = bool(live_platform_admin)
+                except Exception:
+                    return {"ok": False, "error": "Could not verify current workspace admin permissions."}
             if not self.is_org_admin:
                 return {
                     "ok": False,
@@ -2144,34 +2152,43 @@ class WorkspaceVoiceSessionState:
                 "kill_switch_active": updated.kill_switch_active,
             }
         if name == "ingest_client_scope":
-            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
+            from deerflow.approvals.autonomy import load_autonomy_policy, update_autonomy_policy
             from deerflow.persistence.engagements.intake import parse_client_intake
 
             quote_text = str(args.get("quote_text") or "").strip()
             sales_notes = str(args.get("sales_notes") or "").strip()
             if not quote_text and not sales_notes:
                 return {"ok": False, "error": "quote_text or sales_notes is required"}
+            signed_flag = bool(args.get("signed", False))
             parsed = parse_client_intake(
                 quote_text=quote_text,
                 sales_notes=sales_notes,
                 contract_reference=str(args.get("contract_reference") or "").strip(),
-                signed=bool(args.get("signed", False)),
+                signed=signed_flag,
             )
             self.ingested_scope = parsed
             policy_applied = False
-            if self.is_org_admin:
-                with contextlib.suppress(ValueError):
-                    current_policy = load_autonomy_policy(self.workspace_id)
-                    next_tier = parsed["tier"]
-                    if is_tier_upgrade(current_policy.tier, next_tier) and not self.is_platform_admin:
-                        next_tier = current_policy.tier
-                    update_autonomy_policy(
-                        self.workspace_id,
-                        actor_user_id=self.actor_user_id or "maya_voice",
-                        tier=next_tier,
-                        enabled_channels=parsed["enabled_channels"],
-                    )
-                    policy_applied = True
+            if signed_flag:
+                if callable(self.check_admin_roles):
+                    try:
+                        live_org_admin, live_platform_admin = await self.check_admin_roles()
+                        self.is_org_admin = bool(live_org_admin)
+                        self.is_platform_admin = bool(live_platform_admin)
+                    except Exception:
+                        self.is_org_admin = False
+                        self.is_platform_admin = False
+                if self.is_org_admin:
+                    with contextlib.suppress(ValueError):
+                        current_policy = load_autonomy_policy(self.workspace_id)
+                        # Preserve the workspace's billing tier unless a Momentum platform admin explicitly approves a signed scope tier change.
+                        next_tier = parsed["tier"] if self.is_platform_admin else current_policy.tier
+                        update_autonomy_policy(
+                            self.workspace_id,
+                            actor_user_id=self.actor_user_id or "maya_voice",
+                            tier=next_tier,
+                            enabled_channels=parsed["enabled_channels"],
+                        )
+                        policy_applied = True
             return {
                 "ok": True,
                 "tier": parsed["tier"],
@@ -2378,6 +2395,19 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
     async def _refresh_oauth() -> list[dict[str, Any]]:
         return await _fetch_google_oauth_status(user, active_org, storage_user_id)
 
+    async def _check_live_admin_roles() -> tuple[bool, bool]:
+        from deerflow.persistence.user.model import UserRow
+
+        async with sf() as role_session:
+            live_org = await active_organization_for_user(role_session, str(user.id), allowed_org.id)
+            if live_org is None or str(live_org.id) != str(allowed_org.id):
+                return False, False
+            live_user = await role_session.get(UserRow, str(user.id))
+            live_sys_role = getattr(live_user, "system_role", None) if live_user is not None else None
+            if live_user is not None and not getattr(live_user, "is_active", True):
+                return False, False
+            return live_org.role in {"owner", "admin"}, live_sys_role in {"admin", "exec"}
+
     state: WorkspaceVoiceSessionState | None = None
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -2428,6 +2458,7 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 actor_user_id=str(user.id),
                 is_org_admin=getattr(active_org, "role", None) in {"owner", "admin"},
                 is_platform_admin=getattr(user, "system_role", None) in {"admin", "exec"},
+                check_admin_roles=_check_live_admin_roles,
                 refresh_google_oauth=_refresh_oauth,
             )
 

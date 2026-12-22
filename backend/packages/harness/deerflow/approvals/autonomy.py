@@ -429,6 +429,50 @@ def check_ad_spend_guard(
     return True, "within_caps"
 
 
+def reserve_ad_spend(
+    organization_id: str | None,
+    *,
+    daily_budget_usd: float | None,
+    previous_daily_budget_usd: float | None = None,
+    base_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Atomically verify workspace ad-spend caps and record spend under one exclusive file lock."""
+    org_id = (organization_id or "").strip()
+    if not org_id or not _SAFE_ORG_ID_RE.fullmatch(org_id):
+        return True, "no_workspace_cap_binding"
+    path = _policy_path(org_id, base_dir, create=False)
+    if not path.exists():
+        # Evaluate against default policy without creating files for unconfigured workspaces.
+        return check_ad_spend_guard(
+            org_id,
+            daily_budget_usd=daily_budget_usd,
+            previous_daily_budget_usd=previous_daily_budget_usd,
+            base_dir=base_dir,
+        )
+    now = datetime.now(UTC)
+    with _locked_policy_file(path):
+        policy = load_autonomy_policy(org_id, base_dir=base_dir)
+        ok, reason = check_ad_spend_guard(
+            org_id,
+            daily_budget_usd=daily_budget_usd,
+            previous_daily_budget_usd=previous_daily_budget_usd,
+            policy=policy,
+        )
+        if not ok:
+            return False, reason
+        if daily_budget_usd is not None and daily_budget_usd > 0:
+            rolled = _rollover_ledger(policy.spend_ledger, now)
+            updated_ledger = SpendLedger(
+                daily_date=rolled.daily_date,
+                daily_usd=round(rolled.daily_usd + float(daily_budget_usd), 2),
+                monthly_key=rolled.monthly_key,
+                monthly_usd=round(rolled.monthly_usd + float(daily_budget_usd), 2),
+            )
+            updated = policy.model_copy(update={"spend_ledger": updated_ledger, "updated_at": now.isoformat()})
+            _atomic_write_json(path, updated.model_dump(mode="json"))
+        return True, reason
+
+
 def record_ad_spend(
     organization_id: str,
     amount_usd: float,
@@ -476,7 +520,7 @@ def can_auto_execute(
     if req_cap and req_cap not in caps:
         return False, f"tier_lacks_capability:{req_cap}"
     req_channel = (channel_override or ACTION_TYPE_REQUIRED_CHANNEL.get(norm_type) or "").strip().lower()
-    if req_channel and req_channel in policy.enabled_channels and not policy.enabled_channels[req_channel]:
+    if req_channel and not policy.enabled_channels.get(req_channel, False):
         return False, f"channel_disabled_in_scope:{req_channel}"
     if estimated_spend_usd > 0:
         ok, why = check_ad_spend_guard(
@@ -508,7 +552,9 @@ async def maybe_auto_execute_proposal(
     action_type = str(row.get("action_type") or "").strip().lower()
     if not action_type or action_type == "composio_tool_call":
         return row, False
-    if fact_check_gate in {"blocked", "contradicted", "refused"}:
+    # Fail closed: only auto-execute drafts that cleanly passed fact-checking ("pass").
+    # "flag" (unsupported/unverified claims), "block", or missing gate stay pending for human review.
+    if fact_check_gate != "pass":
         return row, False
     run_executor = executor or _AUTOPILOT_EXECUTOR
     if run_executor is None:
@@ -528,7 +574,7 @@ async def maybe_auto_execute_proposal(
             "googlebusiness": "gbp",
             "googlebusinessprofile": "gbp",
             "gbp": "gbp",
-        }.get(svc, svc or None)
+        }.get(svc, svc or "__unknown_social_channel__")
     ok, _why = can_auto_execute(
         policy,
         action_type,
@@ -542,6 +588,15 @@ async def maybe_auto_execute_proposal(
     approved = await repo.decide(row["id"], approve=True, decided_by=decider)
     if approved is None:
         return row, False
-    outcome = await run_executor(approved)
+    try:
+        outcome = await run_executor(approved)
+    except Exception as exc:
+        settled = await repo.record_outcome(
+            row["id"],
+            status="failed",
+            result={"state": "autopilot_executor_error"},
+            error=f"Autopilot execution error: {type(exc).__name__}",
+        )
+        return (settled or approved), True
     settled = await repo.record_outcome(row["id"], status=outcome.status, result=outcome.detail, error=outcome.error)
     return (settled or approved), True

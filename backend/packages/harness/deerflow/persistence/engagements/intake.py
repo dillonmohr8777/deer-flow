@@ -17,8 +17,14 @@ from deerflow.approvals.autonomy import ALL_CHANNEL_KEYS, MAX_DEFAULT_CHANNELS, 
 from deerflow.config.momobot_max_config import MomobotTier
 from deerflow.persistence.engagements.schema import Deliverable, SignedScope
 
-_QUOTE_ID_RE = re.compile(r"(?i)\b(?:17hats\s*)?(?:quote|invoice|contract|agreement)\s*(?:id|#|number|no\.?)?\s*[:#-]?\s*([A-Za-z0-9_-]{3,40})")
-_PRICE_RE = re.compile(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,5})(?:\.\d{2})?\s*(?:/\s*mo|per\s+month|monthly)?", re.IGNORECASE)
+_QUOTE_ID_RE = re.compile(
+    r"(?i)\b(?:17hats\s*)?(?:quote|invoice|contract|agreement)\s*(?:id|#|number|no\.?)?\s*[:#-]?\s*(?=[A-Za-z0-9_-]*\d)([A-Za-z0-9_-]{3,40})"
+)
+_MONTHLY_PRICE_RE = re.compile(
+    r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,5})(?:\.\d{2})?\s*(?:/\s*mo(?:nth)?|per\s+month|monthly)\b",
+    re.IGNORECASE,
+)
+_PRICE_RE = re.compile(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,5})(?:\.\d{2})?", re.IGNORECASE)
 
 _CHANNEL_PATTERNS: dict[str, re.Pattern[str]] = {
     "seo": re.compile(r"(?i)\b(?:seo|search\s+engine\s+optimi[sz]ation|local\s+search|citations|service[- ]area\s+pages?)\b"),
@@ -34,7 +40,7 @@ _CHANNEL_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 _NEGATION_WINDOW_RE = re.compile(
-    r"(?i)\b(?:hate|hates|hated|no|not|skip|skipping|exclude|excluding|drop|dropping|never|without|don'?t\s+(?:want|use|run|do|like)|do\s+not\s+(?:want|use|run|do|like)|is\s+dead|pause|off)\b"
+    r"(?i)\b(?:hate|hates|hated|no(?!\s+(?:problem|worries|worry|issue|issues|doubt|question))\b|not|skip|skipping|exclude|excluding|drop|dropping|never|without|don'?t\s+(?:want|use|run|do|like)|do\s+not\s+(?:want|use|run|do|like)|is\s+dead|pause|(?:turn|shut|switch|leave|keep)\s+off)\b"
 )
 
 _DELIVERABLE_CATALOG: dict[str, tuple[str, str, str, str, int]] = {
@@ -54,7 +60,15 @@ _MAX_ONLY_CHANNELS = frozenset({"google_ads", "meta_ads", "linkedin", "tiktok", 
 
 
 def _split_clauses(text: str) -> list[str]:
-    return [seg.strip() for seg in re.split(r"[.\n;!?,]+|\b(?:but|however|instead)\b", text or "", flags=re.IGNORECASE) if seg.strip()]
+    return [
+        seg.strip()
+        for seg in re.split(
+            r"[.\n;!?,]+|\b(?:but|however|instead)\b|\band\s+(?=(?:want|wants|need|needs|focus|love|loves|keep|run|add|do|use|include|start)\b)",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+        if seg.strip()
+    ]
 
 
 def parse_client_intake(
@@ -81,7 +95,8 @@ def parse_client_intake(
         ref = "17hats-signed-scope"
 
     monthly_fee_usd: int | None = None
-    price_match = _PRICE_RE.search(quote_clean or combined)
+    price_source = quote_clean or combined
+    price_match = _MONTHLY_PRICE_RE.search(price_source) or _PRICE_RE.search(price_source)
     if price_match:
         try:
             monthly_fee_usd = int(price_match.group(1).replace(",", ""))
@@ -94,10 +109,10 @@ def parse_client_intake(
     for clause in _split_clauses(combined):
         for ch_key, pat in _CHANNEL_PATTERNS.items():
             for match in pat.finditer(clause):
-                # Inspect narrow window around the channel mention for negation words.
-                left = clause[max(0, match.start() - 48) : match.start()]
+                # Inspect narrow window immediately before/after the channel mention.
+                left = clause[max(0, match.start() - 32) : match.start()]
                 right = clause[match.end() : min(len(clause), match.end() + 24)]
-                if _NEGATION_WINDOW_RE.search(left) or re.search(r"(?i)^\s*(?:is\s+dead|off|disabled|excluded)\b", right):
+                if _NEGATION_WINDOW_RE.search(left) or re.search(r"(?i)^\s*(?:is\s+dead|is\s+off|disabled|excluded)\b", right):
                     excluded_channels[ch_key] = clause[:180]
                 else:
                     mentioned_positive.add(ch_key)

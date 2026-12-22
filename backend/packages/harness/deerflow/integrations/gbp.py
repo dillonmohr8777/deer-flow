@@ -1056,15 +1056,43 @@ def build_gbp_hours_update_request(target: str, payload: Any) -> GbpHoursUpdateR
     if raw_reg is not None:
         if not isinstance(raw_reg, list) or len(raw_reg) > 21:
             raise InvalidPayloadError("regular_hours must be a list of up to 21 day periods")
+        seen_days: set[str] = set()
         for idx, item in enumerate(raw_reg):
             if not isinstance(item, dict):
                 raise InvalidPayloadError(f"regular_hours[{idx}] must be an object")
             day = str(item.get("day") or item.get("openDay") or "").strip().upper()
             if day not in GBP_DAYS_OF_WEEK:
                 raise InvalidPayloadError(f"regular_hours[{idx}].day must be one of {', '.join(GBP_DAYS_OF_WEEK)}")
+            seen_days.add(day)
+            raw_closed = item.get("closed", False)
+            if not isinstance(raw_closed, bool):
+                raise InvalidPayloadError(f"regular_hours[{idx}].closed must be a boolean (true or false)")
+            if raw_closed:
+                # Google represents closed regular days by omitting them from regularHours.periods,
+                # while we require every weekday to be explicitly declared so partial updates never wipe other days.
+                continue
             open_t = _parse_hhmm(item.get("open_time") or item.get("openTime"), f"regular_hours[{idx}].open_time")
             close_t = _parse_hhmm(item.get("close_time") or item.get("closeTime"), f"regular_hours[{idx}].close_time")
-            regular_periods.append({"openDay": day, "openTime": open_t, "closeDay": day, "closeTime": close_t})
+            open_mins = open_t["hours"] * 60 + open_t["minutes"]
+            close_mins = close_t["hours"] * 60 + close_t["minutes"]
+            raw_close_day = item.get("close_day") or item.get("closeDay")
+            if raw_close_day is not None:
+                close_day = str(raw_close_day).strip().upper()
+                if close_day not in GBP_DAYS_OF_WEEK:
+                    raise InvalidPayloadError(f"regular_hours[{idx}].close_day must be one of {', '.join(GBP_DAYS_OF_WEEK)}")
+            elif close_mins < open_mins:
+                # Overnight shift (e.g. 18:00 -> 02:00) closes on the next day of the week.
+                close_day = GBP_DAYS_OF_WEEK[(GBP_DAYS_OF_WEEK.index(day) + 1) % len(GBP_DAYS_OF_WEEK)]
+            else:
+                close_day = day
+            if close_day == day and close_mins <= open_mins:
+                raise InvalidPayloadError(f"regular_hours[{idx}].close_time must be after open_time on the same day")
+            regular_periods.append({"openDay": day, "openTime": open_t, "closeDay": close_day, "closeTime": close_t})
+        missing_days = [d for d in GBP_DAYS_OF_WEEK if d not in seen_days]
+        if missing_days:
+            raise InvalidPayloadError(
+                f"regular_hours must declare all 7 days (use closed=true for closed days) to prevent wiping other days; missing: {', '.join(missing_days)}"
+            )
 
     special_periods: list[dict[str, Any]] = []
     if raw_spec is not None:
@@ -1074,15 +1102,22 @@ def build_gbp_hours_update_request(target: str, payload: Any) -> GbpHoursUpdateR
             if not isinstance(item, dict):
                 raise InvalidPayloadError(f"special_hours[{idx}] must be an object")
             start_d = _parse_iso_date(item.get("date") or item.get("start_date"), f"special_hours[{idx}].date")
-            closed = bool(item.get("closed", False))
+            raw_closed = item.get("closed", False)
+            if not isinstance(raw_closed, bool):
+                raise InvalidPayloadError(f"special_hours[{idx}].closed must be a boolean (true or false)")
+            closed = raw_closed
             period: dict[str, Any] = {
                 "startDate": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
                 "endDate": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
                 "closed": closed,
             }
             if not closed:
-                period["openTime"] = _parse_hhmm(item.get("open_time") or item.get("openTime"), f"special_hours[{idx}].open_time")
-                period["closeTime"] = _parse_hhmm(item.get("close_time") or item.get("closeTime"), f"special_hours[{idx}].close_time")
+                open_t = _parse_hhmm(item.get("open_time") or item.get("openTime"), f"special_hours[{idx}].open_time")
+                close_t = _parse_hhmm(item.get("close_time") or item.get("closeTime"), f"special_hours[{idx}].close_time")
+                if (close_t["hours"] * 60 + close_t["minutes"]) <= (open_t["hours"] * 60 + open_t["minutes"]):
+                    raise InvalidPayloadError(f"special_hours[{idx}].close_time must be after open_time")
+                period["openTime"] = open_t
+                period["closeTime"] = close_t
             special_periods.append(period)
 
     note = payload.get("note")
@@ -1696,7 +1731,13 @@ class GbpClient:
             configured=True,
         )
 
-    async def update_hours(self, request: GbpHoursUpdateRequest, *, dry_run: bool = False) -> GbpHoursUpdateResult:
+    async def update_hours(
+        self,
+        request: GbpHoursUpdateRequest,
+        *,
+        dry_run: bool = False,
+        merge_existing_special_hours: bool = True,
+    ) -> GbpHoursUpdateResult:
         body, update_mask = request.to_google_body()
         if dry_run:
             return GbpHoursUpdateResult(
@@ -1708,6 +1749,33 @@ class GbpClient:
                 google_body=body,
             )
         loc_id = location_id_from_location_name(request.location_name)
+        if merge_existing_special_hours and request.special_hours:
+            # Merge with existing specialHours by startDate so adding 1 holiday never wipes other holidays.
+            try:
+                existing_data, _, _ = await self._request(
+                    "GET",
+                    f"{self._info_base}/locations/{loc_id}",
+                    params={"readMask": "specialHours"},
+                )
+                existing_periods = (
+                    (existing_data.get("specialHours") or {}).get("specialHourPeriods")
+                    if isinstance(existing_data, dict)
+                    else None
+                )
+                if isinstance(existing_periods, list) and existing_periods:
+                    def _date_key(p: dict[str, Any]) -> tuple[Any, Any, Any]:
+                        sd = p.get("startDate") if isinstance(p.get("startDate"), dict) else {}
+                        return (sd.get("year"), sd.get("month"), sd.get("day"))
+
+                    incoming_keys = {_date_key(p) for p in request.special_hours}
+                    preserved = [
+                        p
+                        for p in existing_periods
+                        if isinstance(p, dict) and _date_key(p) not in incoming_keys
+                    ]
+                    body["specialHours"] = {"specialHourPeriods": [*preserved, *list(request.special_hours)]}
+            except GbpError:
+                pass
         data, http_status, elapsed_ms = await self._request(
             "PATCH",
             f"{self._info_base}/locations/{loc_id}",

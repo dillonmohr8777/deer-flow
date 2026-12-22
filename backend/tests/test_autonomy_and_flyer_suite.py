@@ -292,6 +292,38 @@ async def test_maya_connect_all_profiles_and_admin_autonomy_gate(monkeypatch, tm
     assert denied_tier["ok"] is False
     assert "platform admin" in denied_tier["error"].lower()
 
+    # Unsigned or non-platform scope intake must NOT downgrade an existing Max workspace.
+    update_autonomy_policy("org-max-keep", actor_user_id="platform-1", tier="max")
+    max_non_plat = WorkspaceVoiceSessionState(
+        workspace_id="org-max-keep",
+        workspace_name="Max Bike Shop",
+        actor_user_id="owner-3",
+        is_org_admin=True,
+        is_platform_admin=False,
+    )
+    await max_non_plat.run_tool(
+        "ingest_client_scope",
+        {"quote_text": "17hats Quote #4410: GBP weekly updates.", "signed": False},
+    )
+    assert load_autonomy_policy("org-max-keep").tier == "max"
+    await max_non_plat.run_tool(
+        "ingest_client_scope",
+        {"quote_text": "17hats Quote #4410: GBP weekly updates.", "signed": True},
+    )
+    assert load_autonomy_policy("org-max-keep").tier == "max"
+
+    # Mid-session admin revocation via check_admin_roles immediately blocks autonomy writes.
+    revoked_state = WorkspaceVoiceSessionState(
+        workspace_id="org-maya",
+        workspace_name="Pine Street Bikes",
+        actor_user_id="owner-1",
+        is_org_admin=True,
+        check_admin_roles=AsyncMock(return_value=(False, False)),
+    )
+    revoked_res = await revoked_state.run_tool("configure_workspace_autonomy", {"view_mode": "agency"})
+    assert revoked_res["ok"] is False
+    assert "owner or admin" in revoked_res["error"].lower()
+
 
 # --- 3. GBP Photos, Q&A, and Holiday Special Hours ---
 
@@ -325,8 +357,34 @@ async def test_gbp_photo_qa_and_holiday_hours_adapters():
 
     with pytest.raises(InvalidPayloadError):
         build_gbp_hours_update_request(loc, {"special_hours": [{"date": "2026-12-24", "open_time": "25:99", "close_time": "13:00"}]})
+    # String "false" for closed must fail closed rather than coerce to True!
+    with pytest.raises(InvalidPayloadError, match="boolean"):
+        build_gbp_hours_update_request(loc, {"special_hours": [{"date": "2026-12-24", "closed": "false"}]})
+    # Partial week regular_hours must be rejected so it can never wipe other days!
+    with pytest.raises(InvalidPayloadError, match="all 7 days"):
+        build_gbp_hours_update_request(loc, {"regular_hours": [{"day": "SATURDAY", "open_time": "10:00", "close_time": "16:00"}]})
+    # Full 7-day regular_hours with closed Sunday + overnight Friday (18:00 -> 02:00 closes SATURDAY) succeeds.
+    full_week = build_gbp_hours_update_request(
+        loc,
+        {
+            "regular_hours": [
+                {"day": "MONDAY", "open_time": "09:00", "close_time": "17:00"},
+                {"day": "TUESDAY", "open_time": "09:00", "close_time": "17:00"},
+                {"day": "WEDNESDAY", "open_time": "09:00", "close_time": "17:00"},
+                {"day": "THURSDAY", "open_time": "09:00", "close_time": "17:00"},
+                {"day": "FRIDAY", "open_time": "18:00", "close_time": "02:00"},
+                {"day": "SATURDAY", "open_time": "10:00", "close_time": "16:00"},
+                {"day": "SUNDAY", "closed": True},
+            ]
+        },
+    )
+    week_body, week_mask = full_week.to_google_body()
+    assert week_mask == "regularHours"
+    assert len(week_body["regularHours"]["periods"]) == 6
+    fri_period = next(p for p in week_body["regularHours"]["periods"] if p["openDay"] == "FRIDAY")
+    assert fri_period["closeDay"] == "SATURDAY"
 
-    # Live mocked transport execution across all 3 new adapters
+    # Live mocked transport execution across all 3 new adapters (including specialHours merge!)
     def _handler(req: httpx.Request, _body: dict) -> httpx.Response:
         url = str(req.url)
         if "oauth2.googleapis.com" in url:
@@ -335,8 +393,20 @@ async def test_gbp_photo_qa_and_holiday_hours_adapters():
             return httpx.Response(200, json={"name": f"{loc}/media/m_1", "googleUrl": "https://lh3.googleusercontent.com/m_1"})
         if "answers:upsert" in url:
             return httpx.Response(200, json={"name": f"{q_name}/answers/owner", "text": "Yes!"})
+        if req.method == "GET" and "readMask=specialHours" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "name": "locations/67890",
+                    "specialHours": {
+                        "specialHourPeriods": [
+                            {"startDate": {"year": 2027, "month": 1, "day": 1}, "endDate": {"year": 2027, "month": 1, "day": 1}, "closed": True}
+                        ]
+                    },
+                },
+            )
         if "updateMask=specialHours" in url:
-            return httpx.Response(200, json={"name": "locations/67890", "specialHours": {"specialHourPeriods": []}})
+            return httpx.Response(200, json={"name": "locations/67890", "specialHours": _body.get("specialHours", {})})
         return httpx.Response(404, json={"error": "not found"})
 
     transport, captured = _mock_transport(_handler)
@@ -404,6 +474,10 @@ async def test_gbp_photo_qa_and_holiday_hours_adapters():
     )
     assert out_hours.status == "executed"
     assert out_hours.detail["update_mask"] == "specialHours"
+    # Verify specialHours merge preserved existing Jan 1 holiday alongside Dec 24 & Dec 25!
+    patch_calls = [b for m, u, b in captured if m == "PATCH" and "updateMask=specialHours" in u]
+    assert len(patch_calls) == 1
+    assert len(patch_calls[0]["specialHours"]["specialHourPeriods"]) == 3
 
 
 # --- 4. Full Social Buffer (TikTok, YouTube, Reddit) ---
@@ -552,6 +626,24 @@ def test_17hats_scope_intake_parses_pro_and_exclusions():
     assert parsed["enabled_channels"]["aeo"] is True
     assert parsed["enabled_channels"]["gbp"] is True
     assert "seo" in parsed["excluded_channels"]
+
+    # Edge cases from adversarial review:
+    # 1) Setup fee + monthly price extracts $2,000/mo -> max (not $500 -> base)
+    # 2) "Contract terms:" must NOT become "17hats-terms"
+    # 3) "I hate Google Ads and want SEO" excludes Google Ads WITHOUT excluding SEO
+    # 4) "No problem running Meta Ads" and "kick off LinkedIn" are NOT false negations
+    tricky = parse_client_intake(
+        quote_text="Contract terms: $500 setup, then $2,000/mo. No problem running Meta Ads and kick off LinkedIn.",
+        sales_notes="Client said: I hate Google Ads and want SEO.",
+        signed=False,
+    )
+    assert tricky["tier"] == "max"
+    assert tricky["monthly_fee_usd"] == 2000
+    assert tricky["contract_reference"] == ""
+    assert tricky["enabled_channels"]["google_ads"] is False
+    assert tricky["enabled_channels"]["seo"] is True
+    assert tricky["enabled_channels"]["meta_ads"] is True
+    assert tricky["enabled_channels"]["linkedin"] is True
 
 
 # --- 7. Corrupt Policy Fail-Closed & HTTP Router Authorization/Boundary Integration ---
@@ -760,15 +852,17 @@ async def test_autopilot_auto_executes_proposals_and_kill_switch_halts_scheduler
         executed_ids.append(action["id"])
         return AdapterOutcome("executed", {"state": "published", "id": action["id"]})
 
-    # 1. Default approve_first keeps proposals pending.
+    # 1. Default approve_first keeps proposals pending even when fact_check_gate == "pass".
     row1 = {"id": "p-1", "organization_id": "org-auto", "action_type": "gbp_post", "status": "pending", "payload": {}}
     repo.rows["p-1"] = row1
-    res1, ran1 = await maybe_auto_execute_proposal(repo, row1, organization_id="org-auto", executor=_fake_exec)
+    res1, ran1 = await maybe_auto_execute_proposal(
+        repo, row1, organization_id="org-auto", fact_check_gate="pass", executor=_fake_exec
+    )
     assert ran1 is False
     assert res1["status"] == "pending"
     assert executed_ids == []
 
-    # 2. Granting Full-Approval Autopilot on Max auto-approves and executes allowlisted actions.
+    # 2. Granting Full-Approval Autopilot on Max auto-approves and executes ONLY when fact_check_gate == "pass".
     update_autonomy_policy(
         "org-auto",
         actor_user_id="owner-1",
@@ -776,17 +870,62 @@ async def test_autopilot_auto_executes_proposals_and_kill_switch_halts_scheduler
         execution_mode="full_approval_autopilot",
         full_approval_granted=True,
     )
-    res2, ran2 = await maybe_auto_execute_proposal(repo, row1, organization_id="org-auto", executor=_fake_exec)
+    # "flag" (unsupported claim) or missing gate MUST stay pending for human review!
+    res_flag, ran_flag = await maybe_auto_execute_proposal(
+        repo, row1, organization_id="org-auto", fact_check_gate="flag", executor=_fake_exec
+    )
+    assert ran_flag is False
+    assert res_flag["status"] == "pending"
+    res_none, ran_none = await maybe_auto_execute_proposal(
+        repo, row1, organization_id="org-auto", fact_check_gate=None, executor=_fake_exec
+    )
+    assert ran_none is False
+    assert res_none["status"] == "pending"
+
+    # Unknown/unapproved Buffer social network ("twitter") MUST stay pending fail-closed!
+    row_tw = {
+        "id": "p-tw",
+        "organization_id": "org-auto",
+        "action_type": "buffer_post",
+        "status": "pending",
+        "payload": {"service": "twitter", "text": "Unapproved channel"},
+    }
+    repo.rows["p-tw"] = row_tw
+    res_tw, ran_tw = await maybe_auto_execute_proposal(
+        repo, row_tw, organization_id="org-auto", fact_check_gate="pass", executor=_fake_exec
+    )
+    assert ran_tw is False
+    assert res_tw["status"] == "pending"
+
+    # Clean "pass" on allowlisted gbp_post auto-approves & executes!
+    res2, ran2 = await maybe_auto_execute_proposal(
+        repo, row1, organization_id="org-auto", fact_check_gate="pass", executor=_fake_exec
+    )
     assert ran2 is True
     assert res2["status"] == "executed"
     assert res2["decided_by"] == "autopilot:owner-1"
     assert executed_ids == ["p-1"]
 
+    # Unexpected executor exception settles row as "failed" (never stuck in "approved").
+    async def _boom(_action: dict):
+        raise RuntimeError("boom")
+
+    row_err = {"id": "p-err", "organization_id": "org-auto", "action_type": "gbp_post", "status": "pending", "payload": {}}
+    repo.rows["p-err"] = row_err
+    res_err, ran_err = await maybe_auto_execute_proposal(
+        repo, row_err, organization_id="org-auto", fact_check_gate="pass", executor=_boom
+    )
+    assert ran_err is True
+    assert res_err["status"] == "failed"
+    assert "RuntimeError" in (res_err["error"] or "")
+
     # 3. Tripping kill switch halts BOTH autopilot proposals AND scheduled task dispatch!
     set_kill_switch("org-auto", active=True, actor_user_id="owner-1", reason="Stop everything")
     row2 = {"id": "p-2", "organization_id": "org-auto", "action_type": "gbp_post", "status": "pending", "payload": {}}
     repo.rows["p-2"] = row2
-    res3, ran3 = await maybe_auto_execute_proposal(repo, row2, organization_id="org-auto", executor=_fake_exec)
+    res3, ran3 = await maybe_auto_execute_proposal(
+        repo, row2, organization_id="org-auto", fact_check_gate="pass", executor=_fake_exec
+    )
     assert ran3 is False
     assert res3["status"] == "pending"
 

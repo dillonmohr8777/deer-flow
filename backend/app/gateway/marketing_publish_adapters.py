@@ -720,18 +720,16 @@ class GoogleAdsDraftAdapter:
         if budget is not None:
             if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0 or budget > max_budget:
                 return AdapterOutcome("failed", {"provider": "google_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be between 1 and {max_budget:.2f}")
-            from deerflow.approvals.autonomy import check_ad_spend_guard, has_persisted_autonomy_policy, record_ad_spend
+            from deerflow.approvals.autonomy import reserve_ad_spend
 
             prev_budget = payload.get("previous_daily_budget_usd")
-            cap_ok, cap_reason = check_ad_spend_guard(
+            cap_ok, cap_reason = reserve_ad_spend(
                 ws_id,
                 daily_budget_usd=float(budget),
                 previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
             )
             if not cap_ok:
                 return AdapterOutcome("failed", {"provider": "google_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
-            if has_persisted_autonomy_policy(ws_id):
-                record_ad_spend(ws_id, float(budget))
 
         headlines = payload.get("headlines")
         if headlines is not None:
@@ -777,7 +775,7 @@ class MetaAdsChangeAdapter:
         return os.environ if self._env_getter is None else self._env_getter()
 
     async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
-        from deerflow.approvals.autonomy import check_ad_spend_guard, has_persisted_autonomy_policy, record_ad_spend
+        from deerflow.approvals.autonomy import reserve_ad_spend
 
         env = self._env()
         action_id = str(action.get("id") or "")
@@ -800,19 +798,19 @@ class MetaAdsChangeAdapter:
         except ValueError:
             max_budget = DEFAULT_MAX_ADS_DAILY_BUDGET_USD
         budget = payload.get("daily_budget_usd")
-        if budget is not None:
-            if float(budget) > max_budget:
-                return AdapterOutcome("failed", {"provider": "meta_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be <= {max_budget:.2f}")
-            prev_budget = payload.get("previous_daily_budget_usd")
-            cap_ok, cap_reason = check_ad_spend_guard(
-                ws_id,
-                daily_budget_usd=float(budget),
-                previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
-            )
-            if not cap_ok:
-                return AdapterOutcome("failed", {"provider": "meta_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
+        if budget is not None and float(budget) > max_budget:
+            return AdapterOutcome("failed", {"provider": "meta_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be <= {max_budget:.2f}")
 
         if not ws_accounts or not _META_ACCOUNT_RE.fullmatch(target):
+            if budget is not None:
+                prev_budget = payload.get("previous_daily_budget_usd")
+                cap_ok, cap_reason = reserve_ad_spend(
+                    ws_id,
+                    daily_budget_usd=float(budget),
+                    previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
+                )
+                if not cap_ok:
+                    return AdapterOutcome("failed", {"provider": "meta_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
             return AdapterOutcome(
                 "approved",
                 {
@@ -843,8 +841,15 @@ class MetaAdsChangeAdapter:
                 error=f"Meta Ad Account {norm_acct!r} is not bound to workspace {ws_id or '<unset>'!r}",
             )
 
-        if budget is not None and has_persisted_autonomy_policy(ws_id):
-            record_ad_spend(ws_id, float(budget))
+        if budget is not None:
+            prev_budget = payload.get("previous_daily_budget_usd")
+            cap_ok, cap_reason = reserve_ad_spend(
+                ws_id,
+                daily_budget_usd=float(budget),
+                previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
+            )
+            if not cap_ok:
+                return AdapterOutcome("failed", {"provider": "meta_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
 
         receipt = {
             "provider": "meta_ads",
