@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import httpx
 
 from deerflow.approvals import AdapterOutcome, InvalidPayloadError
+from deerflow.approvals.workflow import register_action_type as _register_meta_action_type
 from deerflow.integrations.marketing_validators import (
     PREVIEW_BRANCH_DEFAULT,
     SITE_PREVIEW_ACTION_TYPE,
@@ -64,12 +65,40 @@ GOOGLE_ADS_DRY_RUN_ENV = "GOOGLE_ADS_DRY_RUN"
 GOOGLE_ADS_WORKSPACE_CUSTOMERS_ENV = "GOOGLE_ADS_WORKSPACE_CUSTOMERS"
 GOOGLE_ADS_MAX_DAILY_BUDGET_ENV = "GOOGLE_ADS_MAX_DAILY_BUDGET_USD"
 
+# Meta Ads env keys & action type
+META_AD_CHANGE_ACTION_TYPE = "meta_ad_change"
+META_ADS_DRY_RUN_ENV = "META_ADS_DRY_RUN"
+META_ADS_WORKSPACE_ACCOUNTS_ENV = "META_ADS_WORKSPACE_ACCOUNTS"
+META_ADS_MAX_DAILY_BUDGET_ENV = "META_ADS_MAX_DAILY_BUDGET_USD"
+
 _EMAIL_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _ADS_CUSTOMER_RE = re.compile(r"^\d{3}-?\d{3}-?\d{4}$")
+_META_ACCOUNT_RE = re.compile(r"^(?:act_)?\d{4,24}$")
 _BEARER_SCRUB_RE = re.compile(r"(Bearer\s+[\w.~+/=-]{6,}|Basic\s+[\w+/=]{6,}|re_[\w]{8,})", re.IGNORECASE)
 
 DEFAULT_MAX_ADS_DAILY_BUDGET_USD = 250.0
-_ALLOWED_ADS_DRAFT_OPERATIONS = frozenset({"draft_campaign", "draft_ad_group", "draft_rsa", "draft_keywords", "pause_campaign"})
+_ALLOWED_ADS_DRAFT_OPERATIONS = frozenset(
+    {
+        "draft_campaign",
+        "draft_ad_group",
+        "draft_rsa",
+        "draft_keywords",
+        "add_negative_keywords",
+        "adjust_budget",
+        "pause_campaign",
+    }
+)
+_ALLOWED_META_ADS_OPERATIONS = frozenset(
+    {
+        "draft_campaign",
+        "draft_ad_set",
+        "draft_creative",
+        "update_audience",
+        "retargeting_rule",
+        "adjust_budget",
+        "pause_campaign",
+    }
+)
 
 
 def _normalize_site_url_for_compare(raw_url: str) -> str:
@@ -700,6 +729,16 @@ class GoogleAdsDraftAdapter:
         if budget is not None:
             if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0 or budget > max_budget:
                 return AdapterOutcome("failed", {"provider": "google_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be between 1 and {max_budget:.2f}")
+            from deerflow.approvals.autonomy import check_ad_spend_guard
+
+            prev_budget = payload.get("previous_daily_budget_usd")
+            cap_ok, cap_reason = check_ad_spend_guard(
+                ws_id,
+                daily_budget_usd=float(budget),
+                previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
+            )
+            if not cap_ok:
+                return AdapterOutcome("failed", {"provider": "google_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
 
         headlines = payload.get("headlines")
         if headlines is not None:
@@ -727,6 +766,123 @@ class GoogleAdsDraftAdapter:
             "policy_validated": True,
             "state": "ready_to_send",
             "note": "Validated against Google Ads policy & budget caps as a PAUSED draft. Apply manually in Google Ads (automatic Ads writes are disabled).",
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+        }
+        return AdapterOutcome("approved", receipt)
+
+
+# --- 5. Meta Ads (Facebook + Instagram) Policy-Validated Adapter ---
+
+
+def validate_meta_ad_change_payload(target: str, payload: dict[str, Any]) -> None:
+    """Approvals validator registered for ``meta_ad_change``."""
+    acct = (target or "").strip()
+    if not acct:
+        raise InvalidPayloadError("meta_ad_change requires a target Meta Ad Account ID (e.g. act_123456789)")
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("meta_ad_change payload must be a JSON object")
+    operation = str(payload.get("operation") or "draft_campaign").strip().lower()
+    if operation not in _ALLOWED_META_ADS_OPERATIONS:
+        raise InvalidPayloadError(f"Unsupported Meta Ads operation {operation!r}; allowed: {sorted(_ALLOWED_META_ADS_OPERATIONS)}")
+    status_req = str(payload.get("status") or "PAUSED").strip().upper()
+    if status_req != "PAUSED":
+        raise InvalidPayloadError("Meta Ads drafts must remain PAUSED until explicitly activated in Meta Ads Manager")
+    budget = payload.get("daily_budget_usd")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0):
+        raise InvalidPayloadError("meta_ad_change daily_budget_usd must be a positive number")
+
+
+_register_meta_action_type(META_AD_CHANGE_ACTION_TYPE, validate_meta_ad_change_payload)
+
+
+class MetaAdsChangeAdapter:
+    """Policy-validate approved ``meta_ad_change`` proposals (audiences, creative, retargeting, capped budgets)."""
+
+    def __init__(self, *, env_getter: Callable[[], Mapping[str, str]] | None = None) -> None:
+        self._env_getter = env_getter
+
+    def _env(self) -> Mapping[str, str]:
+        return os.environ if self._env_getter is None else self._env_getter()
+
+    async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
+        from deerflow.approvals.autonomy import check_ad_spend_guard
+
+        env = self._env()
+        action_id = str(action.get("id") or "")
+        target = str(action.get("target") or "").strip()
+        payload = action.get("payload") if isinstance(action.get("payload"), dict) else {}
+
+        try:
+            validate_meta_ad_change_payload(target, payload)
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "meta_ads", "state": "policy_violation", "action_id": action_id}, error=str(exc))
+
+        try:
+            ws_accounts = _parse_json_map(env, META_ADS_WORKSPACE_ACCOUNTS_ENV)
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "meta_ads", "state": "config_error", "action_id": action_id}, error=str(exc))
+
+        ws_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
+        if not ws_accounts or not _META_ACCOUNT_RE.fullmatch(target):
+            return AdapterOutcome(
+                "approved",
+                {
+                    "provider": "meta_ads",
+                    "action_id": action_id,
+                    "state": "ready_to_send",
+                    "note": "Approved. Bind META_ADS_WORKSPACE_ACCOUNTS to validate account scope; apply manually in Meta Ads Manager.",
+                },
+            )
+
+        norm_acct = target if target.startswith("act_") else f"act_{target}"
+        raw_allowed = ws_accounts.get(ws_id) if ws_id else None
+        if isinstance(raw_allowed, str):
+            allowed_accts = {raw_allowed.strip() if raw_allowed.strip().startswith("act_") else f"act_{raw_allowed.strip()}"}
+        elif isinstance(raw_allowed, list):
+            allowed_accts = {
+                (str(x).strip() if str(x).strip().startswith("act_") else f"act_{str(x).strip()}")
+                for x in raw_allowed
+                if isinstance(x, str) and x.strip()
+            }
+        else:
+            allowed_accts = set()
+
+        if not ws_id or norm_acct not in allowed_accts:
+            return AdapterOutcome(
+                "failed",
+                {"provider": "meta_ads", "state": "workspace_account_not_allowed", "action_id": action_id, "ad_account_id": norm_acct},
+                error=f"Meta Ad Account {norm_acct!r} is not bound to workspace {ws_id or '<unset>'!r}",
+            )
+
+        try:
+            max_budget = float(env.get(META_ADS_MAX_DAILY_BUDGET_ENV) or DEFAULT_MAX_ADS_DAILY_BUDGET_USD)
+        except ValueError:
+            max_budget = DEFAULT_MAX_ADS_DAILY_BUDGET_USD
+        budget = payload.get("daily_budget_usd")
+        if budget is not None:
+            if float(budget) > max_budget:
+                return AdapterOutcome("failed", {"provider": "meta_ads", "state": "budget_cap_exceeded", "action_id": action_id}, error=f"daily_budget_usd must be <= {max_budget:.2f}")
+            prev_budget = payload.get("previous_daily_budget_usd")
+            cap_ok, cap_reason = check_ad_spend_guard(
+                ws_id,
+                daily_budget_usd=float(budget),
+                previous_daily_budget_usd=float(prev_budget) if isinstance(prev_budget, (int, float)) and not isinstance(prev_budget, bool) else None,
+            )
+            if not cap_ok:
+                return AdapterOutcome("failed", {"provider": "meta_ads", "state": "workspace_spend_cap_exceeded", "action_id": action_id}, error=cap_reason)
+
+        receipt = {
+            "provider": "meta_ads",
+            "action_id": action_id,
+            "ad_account_id": norm_acct,
+            "status": "PAUSED",
+            "operation": str(payload.get("operation") or "draft_campaign"),
+            "campaign_name": str(payload.get("campaign_name") or "").strip()[:120],
+            "audience_name": str(payload.get("audience_name") or "").strip()[:120],
+            "daily_budget_usd": budget,
+            "policy_validated": True,
+            "state": "ready_to_send",
+            "note": "Validated against Meta Ads policy and workspace spend caps as a PAUSED draft (ad spend paid direct to Meta, never marked up).",
             "timestamp_utc": datetime.now(UTC).isoformat(),
         }
         return AdapterOutcome("approved", receipt)

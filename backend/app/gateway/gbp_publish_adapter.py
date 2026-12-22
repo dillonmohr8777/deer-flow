@@ -31,7 +31,10 @@ from typing import Any
 
 from deerflow.approvals import AdapterOutcome, InvalidPayloadError
 from deerflow.integrations.gbp import (
+    GBP_HOURS_UPDATE_ACTION_TYPE,
+    GBP_PHOTO_ACTION_TYPE,
     GBP_POST_ACTION_TYPE,
+    GBP_QA_ANSWER_ACTION_TYPE,
     GBP_REVIEW_REPLY_ACTION_TYPE,
     GbpAPIError,
     GbpAuthError,
@@ -40,7 +43,10 @@ from deerflow.integrations.gbp import (
     GbpNotConfiguredError,
     GbpOutcomeUnknownError,
     GbpRateLimitError,
+    build_gbp_hours_update_request,
+    build_gbp_photo_request,
     build_gbp_post_request,
+    build_gbp_qa_answer_request,
     build_gbp_review_reply_request,
     env_gbp_dry_run_enabled,
     parse_allowed_location_names,
@@ -393,9 +399,147 @@ class GbpReviewReplyAdapter(_BaseGbpAdapter):
         return AdapterOutcome("executed", receipt)
 
 
+class GbpPhotoPublishAdapter(_BaseGbpAdapter):
+    """Execute an approved ``gbp_photo`` upload through Google Business Profile v4 media API."""
+
+    action_type = GBP_PHOTO_ACTION_TYPE
+
+    async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
+        action_id = str(action.get("id") or "")
+        env = self._env()
+        client = self._client(env)
+        secrets = client.secrets_for_scrubbing
+        try:
+            request = build_gbp_photo_request(str(action.get("target") or ""), action.get("payload"))
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "gbp", "state": "invalid_payload", "action_id": action_id}, error=scrub_gbp_secret(str(exc), secrets))
+        workspace_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
+        is_dry_run, blocked = self._check_policy_gates(
+            action_id=action_id,
+            workspace_id=workspace_id,
+            location_name=request.location_name,
+            payload_dry_run=request.dry_run,
+            env=env,
+            client=client,
+        )
+        if blocked is not None:
+            return blocked
+        if is_dry_run:
+            result = await client.upload_photo(request, dry_run=True)
+            return AdapterOutcome("approved", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+        base_receipt = {"provider": "gbp", "action_id": action_id, "location_name": request.location_name, "category": request.category, "dry_run": False, "configured": True}
+        try:
+            claimed = await self._claim_live_execution(action_id, str(action.get("user_id") or "") or None)
+        except Exception as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "claim_failed"}, error=scrub_gbp_secret(f"Failed to claim GBP photo fence: {type(exc).__name__}", secrets))
+        if claimed is None:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error="outcome_unknown: GBP photo execution already claimed")
+        try:
+            result = await client.upload_photo(request, dry_run=False)
+        except GbpOutcomeUnknownError as exc:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error=scrub_gbp_secret(str(exc), secrets))
+        except (GbpNotConfiguredError, GbpAuthError, GbpRateLimitError, GbpAPIError, GbpNetworkError) as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "api_error"}, error=scrub_gbp_secret(str(exc), secrets))
+        return AdapterOutcome("executed", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+
+
+class GbpQaAnswerAdapter(_BaseGbpAdapter):
+    """Execute an approved ``gbp_qa_answer`` through Google Business Profile Q&A API."""
+
+    action_type = GBP_QA_ANSWER_ACTION_TYPE
+
+    async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
+        action_id = str(action.get("id") or "")
+        env = self._env()
+        client = self._client(env)
+        secrets = client.secrets_for_scrubbing
+        try:
+            request = build_gbp_qa_answer_request(str(action.get("target") or ""), action.get("payload"))
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "gbp", "state": "invalid_payload", "action_id": action_id}, error=scrub_gbp_secret(str(exc), secrets))
+        workspace_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
+        is_dry_run, blocked = self._check_policy_gates(
+            action_id=action_id,
+            workspace_id=workspace_id,
+            location_name=request.location_name,
+            payload_dry_run=request.dry_run,
+            env=env,
+            client=client,
+        )
+        if blocked is not None:
+            return blocked
+        if is_dry_run:
+            result = await client.answer_question(request, dry_run=True)
+            return AdapterOutcome("approved", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+        base_receipt = {"provider": "gbp", "action_id": action_id, "question_name": request.question_name, "location_name": request.location_name, "dry_run": False, "configured": True}
+        try:
+            claimed = await self._claim_live_execution(action_id, str(action.get("user_id") or "") or None)
+        except Exception as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "claim_failed"}, error=scrub_gbp_secret(f"Failed to claim GBP Q&A fence: {type(exc).__name__}", secrets))
+        if claimed is None:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error="outcome_unknown: GBP Q&A execution already claimed")
+        try:
+            result = await client.answer_question(request, dry_run=False)
+        except GbpOutcomeUnknownError as exc:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error=scrub_gbp_secret(str(exc), secrets))
+        except (GbpNotConfiguredError, GbpAuthError, GbpRateLimitError, GbpAPIError, GbpNetworkError) as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "api_error"}, error=scrub_gbp_secret(str(exc), secrets))
+        return AdapterOutcome("executed", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+
+
+class GbpHoursUpdateAdapter(_BaseGbpAdapter):
+    """Execute an approved ``gbp_hours_update`` (regular or holiday special hours)."""
+
+    action_type = GBP_HOURS_UPDATE_ACTION_TYPE
+
+    async def execute(self, action: dict[str, Any]) -> AdapterOutcome:
+        action_id = str(action.get("id") or "")
+        env = self._env()
+        client = self._client(env)
+        secrets = client.secrets_for_scrubbing
+        try:
+            request = build_gbp_hours_update_request(str(action.get("target") or ""), action.get("payload"))
+        except InvalidPayloadError as exc:
+            return AdapterOutcome("failed", {"provider": "gbp", "state": "invalid_payload", "action_id": action_id}, error=scrub_gbp_secret(str(exc), secrets))
+        workspace_id = str(action.get("organization_id") or action.get("workspace_id") or "").strip()
+        is_dry_run, blocked = self._check_policy_gates(
+            action_id=action_id,
+            workspace_id=workspace_id,
+            location_name=request.location_name,
+            payload_dry_run=request.dry_run,
+            env=env,
+            client=client,
+        )
+        if blocked is not None:
+            return blocked
+        if is_dry_run:
+            result = await client.update_hours(request, dry_run=True)
+            return AdapterOutcome("approved", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+        base_receipt = {"provider": "gbp", "action_id": action_id, "location_name": request.location_name, "dry_run": False, "configured": True}
+        try:
+            claimed = await self._claim_live_execution(action_id, str(action.get("user_id") or "") or None)
+        except Exception as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "claim_failed"}, error=scrub_gbp_secret(f"Failed to claim GBP hours fence: {type(exc).__name__}", secrets))
+        if claimed is None:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error="outcome_unknown: GBP hours execution already claimed")
+        try:
+            result = await client.update_hours(request, dry_run=False)
+        except GbpOutcomeUnknownError as exc:
+            return AdapterOutcome("approved", {**base_receipt, "state": "outcome_unknown", "attempted": True}, error=scrub_gbp_secret(str(exc), secrets))
+        except (GbpNotConfiguredError, GbpAuthError, GbpRateLimitError, GbpAPIError, GbpNetworkError) as exc:
+            return AdapterOutcome("failed", {**base_receipt, "state": "api_error"}, error=scrub_gbp_secret(str(exc), secrets))
+        return AdapterOutcome("executed", result.to_receipt(action_id=action_id, secrets_to_mask=secrets))
+
+
 __all__ = [
+    "GBP_HOURS_UPDATE_ACTION_TYPE",
+    "GBP_PHOTO_ACTION_TYPE",
     "GBP_POST_ACTION_TYPE",
+    "GBP_QA_ANSWER_ACTION_TYPE",
     "GBP_REVIEW_REPLY_ACTION_TYPE",
+    "GbpHoursUpdateAdapter",
+    "GbpPhotoPublishAdapter",
     "GbpPostPublishAdapter",
+    "GbpQaAnswerAdapter",
     "GbpReviewReplyAdapter",
 ]

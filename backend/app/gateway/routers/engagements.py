@@ -333,6 +333,16 @@ async def get_plan_check(client_id: str, request: Request) -> dict:
     return planning.check_plan_against_contract(snapshot)
 
 
+class IntakeBody(_Body):
+    quote_text: str = Field(default="", max_length=30_000)
+    sales_notes: str = Field(default="", max_length=30_000)
+    contract_reference: str = Field(default="", max_length=200)
+    signed: bool = False
+    account_manager: str = Field(default="", max_length=200)
+    tier_override: Literal["base", "pro", "max"] | None = None
+    apply_workspace_policy: bool = True
+
+
 @router.post("/{client_id}/plan-check")
 @require_permission("clients", "read")
 async def plan_check(client_id: str, body: PlanCheckBody, request: Request) -> dict:
@@ -340,3 +350,65 @@ async def plan_check(client_id: str, body: PlanCheckBody, request: Request) -> d
     client, _actor = await _client(request, client_id)
     snapshot, _revision = await _current(client)
     return planning.check_plan_against_contract(snapshot, [i.model_dump() for i in body.proposed_items])
+
+
+@router.post("/{client_id}/intake")
+@require_permission("clients", "write")
+async def post_client_intake(client_id: str, body: IntakeBody, request: Request, response: Response) -> dict:
+    """Ingest a 17hats quote/contract + sales call notes to pre-load SignedScope, Kickoff, and workspace channel toggles."""
+    from app.gateway.routers.clients import _is_active_org_admin
+    from deerflow.approvals.autonomy import update_autonomy_policy
+    from deerflow.persistence.engagements.intake import parse_client_intake
+
+    if not body.quote_text.strip() and not body.sales_notes.strip():
+        raise HTTPException(422, "Provide quote_text and/or sales_notes")
+    client, actor_id = await _client(request, client_id)
+    parsed = parse_client_intake(
+        quote_text=body.quote_text,
+        sales_notes=body.sales_notes,
+        contract_reference=body.contract_reference,
+        signed=body.signed,
+        account_manager=body.account_manager,
+        tier_override=body.tier_override,
+    )
+    snapshot = await _write(
+        request,
+        response,
+        client,
+        actor_id,
+        "intake_scope",
+        svc.upsert_signed_scope(client, actor_id=actor_id, expected_revision=_if_match(request), signed_scope=parsed["signed_scope"]),
+        tier=parsed["tier"],
+        deliverables=len(parsed["signed_scope"]["deliverables"]),
+    )
+    snapshot = await _write(
+        request,
+        response,
+        client,
+        actor_id,
+        "intake_kickoff",
+        svc.record_kickoff(client, actor_id=actor_id, expected_revision=None, kickoff=parsed["kickoff"]),
+        excluded_channels=parsed["excluded_channels"],
+    )
+    policy_applied = False
+    if body.apply_workspace_policy and await _is_active_org_admin(actor_id):
+        org_id = resolve_organization_id()
+        if org_id:
+            update_autonomy_policy(
+                org_id,
+                actor_user_id=actor_id,
+                tier=parsed["tier"],
+                enabled_channels=parsed["enabled_channels"],
+            )
+            policy_applied = True
+    return {
+        "client_id": client.id,
+        "tier": parsed["tier"],
+        "monthly_fee_usd": parsed["monthly_fee_usd"],
+        "contract_reference": parsed["contract_reference"],
+        "enabled_channels": parsed["enabled_channels"],
+        "excluded_channels": parsed["excluded_channels"],
+        "starter_prompts": parsed["starter_prompts"],
+        "policy_applied": policy_applied,
+        "engagement": snapshot,
+    }

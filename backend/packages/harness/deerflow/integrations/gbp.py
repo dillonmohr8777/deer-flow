@@ -42,6 +42,17 @@ from deerflow.approvals.workflow import InvalidPayloadError, register_action_typ
 
 GBP_POST_ACTION_TYPE = "gbp_post"
 GBP_REVIEW_REPLY_ACTION_TYPE = "gbp_review_reply"
+GBP_PHOTO_ACTION_TYPE = "gbp_photo"
+GBP_QA_ANSWER_ACTION_TYPE = "gbp_qa_answer"
+GBP_HOURS_UPDATE_ACTION_TYPE = "gbp_hours_update"
+
+GBP_PHOTO_CATEGORIES = ("COVER", "PROFILE", "ADDITIONAL", "INTERIOR", "EXTERIOR", "PRODUCT", "AT_WORK", "TEAM")
+GBP_DAYS_OF_WEEK = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_QUESTION_NAME_RE = re.compile(r"^accounts/[0-9]{1,32}/locations/[0-9]{1,32}/questions/[A-Za-z0-9_=-]{1,256}$")
+_ALLOWED_PHOTO_PAYLOAD_KEYS = frozenset({"media_url", "mediaUrl", "category", "description", "dry_run", "dryRun", "loop"})
+_ALLOWED_QA_PAYLOAD_KEYS = frozenset({"answer", "text", "dry_run", "dryRun", "loop"})
+_ALLOWED_HOURS_PAYLOAD_KEYS = frozenset({"regular_hours", "regularHours", "special_hours", "specialHours", "note", "dry_run", "dryRun", "loop"})
 
 DEFAULT_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DEFAULT_ACCOUNT_API_BASE_URL = "https://mybusinessaccountmanagement.googleapis.com/v1"
@@ -805,8 +816,305 @@ def validate_gbp_review_reply_payload(target: str, payload: dict[str, Any]) -> N
     build_gbp_review_reply_request(target, payload)
 
 
+@dataclass(frozen=True)
+class GbpPhotoRequest:
+    location_name: str
+    media_url: str
+    category: str = "ADDITIONAL"
+    description: str | None = None
+    dry_run: bool = False
+
+    def to_google_body(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "mediaFormat": "PHOTO",
+            "locationAssociation": {"category": self.category},
+            "sourceUrl": self.media_url,
+        }
+        if self.description:
+            body["description"] = self.description
+        return body
+
+
+@dataclass(frozen=True)
+class GbpPhotoResult:
+    location_name: str
+    category: str
+    dry_run: bool
+    status: str
+    media_name: str | None = None
+    google_url: str | None = None
+    http_status: int | None = None
+    elapsed_ms: int | None = None
+    configured: bool = True
+    google_body: dict[str, Any] | None = None
+
+    def to_receipt(self, *, action_id: str, secrets_to_mask: Iterable[str | None] = ()) -> dict[str, Any]:
+        receipt: dict[str, Any] = {
+            "provider": "gbp",
+            "action_id": action_id,
+            "location_name": self.location_name,
+            "category": self.category,
+            "state": self.status,
+            "dry_run": self.dry_run,
+            "configured": self.configured,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+        }
+        if self.media_name:
+            receipt["media_name"] = self.media_name
+        if self.google_url:
+            receipt["google_url"] = self.google_url
+        if self.http_status is not None:
+            receipt["http_status"] = self.http_status
+        if self.elapsed_ms is not None:
+            receipt["elapsed_ms"] = self.elapsed_ms
+        if self.dry_run and self.google_body:
+            receipt["google_body"] = self.google_body
+        return sanitize_gbp_receipt_value(receipt, secrets_to_mask=secrets_to_mask)
+
+
+@dataclass(frozen=True)
+class GbpQaAnswerRequest:
+    question_name: str
+    location_name: str
+    answer_text: str
+    dry_run: bool = False
+
+    def to_google_body(self) -> dict[str, Any]:
+        return {"answer": {"text": self.answer_text}}
+
+
+@dataclass(frozen=True)
+class GbpQaAnswerResult:
+    question_name: str
+    location_name: str
+    dry_run: bool
+    status: str
+    answer_name: str | None = None
+    http_status: int | None = None
+    elapsed_ms: int | None = None
+    configured: bool = True
+    google_body: dict[str, Any] | None = None
+
+    def to_receipt(self, *, action_id: str, secrets_to_mask: Iterable[str | None] = ()) -> dict[str, Any]:
+        receipt: dict[str, Any] = {
+            "provider": "gbp",
+            "action_id": action_id,
+            "question_name": self.question_name,
+            "location_name": self.location_name,
+            "state": self.status,
+            "dry_run": self.dry_run,
+            "configured": self.configured,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+        }
+        if self.answer_name:
+            receipt["answer_name"] = self.answer_name
+        if self.http_status is not None:
+            receipt["http_status"] = self.http_status
+        if self.elapsed_ms is not None:
+            receipt["elapsed_ms"] = self.elapsed_ms
+        if self.dry_run and self.google_body:
+            receipt["google_body"] = self.google_body
+        return sanitize_gbp_receipt_value(receipt, secrets_to_mask=secrets_to_mask)
+
+
+@dataclass(frozen=True)
+class GbpHoursUpdateRequest:
+    location_name: str
+    regular_hours: tuple[dict[str, Any], ...] = ()
+    special_hours: tuple[dict[str, Any], ...] = ()
+    note: str | None = None
+    dry_run: bool = False
+
+    def to_google_body(self) -> tuple[dict[str, Any], str]:
+        body: dict[str, Any] = {}
+        masks: list[str] = []
+        if self.regular_hours:
+            body["regularHours"] = {"periods": list(self.regular_hours)}
+            masks.append("regularHours")
+        if self.special_hours:
+            body["specialHours"] = {"specialHourPeriods": list(self.special_hours)}
+            masks.append("specialHours")
+        return body, ",".join(masks)
+
+
+@dataclass(frozen=True)
+class GbpHoursUpdateResult:
+    location_name: str
+    dry_run: bool
+    status: str
+    update_mask: str
+    http_status: int | None = None
+    elapsed_ms: int | None = None
+    configured: bool = True
+    google_body: dict[str, Any] | None = None
+
+    def to_receipt(self, *, action_id: str, secrets_to_mask: Iterable[str | None] = ()) -> dict[str, Any]:
+        receipt: dict[str, Any] = {
+            "provider": "gbp",
+            "action_id": action_id,
+            "location_name": self.location_name,
+            "update_mask": self.update_mask,
+            "state": self.status,
+            "dry_run": self.dry_run,
+            "configured": self.configured,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+        }
+        if self.http_status is not None:
+            receipt["http_status"] = self.http_status
+        if self.elapsed_ms is not None:
+            receipt["elapsed_ms"] = self.elapsed_ms
+        if self.dry_run and self.google_body:
+            receipt["google_body"] = self.google_body
+        return sanitize_gbp_receipt_value(receipt, secrets_to_mask=secrets_to_mask)
+
+
+def validate_question_name(question_name: str) -> str:
+    cleaned = (question_name or "").strip()
+    if not _QUESTION_NAME_RE.fullmatch(cleaned):
+        raise InvalidPayloadError(
+            "GBP question target must match 'accounts/<digits>/locations/<digits>/questions/<id>'"
+        )
+    return cleaned
+
+
+def _parse_hhmm(raw: Any, field_name: str) -> dict[str, int]:
+    if not isinstance(raw, str) or not _HHMM_RE.fullmatch(raw.strip()):
+        raise InvalidPayloadError(f"{field_name} must be 24-hour HH:MM (e.g. '09:00', '13:00')")
+    hh, mm = raw.strip().split(":")
+    return {"hours": int(hh), "minutes": int(mm)}
+
+
+def build_gbp_photo_request(target: str, payload: Any) -> GbpPhotoRequest:
+    location_name = validate_location_name(target)
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("gbp_photo payload must be a JSON object")
+    unknown = sorted(set(payload.keys()) - _ALLOWED_PHOTO_PAYLOAD_KEYS)
+    if unknown:
+        raise InvalidPayloadError(f"Unrecognized gbp_photo payload field(s): {', '.join(unknown)}")
+    _validate_loop_provenance(payload.get("loop"))
+    raw_url = _coalesce_alias(payload, "media_url", "mediaUrl")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise InvalidPayloadError("gbp_photo requires payload.media_url")
+    media_url = _validate_http_url(raw_url, "media_url")
+    raw_cat = payload.get("category")
+    category = "ADDITIONAL" if not raw_cat else str(raw_cat).strip().upper()
+    if category not in GBP_PHOTO_CATEGORIES:
+        raise InvalidPayloadError(f"gbp_photo category must be one of {', '.join(GBP_PHOTO_CATEGORIES)}")
+    desc = payload.get("description")
+    if desc is not None and not isinstance(desc, str):
+        raise InvalidPayloadError("gbp_photo description must be a string")
+    description = desc.strip()[:300] if isinstance(desc, str) and desc.strip() else None
+    dry_run_val = _coalesce_alias(payload, "dry_run", "dryRun", allow_bool=True)
+    return GbpPhotoRequest(
+        location_name=location_name,
+        media_url=media_url,
+        category=category,
+        description=description,
+        dry_run=bool(dry_run_val),
+    )
+
+
+def build_gbp_qa_answer_request(target: str, payload: Any) -> GbpQaAnswerRequest:
+    question_name = validate_question_name(target)
+    location_name = question_name.rsplit("/questions/", 1)[0]
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("gbp_qa_answer payload must be a JSON object")
+    unknown = sorted(set(payload.keys()) - _ALLOWED_QA_PAYLOAD_KEYS)
+    if unknown:
+        raise InvalidPayloadError(f"Unrecognized gbp_qa_answer payload field(s): {', '.join(unknown)}")
+    _validate_loop_provenance(payload.get("loop"))
+    raw_ans = _coalesce_alias(payload, "answer", "text")
+    if not isinstance(raw_ans, str) or not raw_ans.strip():
+        raise InvalidPayloadError("gbp_qa_answer requires non-empty payload.answer (or payload.text)")
+    answer_text = raw_ans.strip()
+    if len(answer_text) > 4096:
+        raise InvalidPayloadError("gbp_qa_answer answer must be 4,096 characters or fewer")
+    dry_run_val = _coalesce_alias(payload, "dry_run", "dryRun", allow_bool=True)
+    return GbpQaAnswerRequest(
+        question_name=question_name,
+        location_name=location_name,
+        answer_text=answer_text,
+        dry_run=bool(dry_run_val),
+    )
+
+
+def build_gbp_hours_update_request(target: str, payload: Any) -> GbpHoursUpdateRequest:
+    location_name = validate_location_name(target)
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("gbp_hours_update payload must be a JSON object")
+    unknown = sorted(set(payload.keys()) - _ALLOWED_HOURS_PAYLOAD_KEYS)
+    if unknown:
+        raise InvalidPayloadError(f"Unrecognized gbp_hours_update payload field(s): {', '.join(unknown)}")
+    _validate_loop_provenance(payload.get("loop"))
+
+    raw_reg = _coalesce_alias(payload, "regular_hours", "regularHours")
+    raw_spec = _coalesce_alias(payload, "special_hours", "specialHours")
+    if not raw_reg and not raw_spec:
+        raise InvalidPayloadError("gbp_hours_update requires regular_hours and/or special_hours")
+
+    regular_periods: list[dict[str, Any]] = []
+    if raw_reg is not None:
+        if not isinstance(raw_reg, list) or len(raw_reg) > 21:
+            raise InvalidPayloadError("regular_hours must be a list of up to 21 day periods")
+        for idx, item in enumerate(raw_reg):
+            if not isinstance(item, dict):
+                raise InvalidPayloadError(f"regular_hours[{idx}] must be an object")
+            day = str(item.get("day") or item.get("openDay") or "").strip().upper()
+            if day not in GBP_DAYS_OF_WEEK:
+                raise InvalidPayloadError(f"regular_hours[{idx}].day must be one of {', '.join(GBP_DAYS_OF_WEEK)}")
+            open_t = _parse_hhmm(item.get("open_time") or item.get("openTime"), f"regular_hours[{idx}].open_time")
+            close_t = _parse_hhmm(item.get("close_time") or item.get("closeTime"), f"regular_hours[{idx}].close_time")
+            regular_periods.append({"openDay": day, "openTime": open_t, "closeDay": day, "closeTime": close_t})
+
+    special_periods: list[dict[str, Any]] = []
+    if raw_spec is not None:
+        if not isinstance(raw_spec, list) or len(raw_spec) > 30:
+            raise InvalidPayloadError("special_hours must be a list of up to 30 holiday/special periods")
+        for idx, item in enumerate(raw_spec):
+            if not isinstance(item, dict):
+                raise InvalidPayloadError(f"special_hours[{idx}] must be an object")
+            start_d = _parse_iso_date(item.get("date") or item.get("start_date"), f"special_hours[{idx}].date")
+            closed = bool(item.get("closed", False))
+            period: dict[str, Any] = {
+                "startDate": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
+                "endDate": {"year": start_d.year, "month": start_d.month, "day": start_d.day},
+                "closed": closed,
+            }
+            if not closed:
+                period["openTime"] = _parse_hhmm(item.get("open_time") or item.get("openTime"), f"special_hours[{idx}].open_time")
+                period["closeTime"] = _parse_hhmm(item.get("close_time") or item.get("closeTime"), f"special_hours[{idx}].close_time")
+            special_periods.append(period)
+
+    note = payload.get("note")
+    if note is not None and not isinstance(note, str):
+        raise InvalidPayloadError("gbp_hours_update note must be a string")
+    dry_run_val = _coalesce_alias(payload, "dry_run", "dryRun", allow_bool=True)
+    return GbpHoursUpdateRequest(
+        location_name=location_name,
+        regular_hours=tuple(regular_periods),
+        special_hours=tuple(special_periods),
+        note=note.strip()[:240] if isinstance(note, str) and note.strip() else None,
+        dry_run=bool(dry_run_val),
+    )
+
+
+def validate_gbp_photo_payload(target: str, payload: dict[str, Any]) -> None:
+    build_gbp_photo_request(target, payload)
+
+
+def validate_gbp_qa_answer_payload(target: str, payload: dict[str, Any]) -> None:
+    build_gbp_qa_answer_request(target, payload)
+
+
+def validate_gbp_hours_update_payload(target: str, payload: dict[str, Any]) -> None:
+    build_gbp_hours_update_request(target, payload)
+
+
 register_action_type(GBP_POST_ACTION_TYPE, validate_gbp_post_payload)
 register_action_type(GBP_REVIEW_REPLY_ACTION_TYPE, validate_gbp_review_reply_payload)
+register_action_type(GBP_PHOTO_ACTION_TYPE, validate_gbp_photo_payload)
+register_action_type(GBP_QA_ANSWER_ACTION_TYPE, validate_gbp_qa_answer_payload)
+register_action_type(GBP_HOURS_UPDATE_ACTION_TYPE, validate_gbp_hours_update_payload)
 
 
 def _format_address(addr: Any) -> str | None:
@@ -1296,6 +1604,124 @@ class GbpClient:
             dry_run=False,
             status="published",
             update_time=str(data.get("updateTime") or "") or None,
+            http_status=http_status,
+            elapsed_ms=elapsed_ms,
+            configured=True,
+        )
+
+    async def upload_photo(self, request: GbpPhotoRequest, *, dry_run: bool = False) -> GbpPhotoResult:
+        body = request.to_google_body()
+        if dry_run:
+            return GbpPhotoResult(
+                location_name=request.location_name,
+                category=request.category,
+                dry_run=True,
+                status="dry_run",
+                configured=self.is_configured,
+                google_body=body,
+            )
+        data, http_status, elapsed_ms = await self._request(
+            "POST",
+            f"{self._v4_base}/{request.location_name}/media",
+            json_body=body,
+            is_mutation=True,
+        )
+        media_name = str(data.get("name") or "").strip()
+        if not media_name:
+            raise GbpOutcomeUnknownError("GBP media upload response missing name; verify GBP before retrying")
+        return GbpPhotoResult(
+            location_name=request.location_name,
+            category=request.category,
+            dry_run=False,
+            status="published",
+            media_name=media_name,
+            google_url=str(data.get("googleUrl") or "") or None,
+            http_status=http_status,
+            elapsed_ms=elapsed_ms,
+            configured=True,
+        )
+
+    async def list_questions(self, location_name: str, *, page_size: int = 20) -> list[dict[str, Any]]:
+        validated = validate_location_name(location_name)
+        loc_id = location_id_from_location_name(validated)
+        size = max(1, min(50, int(page_size)))
+        data, _, _ = await self._request(
+            "GET",
+            f"https://mybusinessqanda.googleapis.com/v1/locations/{loc_id}/questions",
+            params={"pageSize": size},
+        )
+        out: list[dict[str, Any]] = []
+        for item in data.get("questions") or []:
+            if isinstance(item, dict):
+                out.append(
+                    {
+                        "name": item.get("name"),
+                        "text": item.get("text"),
+                        "total_answer_count": item.get("totalAnswerCount"),
+                        "create_time": item.get("createTime"),
+                    }
+                )
+        return out
+
+    async def answer_question(self, request: GbpQaAnswerRequest, *, dry_run: bool = False) -> GbpQaAnswerResult:
+        body = request.to_google_body()
+        if dry_run:
+            return GbpQaAnswerResult(
+                question_name=request.question_name,
+                location_name=request.location_name,
+                dry_run=True,
+                status="dry_run",
+                configured=self.is_configured,
+                google_body=body,
+            )
+        loc_id = location_id_from_location_name(request.location_name)
+        q_id = request.question_name.rsplit("/questions/", 1)[-1]
+        data, http_status, elapsed_ms = await self._request(
+            "POST",
+            f"https://mybusinessqanda.googleapis.com/v1/locations/{loc_id}/questions/{q_id}/answers:upsert",
+            json_body=body,
+            is_mutation=True,
+        )
+        ans_name = str(data.get("name") or "").strip() or None
+        if not ans_name and not data.get("text"):
+            raise GbpOutcomeUnknownError("GBP Q&A answer response missing confirmation fields; verify GBP before retrying")
+        return GbpQaAnswerResult(
+            question_name=request.question_name,
+            location_name=request.location_name,
+            dry_run=False,
+            status="published",
+            answer_name=ans_name,
+            http_status=http_status,
+            elapsed_ms=elapsed_ms,
+            configured=True,
+        )
+
+    async def update_hours(self, request: GbpHoursUpdateRequest, *, dry_run: bool = False) -> GbpHoursUpdateResult:
+        body, update_mask = request.to_google_body()
+        if dry_run:
+            return GbpHoursUpdateResult(
+                location_name=request.location_name,
+                dry_run=True,
+                status="dry_run",
+                update_mask=update_mask,
+                configured=self.is_configured,
+                google_body=body,
+            )
+        loc_id = location_id_from_location_name(request.location_name)
+        data, http_status, elapsed_ms = await self._request(
+            "PATCH",
+            f"{self._info_base}/locations/{loc_id}",
+            params={"updateMask": update_mask},
+            json_body=body,
+            is_mutation=True,
+        )
+        if not isinstance(data, dict) or not (data.get("name") or data.get("regularHours") or data.get("specialHours")):
+            raise GbpOutcomeUnknownError("GBP hours update response missing confirmation fields; verify GBP before retrying")
+        return GbpHoursUpdateResult(
+            location_name=request.location_name,
+            dry_run=False,
+            status="published",
+            update_mask=update_mask,
             http_status=http_status,
             elapsed_ms=elapsed_ms,
             configured=True,

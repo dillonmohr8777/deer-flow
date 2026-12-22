@@ -1450,6 +1450,10 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Approvals inbox (agent-proposed outbound actions) is mounted at /api/approvals
     app.include_router(approvals.router)
+    # Workspace autonomy governance, kill switch, 1-prompt connect & manager escalation
+    from app.gateway.routers import autonomy
+
+    app.include_router(autonomy.router)
     app.include_router(publishing.router)
     app.include_router(meetings.router)
     # Client engagement record (staff only) is mounted at /api/engagements

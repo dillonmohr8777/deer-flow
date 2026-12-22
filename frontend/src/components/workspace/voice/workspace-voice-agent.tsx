@@ -179,6 +179,35 @@ export type WorkspaceVoiceSetupAction = {
   created_at: string;
 };
 
+export type WorkspaceVoiceAutonomySummary = {
+  tier: "base" | "pro" | "max";
+  view_mode: "agency" | "client";
+  execution_mode: "approve_first" | "full_approval_autopilot";
+  full_approval_granted: boolean;
+  kill_switch_active: boolean;
+  daily_ad_spend_cap_usd: number;
+  monthly_ad_spend_cap_usd: number;
+  enabled_channels?: Record<string, boolean>;
+};
+
+export type WorkspaceVoiceProfileConnectItem = {
+  id: string;
+  label: string;
+  category: string;
+  connected: boolean;
+  connect_url: string;
+  owner_action: string;
+};
+
+export type WorkspaceVoiceProfileConnectPlan = {
+  tier: string;
+  connected_count: number;
+  total_in_scope: number;
+  pending_connect_count: number;
+  profiles: WorkspaceVoiceProfileConnectItem[];
+  action_queue: WorkspaceVoiceProfileConnectItem[];
+};
+
 export type WorkspaceVoiceState = {
   workspace_id: string;
   workspace_name: string;
@@ -197,6 +226,8 @@ export type WorkspaceVoiceState = {
   handoffs: WorkspaceVoiceHandoff[];
   integration_steps?: WorkspaceVoiceIntegrationStep[];
   pending_setup_actions?: WorkspaceVoiceSetupAction[];
+  profile_connect_plan?: WorkspaceVoiceProfileConnectPlan | null;
+  autonomy_policy?: WorkspaceVoiceAutonomySummary | null;
 };
 
 export type VoiceChatEntry = {
@@ -2261,9 +2292,36 @@ export function WorkspaceVoiceDrawer({
               ? "Buffer GBP Connected (Drafts Held)"
               : "Buffer GBP Ready to Bind"}
           </span>
+          {state.autonomy_policy && (
+            <span
+              data-testid="workspace-voice-autonomy-badge"
+              className={cn(
+                "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                state.autonomy_policy.kill_switch_active
+                  ? "bg-destructive/15 text-destructive"
+                  : state.autonomy_policy.execution_mode ===
+                      "full_approval_autopilot"
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                    : "bg-[#155E86]/15 text-[#155E86] dark:text-[#3897CC]",
+              )}
+            >
+              {state.autonomy_policy.kill_switch_active
+                ? "Kill Switch Active"
+                : `${state.autonomy_policy.tier.toUpperCase()} · ${
+                    state.autonomy_policy.execution_mode ===
+                    "full_approval_autopilot"
+                      ? "Full-Approval Autopilot"
+                      : "Approve First"
+                  }`}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {[
+            [
+              "Connect all profiles (1-prompt)",
+              "Call connect_all_profiles right now across all in-scope Google, GBP, Meta, LinkedIn, TikTok, YouTube, Reddit, and Ads profiles, queue every missing 1-click sign-in card beside you, and tell me what is already connected vs ready to click.",
+            ],
             [
               "Connect Google apps",
               "Call get_google_stack_status and walk me through which Google accounts I should connect first using the 1-click Connect buttons.",
@@ -2359,6 +2417,43 @@ export function WorkspaceVoiceDrawer({
           <div className="max-h-60 flex-1 space-y-2 overflow-y-auto p-3 text-xs">
             {activeTab === "setup" && (
               <>
+                {state.profile_connect_plan && (
+                  <div
+                    data-testid="workspace-voice-connect-all-plan"
+                    className="rounded-lg border border-[#155E86]/40 bg-[#155E86]/10 p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold text-[#155E86] dark:text-[#3897CC]">
+                      <span>
+                        One-Prompt Profile Plan (
+                        {state.profile_connect_plan.connected_count}/
+                        {state.profile_connect_plan.total_in_scope} connected)
+                      </span>
+                      <span className="text-[10px] uppercase">
+                        {state.profile_connect_plan.tier}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 space-y-1">
+                      {state.profile_connect_plan.action_queue
+                        .slice(0, 6)
+                        .map((item) => (
+                          <div
+                            key={item.id}
+                            className="bg-background flex items-center justify-between gap-2 rounded border px-2 py-1 text-[11px]"
+                          >
+                            <span className="font-medium">{item.label}</span>
+                            <a
+                              href={item.connect_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex shrink-0 items-center gap-1 font-semibold text-[#155E86] hover:underline dark:text-[#3897CC]"
+                            >
+                              Connect <ExternalLinkIcon className="size-3" />
+                            </a>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
                 {pendingGoogleConnects.length > 0 && (
                   <div
                     data-testid="workspace-voice-pending-google"
