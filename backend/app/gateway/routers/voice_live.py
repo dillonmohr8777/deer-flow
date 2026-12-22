@@ -2152,7 +2152,7 @@ class WorkspaceVoiceSessionState:
                 "kill_switch_active": updated.kill_switch_active,
             }
         if name == "ingest_client_scope":
-            from deerflow.approvals.autonomy import load_autonomy_policy, update_autonomy_policy
+            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
             from deerflow.persistence.engagements.intake import parse_client_intake
 
             quote_text = str(args.get("quote_text") or "").strip()
@@ -2180,8 +2180,13 @@ class WorkspaceVoiceSessionState:
                 if self.is_org_admin:
                     with contextlib.suppress(ValueError):
                         current_policy = load_autonomy_policy(self.workspace_id)
-                        # Preserve the workspace's billing tier unless a Momentum platform admin explicitly approves a signed scope tier change.
-                        next_tier = parsed["tier"] if self.is_platform_admin else current_policy.tier
+                        # Never silently downgrade an existing billing tier from sparse scope notes;
+                        # only allow upgrades when a Momentum platform admin approves a signed scope.
+                        next_tier = (
+                            parsed["tier"]
+                            if (self.is_platform_admin and is_tier_upgrade(current_policy.tier, parsed["tier"]))
+                            else current_policy.tier
+                        )
                         update_autonomy_policy(
                             self.workspace_id,
                             actor_user_id=self.actor_user_id or "maya_voice",

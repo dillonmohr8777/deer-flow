@@ -311,6 +311,19 @@ async def test_maya_connect_all_profiles_and_admin_autonomy_gate(monkeypatch, tm
         {"quote_text": "17hats Quote #4410: GBP weekly updates.", "signed": True},
     )
     assert load_autonomy_policy("org-max-keep").tier == "max"
+    # Even a platform admin running sparse scope notes must NOT accidentally downgrade a Max workspace.
+    max_plat = WorkspaceVoiceSessionState(
+        workspace_id="org-max-keep",
+        workspace_name="Max Bike Shop",
+        actor_user_id="platform-1",
+        is_org_admin=True,
+        is_platform_admin=True,
+    )
+    await max_plat.run_tool(
+        "ingest_client_scope",
+        {"quote_text": "$500 setup fee for onboarding.", "signed": True},
+    )
+    assert load_autonomy_policy("org-max-keep").tier == "max"
 
     # Mid-session admin revocation via check_admin_roles immediately blocks autonomy writes.
     revoked_state = WorkspaceVoiceSessionState(
@@ -478,6 +491,33 @@ async def test_gbp_photo_qa_and_holiday_hours_adapters():
     patch_calls = [b for m, u, b in captured if m == "PATCH" and "updateMask=specialHours" in u]
     assert len(patch_calls) == 1
     assert len(patch_calls[0]["specialHours"]["specialHourPeriods"]) == 3
+
+    # If reading existing specialHours fails (e.g. HTTP 503), refuse to overwrite holidays fail-closed!
+    def _fail_get_handler(req: httpx.Request, _body: dict) -> httpx.Response:
+        url = str(req.url)
+        if "oauth2.googleapis.com" in url:
+            return httpx.Response(200, json={"access_token": "tok_test_123", "expires_in": 3600})
+        if req.method == "GET" and "readMask=specialHours" in url:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(200, json={"name": "locations/67890"})
+
+    fail_transport, fail_captured = _mock_transport(_fail_get_handler)
+    fail_hours_adapter = GbpHoursUpdateAdapter(
+        client_factory=lambda: GbpClient(env=env, transport=fail_transport),
+        env_getter=lambda: env,
+        claim_execution=_claim,
+    )
+    out_fail_merge = await fail_hours_adapter.execute(
+        {
+            "id": "a4",
+            "organization_id": "ws-1",
+            "action_type": GBP_HOURS_UPDATE_ACTION_TYPE,
+            "target": loc,
+            "payload": {"special_hours": [{"date": "2026-12-25", "closed": True}]},
+        }
+    )
+    assert out_fail_merge.status == "failed"
+    assert not any(m == "PATCH" for m, _u, _b in fail_captured)
 
 
 # --- 4. Full Social Buffer (TikTok, YouTube, Reddit) ---

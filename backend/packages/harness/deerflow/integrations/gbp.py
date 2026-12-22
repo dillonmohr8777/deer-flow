@@ -1774,8 +1774,10 @@ class GbpClient:
                         if isinstance(p, dict) and _date_key(p) not in incoming_keys
                     ]
                     body["specialHours"] = {"specialHourPeriods": [*preserved, *list(request.special_hours)]}
-            except GbpError:
-                pass
+            except GbpError as exc:
+                raise GbpAPIError(
+                    "Could not read existing GBP specialHours before merging; refusing to overwrite existing holidays."
+                ) from exc
         data, http_status, elapsed_ms = await self._request(
             "PATCH",
             f"{self._info_base}/locations/{loc_id}",

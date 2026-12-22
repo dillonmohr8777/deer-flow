@@ -48,7 +48,7 @@ const TIERS: ReadonlyArray<{
   {
     id: "base",
     name: "MomoBot Base",
-    price: "$500/mo",
+    price: "Standard",
     summary: "Chat, Maya voice setup, and Approvals inbox.",
   },
   {
@@ -268,12 +268,22 @@ export function AutonomySettingsPage() {
                   variant={policy.execution_mode === mode ? "default" : "outline"}
                   disabled={!canManage || busy}
                   data-testid={`autonomy-mode-${mode}`}
-                  onClick={() =>
+                  onClick={() => {
+                    if (
+                      mode === "full_approval_autopilot" &&
+                      policy.execution_mode !== "full_approval_autopilot" &&
+                      typeof window !== "undefined" &&
+                      !window.confirm(
+                        "Enable Full-Approval Autopilot? Allowlisted actions that cleanly pass fact-check will execute automatically within your workspace spend caps until halted by the Kill Switch.",
+                      )
+                    ) {
+                      return;
+                    }
                     saveMutation.mutate({
                       execution_mode: mode,
                       full_approval_granted: mode === "full_approval_autopilot",
-                    })
-                  }
+                    });
+                  }}
                 >
                   {label}
                 </Button>
