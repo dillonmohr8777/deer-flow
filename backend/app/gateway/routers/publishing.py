@@ -20,6 +20,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from app.gateway.authz import require_permission
 from app.gateway.browser_capability import browser_capability
 from app.gateway.deps import get_current_user_from_request
 from deerflow.approvals.workflow import InvalidPayloadError
@@ -509,5 +510,79 @@ async def get_gbp_overview(
     )
 
 
+class AeoAuditRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=512)
+    business_name: str = Field(default="", max_length=160)
+    city: str = Field(default="", max_length=120)
+    primary_service: str = Field(default="", max_length=160)
+
+
+_CALENDAR_ACTION_TYPES = frozenset(
+    {"buffer_post", "gbp_post", "gbp_photo", "gbp_hours_update", "gbp_qa_answer", "gbp_review_reply"}
+)
+
+
+@require_permission("approvals", "read")
+async def get_social_calendar(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=200),
+) -> dict[str, Any]:
+    """Unified multi-network social + GBP calendar across pending, approved, and executed posts."""
+    from app.gateway.deps import get_pending_action_repo
+    from deerflow.integrations.buffer import SUPPORTED_SERVICES
+
+    await get_current_user_from_request(request)
+    ws_id = resolve_organization_id() or ""
+    repo = get_pending_action_repo(request)
+    rows = await repo.list(status=None, limit=limit)
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        atype = str(row.get("action_type") or "")
+        if atype not in _CALENDAR_ACTION_TYPES:
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        platform = str(payload.get("service") or ("googlebusiness" if atype.startswith("gbp_") else "social")).lower()
+        scheduled_for = payload.get("due_at") or payload.get("dueAt") or row.get("executed_at") or row.get("created_at")
+        items.append(
+            {
+                "id": row["id"],
+                "action_type": atype,
+                "platform": platform,
+                "title": row.get("title") or "",
+                "status": row.get("status") or "pending",
+                "scheduled_for": scheduled_for,
+                "text_preview": str(payload.get("text") or payload.get("summary") or payload.get("comment") or payload.get("answer") or "")[:240],
+                "target": row.get("target") or "",
+            }
+        )
+    items.sort(key=lambda x: str(x.get("scheduled_for") or ""), reverse=True)
+    return {
+        "workspace_id": ws_id,
+        "supported_networks": sorted(SUPPORTED_SERVICES.keys()),
+        "total": len(items),
+        "items": items,
+    }
+
+
+async def post_aeo_audit(body: AeoAuditRequest, request: Request) -> dict[str, Any]:
+    """Run a read-only AEO readiness + 4-engine (ChatGPT/Gemini/Claude/Perplexity) audit."""
+    from deerflow.integrations.aeo_audit import run_aeo_audit
+
+    await get_current_user_from_request(request)
+    try:
+        return await run_aeo_audit(
+            body.url,
+            business_name=body.business_name,
+            city=body.city,
+            primary_service=body.primary_service,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"AEO audit failed: {type(exc).__name__}") from exc
+
+
 router.add_api_route("/status", get_publishing_status, methods=["GET"], response_model=PublishingStatusResponse)
 router.add_api_route("/gbp/overview", get_gbp_overview, methods=["GET"], response_model=GbpOverviewResponse)
+router.add_api_route("/calendar", get_social_calendar, methods=["GET"])
+router.add_api_route("/aeo-audit", post_aeo_audit, methods=["POST"])

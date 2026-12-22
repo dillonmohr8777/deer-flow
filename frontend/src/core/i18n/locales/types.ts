@@ -1180,6 +1180,7 @@ export interface Translations {
       security: string;
       appearance: string;
       channels: string;
+      autonomy: string;
       memory: string;
       subagents: string;
       notification: string;

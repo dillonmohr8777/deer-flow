@@ -49,6 +49,9 @@ SUPPORTED_SERVICES: dict[str, str] = {
     "facebook": "facebook",
     "instagram": "instagram",
     "twitter": "twitter",
+    "tiktok": "tiktok",
+    "youtube": "youtube",
+    "reddit": "reddit",
 }
 
 SERVICE_ALIASES: dict[str, str] = {
@@ -64,6 +67,11 @@ SERVICE_ALIASES: dict[str, str] = {
     "ig": "instagram",
     "twitter": "twitter",
     "x": "twitter",
+    "tiktok": "tiktok",
+    "tik_tok": "tiktok",
+    "youtube": "youtube",
+    "yt": "youtube",
+    "reddit": "reddit",
 }
 
 SHARE_MODES = ("addToQueue", "customScheduled", "shareNow", "shareNext")
@@ -546,6 +554,9 @@ _SERVICE_METADATA_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
     "twitter": frozenset({"isAiGenerated", "is_ai_generated", "retweet", "thread"}),
+    "tiktok": frozenset({"title", "firstComment", "first_comment", "isAiGenerated", "is_ai_generated"}),
+    "youtube": frozenset({"title", "category", "privacy", "isAiGenerated", "is_ai_generated"}),
+    "reddit": frozenset({"title", "subreddit", "flair", "link"}),
 }
 
 _GBP_WHATS_NEW_KEYS = frozenset({"button", "link"})

@@ -16,10 +16,14 @@ export const STATUS_LABEL: Record<ApprovalStatus, string> = {
 export const TYPE_LABEL: Record<ApprovalActionType, string> = {
   slack_message: "Slack message",
   email: "Email",
-  ad_change: "Ad change",
+  ad_change: "Google Ads change",
+  meta_ad_change: "Meta Ads change",
   buffer_post: "Buffer social post",
   gbp_post: "Google Business Profile post",
   gbp_review_reply: "GBP review reply",
+  gbp_photo: "GBP photo upload",
+  gbp_qa_answer: "GBP Q&A answer",
+  gbp_hours_update: "GBP hours update",
   site_preview_deploy: "Site preview deploy",
   wordpress_draft: "WordPress draft",
   deploy_report: "Report deploy",
@@ -115,6 +119,9 @@ export function approvalStatusLabel(approval: Approval): string {
   if (
     (approval.action_type === "buffer_post" ||
       approval.action_type === "gbp_review_reply" ||
+      approval.action_type === "gbp_photo" ||
+      approval.action_type === "gbp_qa_answer" ||
+      approval.action_type === "gbp_hours_update" ||
       approval.action_type === "site_preview_deploy") &&
     approval.status === "executed"
   ) {
@@ -248,6 +255,34 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
           aliases: ["text"],
         },
       ];
+    case "gbp_photo":
+      return [
+        {
+          key: "media_url",
+          label: "Photo URL (HTTPS)",
+          multiline: false,
+          aliases: ["mediaUrl"],
+        },
+        { key: "category", label: "Photo category", multiline: false },
+        { key: "description", label: "Caption", multiline: true },
+      ];
+    case "gbp_qa_answer":
+      return [
+        {
+          key: "answer",
+          label: "Public Q&A answer",
+          multiline: true,
+          aliases: ["text"],
+        },
+      ];
+    case "gbp_hours_update":
+      return [{ key: "note", label: "Hours change note", multiline: true }];
+    case "meta_ad_change":
+      return [
+        { key: "operation", label: "Operation", multiline: false },
+        { key: "campaign_name", label: "Campaign name", multiline: false },
+        { key: "audience_name", label: "Audience / retargeting", multiline: false },
+      ];
     default:
       return null;
   }
@@ -302,6 +337,13 @@ export function targetLabel(type: ApprovalActionType): string {
       return "GBP location resource";
     case "gbp_review_reply":
       return "GBP review resource";
+    case "gbp_photo":
+    case "gbp_hours_update":
+      return "GBP location resource";
+    case "gbp_qa_answer":
+      return "GBP question resource";
+    case "meta_ad_change":
+      return "Meta Ad Account ID";
     case "site_preview_deploy":
       return "Cloudflare Pages project slug";
     case "wordpress_draft":

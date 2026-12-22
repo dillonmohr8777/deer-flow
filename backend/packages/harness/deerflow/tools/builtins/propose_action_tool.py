@@ -42,6 +42,10 @@ async def propose_action(
               offer_redeem_url?, offer_terms?, dry_run?};
               never put phone numbers, emails, or URLs in summary text)
             - gbp_review_reply (target = GBP review 'accounts/<id>/locations/<id>/reviews/<id>' from gbp_list_reviews, payload = {comment, dry_run?})
+            - gbp_photo (target = GBP location, payload = {media_url, category?, description?, dry_run?})
+            - gbp_qa_answer (target = GBP question resource, payload = {answer, dry_run?})
+            - gbp_hours_update (target = GBP location, payload = {regular_hours?, special_hours?, note?, dry_run?})
+            - meta_ad_change (target = Meta Ad Account ID 'act_<id>', payload = {operation, status: 'PAUSED', daily_budget_usd?, audience_name?, campaign_name?})
             - site_preview_deploy (target = Cloudflare Pages project slug, payload = {html, page_path?, branch?: 'momo-preview', dry_run?})
             - wordpress_draft (target = https://client-site.example, payload = {title, content, excerpt?, slug?, status?: 'draft'|'pending', dry_run?})
             - other, or an extension type such as deploy_report.
@@ -73,8 +77,9 @@ async def propose_action(
     context = runtime.context if isinstance(runtime.context, dict) else {}
     thread_id, run_id, agent = (context.get(k) for k in ("thread_id", "run_id", "agent_name"))
     organization_id = resolve_organization_id()
+    repo = PendingActionRepository(session_factory)
     try:
-        row = await PendingActionRepository(session_factory).create(
+        row = await repo.create(
             action_type=action_type,
             target=target,
             payload=payload,
@@ -88,4 +93,24 @@ async def propose_action(
         )
     except InvalidPayloadError as exc:
         return f"Not filed: {exc}. Fix the proposal and call propose_action again."
+    from deerflow.approvals.autonomy import maybe_auto_execute_proposal
+
+    settled, auto_ran = await maybe_auto_execute_proposal(
+        repo,
+        row,
+        organization_id=organization_id,
+        fact_check_gate=gate,
+    )
+    if auto_ran:
+        return json.dumps(
+            {
+                "status": settled.get("status", "executed"),
+                "id": settled["id"],
+                "autopilot": True,
+                "decided_by": settled.get("decided_by"),
+                "fact_check_gate": gate,
+                "execution_result": settled.get("execution_result"),
+                "error": settled.get("error"),
+            }
+        )
     return json.dumps({"status": "pending_approval", "id": row["id"], "fact_check_gate": gate, "note": "Waiting for the owner to approve in the Approvals inbox. Nothing has been sent."})

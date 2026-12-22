@@ -94,6 +94,7 @@ import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
 import { ChatBox } from "./chat-box";
+import { ClientStarterCards } from "./client-starter-cards";
 import { useSpecificChatMode } from "./use-chat-mode";
 import { useThreadChat } from "./use-thread-chat";
 
@@ -792,6 +793,21 @@ export default function ChatPage() {
                       )}
                     />
                   )}
+                  {mountedRef.current &&
+                    centeredWelcome &&
+                    !hasGoal &&
+                    !hasTodos &&
+                    settings.context.experience_mode === "easy" && (
+                      <div className="mt-3 w-full">
+                        <ClientStarterCards
+                          threadId={isNewThread ? null : threadId}
+                          showEscalate={!isClient}
+                          onSelectPrompt={(prompt) => {
+                            void handleSubmit({ text: prompt, files: [] });
+                          }}
+                        />
+                      </div>
+                    )}
                   {env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" && (
                     <div className="text-muted-foreground w-full translate-y-12 text-center text-xs">
                       {t.common.notAvailableInDemoMode}

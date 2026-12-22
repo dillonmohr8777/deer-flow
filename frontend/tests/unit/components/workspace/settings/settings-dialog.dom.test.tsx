@@ -106,8 +106,9 @@ describe("settings sections by role", () => {
       await screen.findByRole("button", {
         name: enUS.settings.sections.appearance,
       });
-      expect(names()).toHaveLength(13);
+      expect(names()).toHaveLength(14);
       expect(names()).toContain(enUS.settings.sections.connectAi);
+      expect(names()).toContain(enUS.settings.sections.autonomy);
       expect(names()).toContain(enUS.settings.sections.models);
       expect(names()).toContain(enUS.settings.sections.channels);
     },

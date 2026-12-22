@@ -1369,6 +1369,7 @@ export const enUS: Translations = {
       security: "Security",
       appearance: "Appearance",
       channels: "Channels",
+      autonomy: "Autonomy & Tiers",
       memory: "Memory",
       subagents: "Subagents",
       notification: "Notification",

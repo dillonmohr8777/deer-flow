@@ -125,6 +125,13 @@ const InviteSettingsPage = dynamic(
     ),
   { loading: SettingsPageLoading },
 );
+const AutonomySettingsPage = dynamic(
+  () =>
+    import("./autonomy-settings-page").then(
+      (module) => module.AutonomySettingsPage,
+    ),
+  { loading: SettingsPageLoading },
+);
 
 export type SettingsSection =
   | "models"
@@ -132,6 +139,7 @@ export type SettingsSection =
   | "security"
   | "appearance"
   | "channels"
+  | "autonomy"
   | "memory"
   | "subagents"
   | "notification"
@@ -216,6 +224,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
         icon: CableIcon,
       },
       {
+        id: "autonomy",
+        label: t.settings.sections.autonomy,
+        icon: ShieldCheckIcon,
+      },
+      {
         id: "memory",
         label: t.settings.sections.memory,
         icon: BrainIcon,
@@ -248,6 +261,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       t.settings.sections.security,
       t.settings.sections.appearance,
       t.settings.sections.channels,
+      t.settings.sections.autonomy,
       t.settings.sections.memory,
       t.settings.sections.subagents,
       t.settings.sections.notification,
@@ -348,6 +362,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
               {activeSection === "notification" && <NotificationSettingsPage />}
               {activeSection === "experience" && <ExperienceSettingsPage />}
               {activeSection === "channels" && <ChannelsSettingsPage />}
+              {activeSection === "autonomy" && <AutonomySettingsPage />}
               {activeSection === "audit" && <AuditSettingsPage />}
               {activeSection === "invite" && <InviteSettingsPage />}
               {activeSection === "connectAi" && <ConnectAiSettingsPage />}

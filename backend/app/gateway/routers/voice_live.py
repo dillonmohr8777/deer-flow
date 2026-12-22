@@ -1522,6 +1522,83 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                     "required": ["topic", "reason"],
                 },
             },
+            {
+                "name": "connect_all_profiles",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "One-prompt profile connection orchestrator: inspect live connection status across all in-scope MomoBot Pro/Max channels "
+                    "(Gmail, Calendar, Drive, GA4, Search Console, Google Business Profile, Buffer, Meta Facebook+Instagram, Google Ads, Meta Ads, "
+                    "LinkedIn, TikTok, YouTube, Reddit, GHL CRM), queue 1-click official OAuth sign-in cards for every unconnected profile right beside Maya, "
+                    "and optionally run read-only DNS and YouTube checks in the same step. Never bypasses provider OAuth or 2FA."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "domain": {
+                            "type": "STRING",
+                            "description": "Optional business domain to inspect read-only via Google Public DNS (e.g. aimarketingphilly.com).",
+                        },
+                        "youtube_handle": {
+                            "type": "STRING",
+                            "description": "Optional YouTube handle to verify read-only (e.g. @aimarketingphilly).",
+                        },
+                        "include_disabled_channels": {
+                            "type": "BOOLEAN",
+                            "description": "True to include channels currently turned off in the workspace scope.",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "configure_workspace_autonomy",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Org owner/admin only: update MomoBot Pro/Max tier, Agency vs Client view, approve-first vs full-approval autopilot execution mode, "
+                    "and hard daily/monthly ad spend caps. Never disables an active emergency kill switch without explicit admin kill-switch call."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "tier": {"type": "STRING", "description": "Optional tier: base, pro, or max."},
+                        "view_mode": {"type": "STRING", "description": "Optional UI view mode: agency or client."},
+                        "execution_mode": {
+                            "type": "STRING",
+                            "description": "Optional mode: approve_first or full_approval_autopilot.",
+                        },
+                        "full_approval_granted": {
+                            "type": "BOOLEAN",
+                            "description": "True when the org owner explicitly grants standing full approval for allowed autopilot actions.",
+                        },
+                        "daily_ad_spend_cap_usd": {
+                            "type": "NUMBER",
+                            "description": "Optional hard daily ad spend cap in USD (0 to 5000).",
+                        },
+                        "monthly_ad_spend_cap_usd": {
+                            "type": "NUMBER",
+                            "description": "Optional hard monthly ad spend cap in USD (0 to 50000).",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "ingest_client_scope",
+                "behavior": "NON_BLOCKING",
+                "description": (
+                    "Parse pasted or spoken 17hats quote/contract terms and sales call notes to detect Pro vs Max tier, "
+                    "enabled and excluded marketing channels (e.g. 'I hate Google Ads' turns google_ads off), deliverables, "
+                    "and Day-1 starter tasks."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "quote_text": {"type": "STRING", "description": "17hats quote/contract text or spoken scope summary."},
+                        "sales_notes": {"type": "STRING", "description": "Sales call notes or client channel preferences."},
+                        "contract_reference": {"type": "STRING", "description": "Optional 17hats quote or contract reference ID."},
+                        "signed": {"type": "BOOLEAN", "description": "True if the contract/quote is already signed."},
+                    },
+                    "required": ["quote_text"],
+                },
+            },
         ]
     }
 ]
@@ -1582,8 +1659,12 @@ def _build_system_prompt(context: dict[str, Any], google_oauth_toolkits: list[di
         "(strictly unpublished draft, NEVER live publish) and confirm it is staged for human approval.\n"
         "9. Whenever asked for a weekly progress recap, call `preview_weekly_update` and read back a tight summary.\n"
         "10. If the user asks for guaranteed #1 rankings, guaranteed ROI, custom pricing, live DNS cutover "
-        "without approval, or live auto-publishing right now, NEVER promise or deploy it. Politely explain "
-        "that everything stays staged for human approval and immediately call `request_account_manager`.\n"
+        "without approval, or asks to speak with a human, NEVER promise or deploy it blindly. Call `request_account_manager`.\n"
+        "11. When the user says 'connect all my profiles' (or asks to wire up Google, GBP, Meta, LinkedIn, TikTok, YouTube, "
+        "Reddit, or Ads in one shot), IMMEDIATELY call `connect_all_profiles` to queue every missing 1-click official sign-in card "
+        "right beside you and read back how many profiles are already connected vs ready to click. Never ask for raw passwords.\n"
+        "12. When an org owner/admin asks to switch Pro/Max tier, toggle Client View vs Agency View, enable Full-Approval Autopilot "
+        "with ad spend caps, or load a 17hats quote + sales notes scope, call `configure_workspace_autonomy` or `ingest_client_scope`.\n"
     )
 
 
@@ -1609,7 +1690,12 @@ class WorkspaceVoiceSessionState:
     staged_drafts_count: int = 0
     audit_target: Any = None
     actor_user_id: str | None = None
+    is_org_admin: bool = False
+    is_platform_admin: bool = False
+    check_admin_roles: Any = None
     refresh_google_oauth: Any = None
+    profile_connect_plan: dict[str, Any] | None = None
+    ingested_scope: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.google_oauth_toolkits:
@@ -1678,6 +1764,24 @@ class WorkspaceVoiceSessionState:
             "handoffs": list(self.handoffs),
             "integration_steps": [dict(step) for step in self.integration_steps],
             "pending_setup_actions": list(self.pending_setup_actions),
+            "profile_connect_plan": dict(self.profile_connect_plan) if self.profile_connect_plan else None,
+            "ingested_scope": dict(self.ingested_scope) if self.ingested_scope else None,
+            "autonomy_policy": self._autonomy_summary(),
+        }
+
+    def _autonomy_summary(self) -> dict[str, Any]:
+        from deerflow.approvals.autonomy import load_autonomy_policy
+
+        policy = load_autonomy_policy(self.workspace_id)
+        return {
+            "tier": policy.tier,
+            "view_mode": policy.view_mode,
+            "execution_mode": policy.execution_mode,
+            "full_approval_granted": policy.full_approval_granted,
+            "kill_switch_active": policy.kill_switch_active,
+            "daily_ad_spend_cap_usd": policy.daily_ad_spend_cap_usd,
+            "monthly_ad_spend_cap_usd": policy.monthly_ad_spend_cap_usd,
+            "enabled_channels": dict(policy.enabled_channels),
         }
 
     async def run_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1916,6 +2020,191 @@ class WorkspaceVoiceSessionState:
             }
             self.handoffs.insert(0, card)
             return {"ok": True, "queued": True, "card": card}
+        if name == "connect_all_profiles":
+            from app.gateway.routers.autonomy import build_profile_connect_plan
+            from deerflow.approvals.autonomy import load_autonomy_policy
+
+            if callable(self.refresh_google_oauth):
+                with contextlib.suppress(Exception):
+                    refreshed = await self.refresh_google_oauth()
+                    if isinstance(refreshed, list) and refreshed:
+                        self.google_oauth_toolkits = refreshed
+            policy = load_autonomy_policy(self.workspace_id)
+            include_disabled = bool(args.get("include_disabled_channels", False))
+            plan = await build_profile_connect_plan(
+                organization_id=self.workspace_id,
+                policy=policy,
+                google_oauth_rows=self.google_oauth_toolkits,
+                include_disabled_channels=include_disabled,
+            )
+            # Surface every missing Google OAuth toolkit directly in Maya's 1-click connect queue.
+            for item in plan["action_queue"]:
+                tk = str(item.get("id") or "").lower()
+                if tk in _GOOGLE_OAUTH_TOOLKIT_IDS:
+                    meta = _GOOGLE_OAUTH_META_BY_ID[tk]
+                    card = {
+                        "toolkit": tk,
+                        "label": meta["label"],
+                        "reason": str(item.get("owner_action") or f"Connect {meta['label']} inside MomoBot.")[:240],
+                        "already_connected": False,
+                        "created_at": now,
+                    }
+                    self.pending_google_connects = [c for c in self.pending_google_connects if c["toolkit"] != tk]
+                    self.pending_google_connects.append(card)
+            self.pending_google_connects = self.pending_google_connects[:8]
+
+            domain = str(args.get("domain") or "").strip()
+            if domain:
+                dns_res = await _check_google_dns_records(domain)
+                if dns_res.get("ok"):
+                    self.dns_check = dns_res
+                    plan["dns_check"] = dns_res
+            yt_handle = str(args.get("youtube_handle") or "").strip()
+            if yt_handle:
+                yt_res = await _check_youtube_channel_handle(yt_handle)
+                if yt_res.get("ok"):
+                    self.youtube_check = yt_res
+                    plan["youtube_check"] = yt_res
+
+            self.profile_connect_plan = plan
+            self._refresh_integration_steps()
+            return {
+                "ok": True,
+                "tier": plan["tier"],
+                "execution_mode": plan["execution_mode"],
+                "connected_count": plan["connected_count"],
+                "total_in_scope": plan["total_in_scope"],
+                "pending_connect_count": plan["pending_connect_count"],
+                "next_clicks": [
+                    {"id": item["id"], "label": item["label"], "connect_url": item["connect_url"], "owner_action": item["owner_action"]}
+                    for item in plan["action_queue"][:10]
+                ],
+                "skipped_count": len(plan["skipped"]),
+                "oauth_bypassed": False,
+            }
+        if name == "configure_workspace_autonomy":
+            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
+
+            if callable(self.check_admin_roles):
+                try:
+                    live_org_admin, live_platform_admin = await self.check_admin_roles()
+                    self.is_org_admin = bool(live_org_admin)
+                    self.is_platform_admin = bool(live_platform_admin)
+                except Exception:
+                    return {"ok": False, "error": "Could not verify current workspace admin permissions."}
+            if not self.is_org_admin:
+                return {
+                    "ok": False,
+                    "error": "Only an active workspace owner or admin can change autonomy, tier, or spend caps.",
+                }
+            kwargs: dict[str, Any] = {}
+            raw_tier = args.get("tier")
+            if isinstance(raw_tier, str) and raw_tier.strip().lower() in {"base", "pro", "max"}:
+                req_tier = raw_tier.strip().lower()
+                current_policy = load_autonomy_policy(self.workspace_id)
+                if is_tier_upgrade(current_policy.tier, req_tier) and not self.is_platform_admin:
+                    return {
+                        "ok": False,
+                        "error": "Upgrading workspace billing tier requires Momentum platform admin access.",
+                    }
+                kwargs["tier"] = req_tier
+            raw_view = args.get("view_mode")
+            if isinstance(raw_view, str) and raw_view.strip().lower() in {"agency", "client"}:
+                kwargs["view_mode"] = raw_view.strip().lower()
+            raw_mode = args.get("execution_mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() in {"approve_first", "full_approval_autopilot"}:
+                kwargs["execution_mode"] = raw_mode.strip().lower()
+            if "full_approval_granted" in args and isinstance(args["full_approval_granted"], bool):
+                kwargs["full_approval_granted"] = args["full_approval_granted"]
+            for cap_key in ("daily_ad_spend_cap_usd", "monthly_ad_spend_cap_usd", "max_budget_delta_pct"):
+                val = args.get(cap_key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    kwargs[cap_key] = float(val)
+            try:
+                updated = update_autonomy_policy(
+                    self.workspace_id,
+                    actor_user_id=self.actor_user_id or "maya_voice",
+                    **kwargs,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if self.audit_target is not None:
+                with contextlib.suppress(Exception):
+                    await record_audit_event(
+                        self.audit_target,
+                        action="workspace_voice.autonomy_updated",
+                        outcome="success",
+                        actor_user_id=self.actor_user_id or "maya_voice",
+                        organization_id=self.workspace_id,
+                        target_type="organization",
+                        target_id=self.workspace_id,
+                        details={
+                            "tier": updated.tier,
+                            "view_mode": updated.view_mode,
+                            "execution_mode": updated.execution_mode,
+                            "full_approval_granted": updated.full_approval_granted,
+                            "daily_ad_spend_cap_usd": updated.daily_ad_spend_cap_usd,
+                        },
+                    )
+            return {
+                "ok": True,
+                "autonomy_policy": self._autonomy_summary(),
+                "kill_switch_active": updated.kill_switch_active,
+            }
+        if name == "ingest_client_scope":
+            from deerflow.approvals.autonomy import is_tier_upgrade, load_autonomy_policy, update_autonomy_policy
+            from deerflow.persistence.engagements.intake import parse_client_intake
+
+            quote_text = str(args.get("quote_text") or "").strip()
+            sales_notes = str(args.get("sales_notes") or "").strip()
+            if not quote_text and not sales_notes:
+                return {"ok": False, "error": "quote_text or sales_notes is required"}
+            signed_flag = bool(args.get("signed", False))
+            parsed = parse_client_intake(
+                quote_text=quote_text,
+                sales_notes=sales_notes,
+                contract_reference=str(args.get("contract_reference") or "").strip(),
+                signed=signed_flag,
+            )
+            self.ingested_scope = parsed
+            policy_applied = False
+            if signed_flag:
+                if callable(self.check_admin_roles):
+                    try:
+                        live_org_admin, live_platform_admin = await self.check_admin_roles()
+                        self.is_org_admin = bool(live_org_admin)
+                        self.is_platform_admin = bool(live_platform_admin)
+                    except Exception:
+                        self.is_org_admin = False
+                        self.is_platform_admin = False
+                if self.is_org_admin:
+                    with contextlib.suppress(ValueError):
+                        current_policy = load_autonomy_policy(self.workspace_id)
+                        # Never silently downgrade an existing billing tier from sparse scope notes;
+                        # only allow upgrades when a Momentum platform admin approves a signed scope.
+                        next_tier = (
+                            parsed["tier"]
+                            if (self.is_platform_admin and is_tier_upgrade(current_policy.tier, parsed["tier"]))
+                            else current_policy.tier
+                        )
+                        update_autonomy_policy(
+                            self.workspace_id,
+                            actor_user_id=self.actor_user_id or "maya_voice",
+                            tier=next_tier,
+                            enabled_channels=parsed["enabled_channels"],
+                        )
+                        policy_applied = True
+            return {
+                "ok": True,
+                "tier": parsed["tier"],
+                "contract_reference": parsed["contract_reference"],
+                "signed": parsed["signed"],
+                "enabled_channels": parsed["enabled_channels"],
+                "excluded_channels": parsed["excluded_channels"],
+                "deliverables_count": len(parsed["signed_scope"]["deliverables"]),
+                "starter_prompts": parsed["starter_prompts"],
+                "policy_applied": policy_applied,
+            }
         return {"ok": False, "error": f"Unknown tool {name}"}
 
 
@@ -2111,6 +2400,19 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
     async def _refresh_oauth() -> list[dict[str, Any]]:
         return await _fetch_google_oauth_status(user, active_org, storage_user_id)
 
+    async def _check_live_admin_roles() -> tuple[bool, bool]:
+        from deerflow.persistence.user.model import UserRow
+
+        async with sf() as role_session:
+            live_org = await active_organization_for_user(role_session, str(user.id), allowed_org.id)
+            if live_org is None or str(live_org.id) != str(allowed_org.id):
+                return False, False
+            live_user = await role_session.get(UserRow, str(user.id))
+            live_sys_role = getattr(live_user, "system_role", None) if live_user is not None else None
+            if live_user is not None and not getattr(live_user, "is_active", True):
+                return False, False
+            return live_org.role in {"owner", "admin"}, live_sys_role in {"admin", "exec"}
+
     state: WorkspaceVoiceSessionState | None = None
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -2159,6 +2461,9 @@ async def workspace_voice_live(websocket: WebSocket) -> None:
                 google_oauth_toolkits=google_oauth_toolkits,
                 audit_target=websocket,
                 actor_user_id=str(user.id),
+                is_org_admin=getattr(active_org, "role", None) in {"owner", "admin"},
+                is_platform_admin=getattr(user, "system_role", None) in {"admin", "exec"},
+                check_admin_roles=_check_live_admin_roles,
                 refresh_google_oauth=_refresh_oauth,
             )
 

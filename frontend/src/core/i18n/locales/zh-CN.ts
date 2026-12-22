@@ -1282,6 +1282,7 @@ export const zhCN: Translations = {
       security: "安全",
       appearance: "外观",
       channels: "渠道",
+      autonomy: "自动化与权限",
       memory: "记忆",
       subagents: "子智能体",
       notification: "通知",

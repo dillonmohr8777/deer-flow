@@ -108,7 +108,21 @@ class LoopFilingRequest(BaseModel):
     """A draft the Client Loop already made (Gmail/Slack/Buffer draft exists) and wants reviewed here."""
 
     client: str = Field(min_length=1, max_length=128)
-    action_type: Literal["slack_message", "email", "ad_change", "buffer_post", "other"]
+    action_type: Literal[
+        "slack_message",
+        "email",
+        "ad_change",
+        "meta_ad_change",
+        "buffer_post",
+        "gbp_post",
+        "gbp_review_reply",
+        "gbp_photo",
+        "gbp_qa_answer",
+        "gbp_hours_update",
+        "wordpress_draft",
+        "site_preview_deploy",
+        "other",
+    ]
     title: str = Field(max_length=255)
     target: str = Field(max_length=512)
     payload: dict[str, Any]
@@ -200,6 +214,25 @@ async def file_loop_action(body: LoopFilingRequest, request: Request) -> Approva
     except InvalidPayloadError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await _audit(request, "approvals.proposed", str(request.state.actor_user_id), row["id"], "success", {"action_type": body.action_type, "client": body.client})
+    from deerflow.approvals.autonomy import maybe_auto_execute_proposal
+
+    settled, auto_ran = await maybe_auto_execute_proposal(
+        repo,
+        row,
+        organization_id=resolve_organization_id(),
+        fact_check_gate=_gate,
+        executor=execute_approved,
+    )
+    if auto_ran:
+        await _audit(
+            request,
+            "approvals.autopilot_executed",
+            str(settled.get("decided_by") or "autopilot"),
+            row["id"],
+            "success" if settled.get("status") != "failed" else "failure",
+            {"action_type": body.action_type, "status": settled.get("status"), "error": settled.get("error")},
+        )
+        row = settled
     return await _out(row, request)
 
 

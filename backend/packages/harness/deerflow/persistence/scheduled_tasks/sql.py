@@ -258,6 +258,59 @@ class ScheduledTaskRepository:
             await session.commit()
             return "paused"
 
+    async def pause_all_for_organization(
+        self,
+        organization_id: str,
+        *,
+        error: str,
+        now: datetime,
+    ) -> int:
+        """Pause every enabled scheduled task in *organization_id* and cancel queued runs."""
+        org_id = (organization_id or "").strip()
+        if not org_id:
+            return 0
+        async with self._sf() as session:
+            tasks = (
+                (
+                    await session.execute(
+                        select(ScheduledTaskRow).where(
+                            ScheduledTaskRow.organization_id == org_id,
+                            ScheduledTaskRow.status == "enabled",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not tasks:
+                return 0
+            task_ids = [t.id for t in tasks]
+            queued_runs = (
+                (
+                    await session.execute(
+                        select(ScheduledTaskRunRow).where(
+                            ScheduledTaskRunRow.task_id.in_(task_ids),
+                            ScheduledTaskRunRow.status == "queued",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for run in queued_runs:
+                run.status = "interrupted"
+                run.error = error
+                run.finished_at = now
+                run.lease_owner = None
+                run.lease_expires_at = None
+            for task in tasks:
+                task.status = "paused"
+                task.lease_owner = None
+                task.lease_expires_at = None
+                task.updated_at = now
+            await session.commit()
+            return len(tasks)
+
     async def delete_with_queue_cancellation(
         self,
         task_id: str,
