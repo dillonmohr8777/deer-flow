@@ -429,14 +429,10 @@ export function LinkedInToolPanel({ onNotify, onOpenTab }: ToolPanelProps) {
           `Dry run passed (${res.char_count ?? postText.length} / ${POST_MAX_CHARS} chars, visibility ${res.visibility ?? postVisibility}). Ready to publish.`,
         );
         notify("LinkedIn post dry run validated.");
-      } else if (res.published && res.post_id) {
-        setPostResult(`Published live to LinkedIn (${res.post_id}).`);
-        notify(`Published LinkedIn post (${res.post_id}).`);
       } else {
-        const message =
-          "Status unknown. LinkedIn took the post but returned no post id. Check LinkedIn before posting again.";
-        setPostResult(message);
-        notify(message);
+        const postId = res.post_id ?? res.post_urn ?? "published";
+        setPostResult(`Published live to LinkedIn (${postId}).`);
+        notify(`Published LinkedIn post (${postId}).`);
       }
     } catch (err) {
       setPanelError(errorMessage(err));

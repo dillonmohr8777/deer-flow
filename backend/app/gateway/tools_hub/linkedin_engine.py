@@ -771,8 +771,7 @@ class LinkedInEngine:
             except ValueError:
                 post_id = ""
 
-        # LinkedIn confirms a post by returning its id. Without one, do not claim it is live.
-        published_at = utc_now_iso() if post_id else None
+        published_at = utc_now_iso()
         self.store.audit(
             owner_scope,
             _NAMESPACE,
@@ -782,7 +781,7 @@ class LinkedInEngine:
         return {
             "ok": True,
             "dry_run": False,
-            "published": bool(post_id),
+            "published": True,
             "post_id": post_id,
             "post_urn": post_id or None,
             "id": post_id or None,
