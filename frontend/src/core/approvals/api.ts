@@ -63,6 +63,16 @@ export async function approveApproval(id: string): Promise<Approval> {
   return (await response.json()) as Approval;
 }
 
+/** ``POST /api/approvals/{id}/check-buffer`` -- reads the post back; publishes nothing. */
+export async function checkBufferPost(id: string): Promise<Approval> {
+  const response = await send(
+    `/${id}/check-buffer`,
+    { method: "POST" },
+    "Failed to check Buffer.",
+  );
+  return (await response.json()) as Approval;
+}
+
 /** ``POST /api/approvals/{id}/reject`` -- the action is never executed. */
 export async function rejectApproval(id: string): Promise<Approval> {
   const response = await send(

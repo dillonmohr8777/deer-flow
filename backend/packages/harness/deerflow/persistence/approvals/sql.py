@@ -369,6 +369,26 @@ class PendingActionRepository:
                 return None
         return await self.get(action_id, user_id=uid)
 
+    async def record_buffer_read_back(self, action_id: str, *, status: str, result: dict, error: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Update a settled Buffer row with what Buffer reports now. Never reopens a row or makes it publishable."""
+        if status not in {"executed", "failed"}:
+            raise ValueError("A Buffer read-back can only settle a row as executed or failed")
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.record_buffer_read_back")
+        stmt = self._scope(
+            update(PendingActionRow).where(
+                PendingActionRow.id == action_id,
+                PendingActionRow.action_type == "buffer_post",
+                PendingActionRow.status.in_(("executed", "failed")),
+            ),
+            uid,
+        ).values(status=status, execution_result=result, error=error, updated_at=datetime.now(UTC))
+        async with self._sf() as session:
+            changed = await session.execute(stmt)
+            await session.commit()
+            if changed.rowcount != 1:
+                return None
+        return await self.get(action_id, user_id=uid)
+
     async def claim_gbp_execution(self, action_id: str, *, action_type: str, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
         """Durably fence one Google Business Profile write attempt before transport; a crash leaves outcome_unknown."""
         if action_type not in {"gbp_post", "gbp_review_reply"}:

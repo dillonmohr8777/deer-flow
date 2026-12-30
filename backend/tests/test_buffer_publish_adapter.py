@@ -16,6 +16,9 @@ from org_isolation_fixtures import org_world  # noqa: F401
 from app.channels import slack_approvals as sa
 from app.gateway import approval_adapters
 from app.gateway.buffer_publish_adapter import BufferPublishAdapter
+
+# Import before any fixture patches app.gateway.deps, or this module binds the patched auth helper when run alone.
+from app.gateway.routers import approvals
 from deerflow.approvals import InvalidPayloadError, validate_payload
 from deerflow.integrations.buffer import (
     ACTION_TYPE,
@@ -1498,7 +1501,6 @@ async def test_web_approvals_router_enforces_org_admin_and_executes_buffer_post_
 
     from app.gateway.auth_middleware import AuthMiddleware
     from app.gateway.internal_auth import create_internal_auth_headers
-    from app.gateway.routers import approvals
     from deerflow.persistence import engine as db_engine
     from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.persistence.audit_events import AuditEventRepository
@@ -1700,3 +1702,110 @@ def test_link_attachment_thumbnail_and_annotation_urls_reject_embedded_credentia
                 "assets": [{"type": "image", "url": "https://cdn.example.com/a.jpg", "metadata": {"animatedThumbnail": cred_url}}],
             },
         )
+
+
+@parametrize(
+    ("service", "expected"),
+    [
+        ("facebook", {"facebook": {"type": "post"}}),
+        ("googlebusiness", {"google": {"type": "whats_new"}}),
+        ("instagram", {"instagram": {"type": "post", "shouldShareToFeed": True}}),
+        ("linkedin", None),
+        ("twitter", None),
+    ],
+)
+@parametrize("metadata", [None, {}])
+def test_plain_post_carries_the_post_type_each_network_requires(service: str, expected: dict | None, metadata: dict | None):
+    payload = {"service": service, "text": "Plain post", "assets": [{"type": "image", "url": "https://cdn.example.com/a.png"}]}
+    if metadata is not None:
+        payload["metadata"] = metadata
+    first = build_post_request("ch_1", payload).to_graphql_input()
+    assert first.get("metadata") == expected
+    # The defaults are shared constants: changing one post must never change the next one.
+    for section in (first.get("metadata") or {}).values():
+        section["type"] = "changed"
+    assert build_post_request("ch_1", payload).to_graphql_input().get("metadata") == expected
+
+
+def test_facebook_annotations_only_still_carries_a_post_type():
+    request = build_post_request("ch_1", {"service": "facebook", "text": "Hi", "metadata": {"facebook": {"annotations": None}}})
+    assert request.metadata == {"facebook": {"type": "post"}}
+
+
+@async_test
+async def test_check_buffer_reads_back_late_failure_and_never_publishes(monkeypatch, org_world):  # noqa: F811
+    """A queued post is not a published one: a later network failure must become a visible failure."""
+    from fastapi import FastAPI
+    from org_isolation_fixtures import ORG_S, USER_A, USER_B, USER_C, acting_as, auth_headers
+
+    from app.gateway.auth_middleware import AuthMiddleware
+    from deerflow.persistence import engine as db_engine
+    from deerflow.persistence.approvals import PendingActionRepository
+    from deerflow.persistence.audit_events import AuditEventRepository
+
+    live: dict[str, Any] = {"status": "scheduled", "http": 200, "channel": "ch_1"}
+
+    def _handler(_request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+        query = body["query"]
+        if "GetOrganizations" in query:
+            return httpx.Response(200, json={"data": {"account": {"id": "a", "organizations": [{"id": "org_1", "name": "Org"}]}}})
+        if "GetChannels" in query:
+            return httpx.Response(200, json={"data": {"channels": [{"id": "ch_1", "name": "li", "service": "linkedin"}]}})
+        if "GetPost" in query:
+            error = {"message": f"Page access was removed, token={KEY}"} if live["status"] == "error" else None
+            sent = "2026-12-31T15:00:00Z" if live["status"] == "sent" else None
+            post = {"id": body["variables"]["input"]["id"], "status": live["status"], "channelId": live["channel"], "dueAt": None, "sentAt": sent, "externalLink": "https://social.example.com/p/1?sig=abc" if sent else None, "error": error}
+            return httpx.Response(live["http"], json={"data": {"post": post}})
+        return httpx.Response(200, json={"data": {"createPost": {"__typename": "PostActionSuccess", "post": {"id": "post_1", "status": "scheduled"}}}})
+
+    transport, captured = _mock_transport(_handler)
+    env = {"BUFFER_API_KEY": KEY, "BUFFER_WORKSPACE_CHANNELS": json.dumps({ORG_S: ["ch_1"]})}
+    adapter = BufferPublishAdapter(client_factory=lambda: BufferGraphQLClient(api_key=KEY, transport=transport), env_getter=lambda: env)
+    monkeypatch.setitem(approval_adapters.ADAPTERS, ACTION_TYPE, adapter)
+    monkeypatch.setattr(approvals, "BUFFER_ADAPTER", adapter)
+    monkeypatch.setattr(db_engine, "get_session_factory", lambda: org_world)
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    repo = PendingActionRepository(org_world)
+    app.state.pending_action_repo, app.state.audit_repo = repo, AuditEventRepository(org_world)
+    app.include_router(approvals.router)
+    row = await repo.create(action_type=ACTION_TYPE, target="ch_1", payload={"service": "linkedin", "text": "Hello"}, title="Post", user_id="storage-s", organization_id=ORG_S)
+
+    def writes() -> int:
+        return sum("mutation" in call["body"]["query"] for call in captured)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+
+        async def check(actor: str = USER_C, org: str | None = ORG_S) -> httpx.Response:
+            return await client.post(f"/api/approvals/{row['id']}/check-buffer", headers=auth_headers(actor, org))
+
+        assert (await check()).status_code == 409  # still pending: nothing to check, and checking must not publish
+        assert captured == []
+        approved = (await client.post(f"/api/approvals/{row['id']}/approve", headers=auth_headers(USER_C, ORG_S))).json()
+        assert (approved["status"], approved["execution_result"]["state"], writes()) == ("executed", "scheduled", 1)
+
+        assert (await check(USER_B, None)).status_code == 404
+        still = (await check()).json()
+        assert (still["status"], still["execution_result"]["state"], still["error"]) == ("executed", "scheduled", None)
+
+        live["status"] = "error"
+        failed = (await check()).json()
+        assert (failed["status"], failed["execution_result"]["state"]) == ("failed", "publish_error")
+        assert "Page access was removed" in failed["error"] and KEY not in json.dumps(failed)
+        assert (await client.post(f"/api/approvals/{row['id']}/approve", headers=auth_headers(USER_C, ORG_S))).status_code == 409
+
+        live["http"] = 503
+        assert (await check()).status_code == 502
+        with acting_as(USER_A, ORG_S):
+            assert (await repo.get(row["id"]))["status"] == "failed"  # an unreachable Buffer changes nothing
+
+        live.update(http=200, channel="ch_other")
+        assert (await check()).status_code == 409
+        live.update(channel="ch_1", status="sent")
+        sent = (await check()).json()
+        assert (sent["status"], sent["execution_result"]["state"], sent["error"]) == ("executed", "published", None)
+        assert sent["execution_result"]["sent_at"] == "2026-12-31T15:00:00Z" and "sig=abc" not in sent["execution_result"]["external_link"]
+
+        env["BUFFER_WORKSPACE_CHANNELS"] = json.dumps({"another": ["ch_1"]})
+        assert (await check()).status_code == 409  # the workspace lost the channel: no read either
+    assert writes() == 1

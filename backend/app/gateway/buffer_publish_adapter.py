@@ -41,6 +41,7 @@ from deerflow.integrations.buffer import (
     parse_allowed_channel_ids,
     parse_workspace_channel_map,
     parse_workspace_org_map,
+    receipt_state_for,
     sanitize_receipt_value,
     scrub_secret,
 )
@@ -379,6 +380,36 @@ class BufferPublishAdapter:
             result.http_status,
             result.elapsed_ms,
         )
+        return AdapterOutcome("executed", receipt)
+
+    async def read_back(self, action: dict[str, Any]) -> AdapterOutcome:
+        """Ask Buffer what became of an accepted post. Reads only; raises ``BufferError`` if Buffer cannot answer.
+
+        Buffer accepts a post before the network does, so a queued post can still fail later. That must
+        turn the row into ``failed`` instead of leaving it looking like a success.
+        """
+        env = self._env()
+        buffer_key = (env.get(BUFFER_API_KEY_ENV) or "").strip()
+        receipt = dict(action.get("execution_result") or {})
+        workspace_id, channel_id = str(action.get("organization_id") or "").strip(), str(receipt.get("channel_id") or "")
+        if channel_id not in ((parse_workspace_channel_map(env) or {}).get(workspace_id) or ()):
+            raise InvalidPayloadError("This Buffer channel is not bound to the workspace")
+        post = await self._client(env).get_post(str(receipt["post_id"]))
+        if str(post.get("channelId") or "") != channel_id:
+            raise InvalidPayloadError("Buffer returned a post from a different channel")
+        status = str(post["status"]).strip().lower()
+        link = post.get("externalLink")
+        receipt.update(
+            state=receipt_state_for(status),
+            post_status=status,
+            due_at=post.get("dueAt") or receipt.get("due_at"),
+            sent_at=post.get("sentAt"),
+            external_link=sanitize_receipt_value(str(link), secret=buffer_key) if link else None,
+            checked_at=datetime.now(UTC).isoformat(),
+        )
+        if status == "error":
+            reason = (post.get("error") or {}).get("message") or "no reason given"
+            return AdapterOutcome("failed", receipt, error=scrub_secret(f"Buffer could not publish this post: {reason}", buffer_key))
         return AdapterOutcome("executed", receipt)
 
 

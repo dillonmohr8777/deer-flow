@@ -74,6 +74,25 @@ export function isDryRunReceipt(approval: Approval): boolean {
   );
 }
 
+/** Buffer accepts a post before the network does, so only ``published`` may say Published. */
+const BUFFER_STATE_LABEL: Record<string, string> = {
+  published: "Published",
+  sending: "Sending from Buffer",
+  scheduled: "Queued in Buffer",
+  draft_saved: "Draft in Buffer",
+  needs_approval: "Waiting in Buffer",
+};
+
+/** A settled Buffer post whose real outcome can still be read back from Buffer. */
+export function canCheckBuffer(approval: Approval): boolean {
+  return (
+    approval.action_type === "buffer_post" &&
+    (approval.status === "executed" || approval.status === "failed") &&
+    typeof approval.execution_result?.post_id === "string" &&
+    approval.execution_result.state !== "published"
+  );
+}
+
 /** Human-readable status badge label accounting for publishing provider receipts. */
 export function approvalStatusLabel(approval: Approval): string {
   if (isReadyToSend(approval)) {
@@ -117,8 +136,17 @@ export function approvalStatusLabel(approval: Approval): string {
     return "Published in portal";
   }
   if (
-    (approval.action_type === "buffer_post" ||
-      approval.action_type === "gbp_review_reply" ||
+    approval.action_type === "buffer_post" &&
+    approval.status === "executed"
+  ) {
+    const state = approval.execution_result?.state;
+    return (
+      (typeof state === "string" ? BUFFER_STATE_LABEL[state] : undefined) ??
+      "Accepted by Buffer"
+    );
+  }
+  if (
+    (approval.action_type === "gbp_review_reply" ||
       approval.action_type === "gbp_photo" ||
       approval.action_type === "gbp_qa_answer" ||
       approval.action_type === "gbp_hours_update" ||
@@ -281,7 +309,11 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
       return [
         { key: "operation", label: "Operation", multiline: false },
         { key: "campaign_name", label: "Campaign name", multiline: false },
-        { key: "audience_name", label: "Audience / retargeting", multiline: false },
+        {
+          key: "audience_name",
+          label: "Audience / retargeting",
+          multiline: false,
+        },
       ];
     default:
       return null;
@@ -318,7 +350,12 @@ export function hasUnmappedPublishablePayloadKeys(
     if (!allowed.has(key)) {
       return true;
     }
-    if (key !== "loop" && value !== null && value !== undefined && typeof value !== "string") {
+    if (
+      key !== "loop" &&
+      value !== null &&
+      value !== undefined &&
+      typeof value !== "string"
+    ) {
       return true;
     }
   }

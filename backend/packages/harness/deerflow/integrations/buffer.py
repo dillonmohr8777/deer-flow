@@ -136,6 +136,23 @@ mutation CreatePost($input: CreatePostInput!) {
 """.strip()
 
 
+GET_POST_QUERY = """
+query GetPost($input: PostInput!) {
+  post(input: $input) {
+    id
+    status
+    channelId
+    dueAt
+    sentAt
+    externalLink
+    error {
+      message
+    }
+  }
+}
+""".strip()
+
+
 class BufferError(RuntimeError):
     """Base error for Buffer API operations."""
 
@@ -616,17 +633,19 @@ def _normalize_annotations(raw: Any, *, url_key: str, field_prefix: str) -> list
     return cleaned
 
 
+# Buffer refuses a post on these networks without a post type, so a plain text post still carries one.
+_REQUIRED_METADATA_DEFAULTS: dict[str, dict[str, Any]] = {
+    "googlebusiness": {"google": {"type": "whats_new"}},
+    "facebook": {"facebook": {"type": "post"}},
+    "instagram": {"instagram": {"type": "post", "shouldShareToFeed": True}},
+}
+
+
 def _normalize_service_metadata(service: str, raw_meta: Any, *, has_assets: bool) -> dict[str, Any]:
-    if raw_meta is None:
-        if service == "instagram":
-            return {"instagram": {"type": "post", "shouldShareToFeed": True}}
-        return {}
-    if not isinstance(raw_meta, dict):
+    if raw_meta is not None and not isinstance(raw_meta, dict):
         raise InvalidPayloadError("payload.metadata must be an object")
     if not raw_meta:
-        if service == "instagram":
-            return {"instagram": {"type": "post", "shouldShareToFeed": True}}
-        return {}
+        return {key: dict(value) for key, value in _REQUIRED_METADATA_DEFAULTS.get(service, {}).items()}
     meta_key = SUPPORTED_SERVICES[service]
     # Accept either {"google": {...}} / {"linkedin": {...}} or flat platform fields — never mixed.
     service_keys = set(SUPPORTED_SERVICES.values())
@@ -790,8 +809,7 @@ def _normalize_service_metadata(service: str, raw_meta: Any, *, has_assets: bool
             cleaned["linkAttachment"] = _normalize_link_attachment(link_attachment, "metadata.facebook.linkAttachment")
         if "annotations" in section and section["annotations"] is not None:
             cleaned["annotations"] = _normalize_annotations(section["annotations"], url_key="url", field_prefix="metadata.facebook.annotations")
-        if cleaned and "type" not in cleaned:
-            cleaned["type"] = "post"
+        cleaned.setdefault("type", "post")
 
     elif service == "instagram":
         if section.get("type") is not None and section.get("post_type") is not None:
@@ -1044,6 +1062,24 @@ def validate_buffer_post_payload(target: str, payload: dict[str, Any]) -> None:
 register_action_type(ACTION_TYPE, validate_buffer_post_payload)
 
 
+_RECEIPT_STATES: dict[str, str] = {
+    "error": "publish_error",
+    "sent": "published",
+    "published": "published",
+    "draft": "draft_saved",
+    "scheduled": "scheduled",
+    "buffer": "scheduled",
+    "queued": "scheduled",
+    "needs_approval": "needs_approval",
+    "sending": "sending",
+}
+
+
+def receipt_state_for(post_status: str) -> str:
+    """MomoBot's receipt state for a Buffer post status. Only ``published`` means the post is public."""
+    return _RECEIPT_STATES.get(post_status.strip().lower(), "created_in_buffer")
+
+
 class BufferGraphQLClient:
     """Async client for Buffer's official GraphQL API (``https://api.buffer.com``)."""
 
@@ -1213,6 +1249,14 @@ class BufferGraphQLClient:
                 )
         return channels
 
+    async def get_post(self, post_id: str) -> dict[str, Any]:
+        """Read one post back from Buffer: what happened to it after it was accepted. Never writes."""
+        data, _, _ = await self._post_graphql(GET_POST_QUERY, {"input": {"id": post_id}})
+        post = data.get("post")
+        if not isinstance(post, dict) or str(post.get("id") or "") != post_id or not str(post.get("status") or "").strip():
+            raise BufferAPIError("Buffer post response did not match the requested post")
+        return post
+
     async def create_post(
         self,
         request: BufferPostRequest,
@@ -1282,24 +1326,7 @@ class BufferGraphQLClient:
                 )
             raw_post_status = str(post.get("status") or "").strip().lower()
             resolved_post_status = raw_post_status or ("draft" if request.save_to_draft else "scheduled")
-            if raw_post_status == "error":
-                receipt_state = "publish_error"
-            elif raw_post_status in {"sent", "published"}:
-                receipt_state = "published"
-            elif raw_post_status == "draft":
-                receipt_state = "draft_saved"
-            elif raw_post_status in {"scheduled", "buffer", "queued"}:
-                receipt_state = "scheduled"
-            elif raw_post_status == "needs_approval":
-                receipt_state = "needs_approval"
-            elif raw_post_status == "sending":
-                receipt_state = "sending"
-            elif raw_post_status:
-                receipt_state = "created_in_buffer"
-            elif request.save_to_draft:
-                receipt_state = "draft_saved"
-            else:
-                receipt_state = "created_in_buffer"
+            receipt_state = receipt_state_for(raw_post_status) if raw_post_status or not request.save_to_draft else "draft_saved"
             return BufferPostResult(
                 provider="buffer",
                 channel_id=request.channel_id,

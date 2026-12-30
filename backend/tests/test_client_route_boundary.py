@@ -183,6 +183,7 @@ INTERNAL_CALLS = [
     ("GET", "/api/approvals"),
     ("POST", "/api/approvals/propose"),
     ("POST", "/api/approvals/x/approve"),
+    ("POST", "/api/approvals/x/check-buffer"),
     ("GET", "/api/fleet/templates"),
     ("POST", "/api/fleet/work/claim"),
     ("GET", "/api/projects"),

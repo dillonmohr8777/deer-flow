@@ -5,6 +5,7 @@ import { ApprovalsBody } from "@/components/workspace/approvals/approvals";
 import {
   TYPE_LABEL,
   approvalStatusLabel,
+  canCheckBuffer,
   fieldsFor,
   isDryRunReceipt,
   isReadyToSend,
@@ -19,6 +20,7 @@ const mocks = rs.hoisted(() => ({
   edit: rs.fn(),
   approve: rs.fn(),
   reject: rs.fn(),
+  check: rs.fn(),
 }));
 
 const idle = { isPending: false, isError: false, error: null };
@@ -37,6 +39,7 @@ rs.mock("@/core/approvals", () => ({
   useEditApproval: () => ({ ...idle, mutate: mocks.edit }),
   useApproveApproval: () => ({ ...idle, mutate: mocks.approve }),
   useRejectApproval: () => ({ ...idle, mutate: mocks.reject }),
+  useCheckBufferPost: () => ({ ...idle, mutate: mocks.check }),
 }));
 
 function approval(patch: Partial<Approval> = {}): Approval {
@@ -252,6 +255,59 @@ describe("ApprovalsBody", () => {
   });
 });
 
+describe("Buffer posts after approval", () => {
+  const buffer = (patch: Partial<Approval>) =>
+    approval({
+      action_type: "buffer_post",
+      target: "ch_1",
+      payload: { service: "linkedin", text: "hello" },
+      decided_at: "2026-12-30T11:00:00Z",
+      ...patch,
+    });
+  afterEach(cleanup);
+
+  it.each([
+    ["scheduled", "Queued in Buffer"],
+    ["draft_saved", "Draft in Buffer"],
+    ["sending", "Sending from Buffer"],
+    ["needs_approval", "Waiting in Buffer"],
+    ["created_in_buffer", "Accepted by Buffer"],
+    ["published", "Published"],
+  ])("labels a post Buffer reports as %s: %s", (state, label) => {
+    expect(
+      approvalStatusLabel(
+        buffer({
+          status: "executed",
+          execution_result: { state, post_id: "p1" },
+        }),
+      ),
+    ).toBe(label);
+  });
+
+  it("offers a read-back until Buffer says it was published", () => {
+    mocks.check.mockClear();
+    mocks.rows = [
+      buffer({
+        status: "executed",
+        execution_result: { state: "scheduled", post_id: "p1" },
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("Tell the team"));
+    fireEvent.click(screen.getByRole("button", { name: "Check Buffer" }));
+    expect(mocks.check).toHaveBeenCalledWith({ id: "a1" });
+    expect(
+      canCheckBuffer(
+        buffer({
+          status: "executed",
+          execution_result: { state: "published", post_id: "p1" },
+        }),
+      ),
+    ).toBe(false);
+    expect(canCheckBuffer(buffer({ status: "pending" }))).toBe(false);
+  });
+});
+
 describe("approvals-data", () => {
   it("maps tone and detects stubbed sends", () => {
     expect(statusTone("pending")).toBe("attention");
@@ -359,7 +415,9 @@ describe("approvals-data", () => {
         .disabled,
     ).toBe(true);
 
-    fireEvent.change(summaryInput, { target: { value: "Edited canonical copy" } });
+    fireEvent.change(summaryInput, {
+      target: { value: "Edited canonical copy" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Save edits" }));
     expect(mocks.edit).toHaveBeenCalledWith({
       id: "gbp-alias-1",
@@ -389,7 +447,8 @@ describe("approvals-data", () => {
     ];
     render(<ApprovalsBody />);
     fireEvent.click(screen.getByText("LinkedIn post with image asset"));
-    const jsonBox = screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
+    const jsonBox =
+      screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
     expect(jsonBox.value).toContain("https://example.com/photo.jpg");
     expect(jsonBox.value).toContain('"assets"');
 

@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field
 
-from app.gateway.approval_adapters import execute_approved
+from app.gateway.approval_adapters import BUFFER_ADAPTER, BUFFER_POST_ACTION_TYPE, execute_approved
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_current_user_from_request, get_pending_action_repo, record_audit_event
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
@@ -26,6 +26,7 @@ from app.gateway.routers.clients import _is_active_org_admin
 from deerflow.approvals import InvalidPayloadError
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.factcheck import Evidence, check_for_filing, draft_text, verify_draft
+from deerflow.integrations.buffer import BufferError
 from deerflow.persistence.approvals.corrections import ClientCorrectionRepository
 from deerflow.persistence.organizations.delegation import OrganizationDelegationRepository
 from deerflow.persistence.organizations.model import OrganizationRow
@@ -343,6 +344,31 @@ async def approve_action(action_id: str, request: Request) -> ApprovalResponse:
     settled = await repo.record_outcome(action_id, status=outcome.status, result=outcome.detail, error=outcome.error)
     await _audit(request, "approvals.executed", reviewer, action_id, "success" if outcome.status != "failed" else "failure", {"status": outcome.status, "error": outcome.error})
     return await _out(settled or approved, request)
+
+
+@router.post("/{action_id}/check-buffer", response_model=ApprovalResponse)
+@require_permission("approvals", "write")
+async def check_buffer_post(action_id: str, request: Request) -> ApprovalResponse:
+    """Read a Buffer post back and record what Buffer says now. Publishes nothing."""
+    reviewer = await _require_reviewer(request)
+    repo = get_pending_action_repo(request)
+    row = await repo.get(action_id)
+    if row is None:
+        raise _not_found()
+    if row["action_type"] != BUFFER_POST_ACTION_TYPE or row["status"] not in {"executed", "failed"} or not (row.get("execution_result") or {}).get("post_id"):
+        raise HTTPException(status_code=409, detail="There is no Buffer post to check for this action")
+    try:
+        outcome = await BUFFER_ADAPTER.read_back(row)
+    except InvalidPayloadError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BufferError as exc:
+        logger.warning("Buffer read-back failed for %s: %s", action_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Buffer did not answer, so the last known status is unchanged. Try again.") from exc
+    settled = await repo.record_buffer_read_back(action_id, status=outcome.status, result=outcome.detail, error=outcome.error)
+    if settled is None:
+        raise HTTPException(status_code=409, detail="This action changed while Buffer was being checked")
+    await _audit(request, "approvals.buffer_checked", reviewer, action_id, "success" if outcome.status != "failed" else "failure", {"status": outcome.status, "state": outcome.detail.get("state")})
+    return await _out(settled, request)
 
 
 @router.post("/{action_id}/reject", response_model=ApprovalResponse)

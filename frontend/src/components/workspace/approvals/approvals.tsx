@@ -22,6 +22,7 @@ import {
 import {
   useApproveApproval,
   useApprovals,
+  useCheckBufferPost,
   useEditApproval,
   useRejectApproval,
   type Approval,
@@ -35,6 +36,7 @@ import {
   STATUS_FILTERS,
   TYPE_LABEL,
   approvalStatusLabel,
+  canCheckBuffer,
   fieldsFor,
   hasUnmappedPublishablePayloadKeys,
   statusTone,
@@ -251,6 +253,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
   const editMutation = useEditApproval();
   const approveMutation = useApproveApproval();
   const rejectMutation = useRejectApproval();
+  const checkMutation = useCheckBufferPost();
 
   const [rawJsonMode, setRawJsonMode] = useState(requiresFullJson);
   const [formBasePayload, setFormBasePayload] = useState<
@@ -263,10 +266,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         const presentKey = [f.key, ...(f.aliases ?? [])].find(
           (k) => k in approval.payload,
         );
-        return [
-          f.key,
-          presentKey ? asText(approval.payload[presentKey]) : "",
-        ];
+        return [f.key, presentKey ? asText(approval.payload[presentKey]) : ""];
       }),
     ),
   );
@@ -331,7 +331,10 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
     approveMutation.isPending ||
     rejectMutation.isPending;
   const error =
-    editMutation.error ?? approveMutation.error ?? rejectMutation.error;
+    editMutation.error ??
+    approveMutation.error ??
+    rejectMutation.error ??
+    checkMutation.error;
   // Older servers omit capabilities; keep their previous all-allowed behavior.
   const can = approval.capabilities ?? {
     approve: true,
@@ -576,6 +579,18 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
           {approvalStatusLabel(approval)}{" "}
           {new Date(approval.decided_at).toLocaleString()}
         </p>
+      ) : null}
+
+      {canCheckBuffer(approval) ? (
+        <div className={styles.actions}>
+          <Button
+            variant="outline"
+            disabled={checkMutation.isPending}
+            onClick={() => checkMutation.mutate({ id: approval.id })}
+          >
+            {checkMutation.isPending ? "Checking..." : "Check Buffer"}
+          </Button>
+        </div>
       ) : null}
     </div>
   );
