@@ -241,6 +241,12 @@ async def test_linkedin_oauth_pkce_verify_publish_and_disconnect(tmp_path: Path)
         assert pub["published"] is True
         assert pub["post_urn"] == "urn:li:share:778899001122"
 
+        # A 2xx without a post id is not a confirmed post, so nothing may call it published.
+        no_id = httpx.MockTransport(lambda _request: httpx.Response(201, json={}))
+        async with httpx.AsyncClient(transport=no_id) as quiet:
+            unconfirmed = await LinkedInEngine(store, http_client=quiet).publish_post(owner, "Shipping practical AI systems.", visibility="PUBLIC", dry_run=False)
+        assert (unconfirmed["published"], unconfirmed["published_at"], unconfirmed["post_urn"]) == (False, None, None)
+
         # Post > 3000 chars rejected
         with pytest.raises(ToolsError) as over_err:
             await engine.publish_post(owner, "x" * 3001, visibility="PUBLIC", dry_run=False)
