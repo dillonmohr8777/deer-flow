@@ -337,7 +337,7 @@ Client inbox/work-plan rules: [CLIENT_PORTAL.md](../backend/docs/CLIENT_PORTAL.m
 
 ## Approvals inbox (`/workspace/approvals`)
 
-List/detail page over `GET/PATCH/POST /api/approvals` (`src/core/approvals/`, `src/components/workspace/approvals/`). It reuses the Board's two-pane layout module. Edits save through `PATCH` and Approve is disabled while the form is dirty, and sends the `version` the form was filled from, so what is approved is always what was on screen. When someone else changes the action, the form shows the new content and Approve stays off until the reviewer confirms they read it. Slack and email get typed fields; ad changes and other types edit as JSON. Keys the form does not show are preserved on save.
+List/detail page over `GET/PATCH/POST /api/approvals` (`src/core/approvals/`, `src/components/workspace/approvals/`). It reuses the Board's two-pane layout module. Edits save through `PATCH` and Approve is disabled while the form is dirty, and sends the `version` the form was filled from, so what is approved is always what was on screen. When someone else changes the action, the form shows the new content and Approve stays off until the reviewer confirms they read it. Slack and email get typed fields; ad changes and other types edit as JSON. Keys the form does not show are preserved on save. A Buffer post is labelled from the server's `delivery`, never from `execution_result`.
 
 Channel connection setup belongs to the caller's private workspace. Use `core/workspaces/hooks.ts` for the sidebar setup handoff and workspace selector; never submit channel setup against a shared workspace. A successful switch hard-navigates to discard old workspace caches.
 

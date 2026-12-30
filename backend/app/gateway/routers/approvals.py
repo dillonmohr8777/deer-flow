@@ -26,7 +26,7 @@ from app.gateway.routers.clients import _is_active_org_admin
 from deerflow.approvals import InvalidPayloadError, content_version
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.factcheck import Evidence, check_for_filing, draft_text, verify_draft
-from deerflow.integrations.buffer import BufferError
+from deerflow.integrations.buffer import BufferError, buffer_delivery
 from deerflow.persistence.approvals.corrections import ClientCorrectionRepository
 from deerflow.persistence.organizations.delegation import OrganizationDelegationRepository
 from deerflow.persistence.organizations.model import OrganizationRow
@@ -81,6 +81,8 @@ class ApprovalResponse(BaseModel):
     decided_at: str | None = None
     executed_at: str | None = None
     execution_result: dict[str, Any] | None = None
+    # What that receipt proves about a Buffer post. Show this one, not ``execution_result.state``.
+    delivery: str | None = None
     fact_check: dict[str, Any] | None = None
     error: str | None = None
     created_at: str
@@ -151,6 +153,7 @@ def _not_found() -> HTTPException:
 async def _out(row: dict, request: Request) -> ApprovalResponse:
     out = {k: row.get(k) for k in ApprovalResponse.model_fields}
     out["version"] = content_version(row)
+    out["delivery"] = buffer_delivery(row)
     if out["fact_check"]:  # stored run evidence is for re-checks only, not for the page
         out["fact_check"] = {k: v for k, v in out["fact_check"].items() if k != "evidence"}
     repo = get_pending_action_repo(request)

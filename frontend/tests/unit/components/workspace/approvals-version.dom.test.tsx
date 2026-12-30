@@ -42,7 +42,7 @@ async function server(url: string, init: RequestInit = {}) {
     if (body.version !== row.version)
       return json({ detail: "Nothing was approved." }, 409);
     sent.push(row.payload.text);
-    save({ status: "executed", execution_result: { state: "scheduled" } });
+    save({ status: "executed", delivery: "scheduled" });
     return json(row);
   }
   if (url.endsWith("/check-buffer")) return checkAnswer();
@@ -184,9 +184,10 @@ describe("approving what is on the screen", () => {
     save({
       status: "executed",
       execution_result: { state: "scheduled", post_id: "p1" },
+      delivery: "scheduled",
     });
     checkAnswer = () => {
-      save({ execution_result: { state: "unknown", post_id: "p1" } });
+      save({ delivery: "unknown" });
       return json({ detail: "Buffer stopped answering." }, 502);
     };
     await open("Handled");

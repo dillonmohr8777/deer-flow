@@ -765,6 +765,7 @@ def test_autonomy_and_publishing_http_routers_enforce_roles_and_workspace_isolat
                     "created_at": "2026-12-22T12:01:00Z",
                     "payload": {},
                 },
+                *({"id": f"gbp-{state}", "action_type": "gbp_photo", "status": "executed", "payload": {}, "execution_result": {"state": state}} for state in (None, "processing")),
             ]
 
     monkeypatch.setattr("app.gateway.client_workspace.is_client_contact", _fake_is_client)
@@ -848,8 +849,11 @@ def test_autonomy_and_publishing_http_routers_enforce_roles_and_workspace_isolat
         r_cal = client.get("/api/publishing/calendar")
         assert r_cal.status_code == 200
         cal_data = r_cal.json()
-        assert cal_data["total"] == 1
-        assert cal_data["items"][0]["platform"] == "tiktok"
+        assert {item["id"]: (item["platform"], item["state"]) for item in cal_data["items"]} == {
+            "cal-1": ("tiktok", None),
+            "gbp-None": ("googlebusiness", "unknown"),
+            "gbp-processing": ("googlebusiness", "processing"),
+        }
         assert {"tiktok", "youtube", "reddit"}.issubset(set(cal_data["supported_networks"]))
 
         # 8. AEO audit endpoint rejects SSRF loopback target with 422.

@@ -30,7 +30,7 @@ ORG = private_organization_id(STORAGE)
 FOREIGN_ORG = private_organization_id(FOREIGN)
 USERS = {actor: User(id=UUID(actor), email=f"qa{n}@example.com", system_role="user") for n, actor in enumerate((OWNER, ADMIN, MEMBER, FOREIGN))}
 
-COMPUTED = {"capabilities", "proposer", "workspace", "version"}  # in the response, not stored on the row
+COMPUTED = {"capabilities", "proposer", "workspace", "version", "delivery"}  # in the response, not stored on the row
 
 
 @contextmanager

@@ -56,6 +56,8 @@ export type Approval = {
   decided_at: string | null;
   executed_at: string | null;
   execution_result: Record<string, unknown> | null;
+  /** What the server says a Buffer post's receipt proves (`buffer_delivery`). Null when nothing was tried yet. */
+  delivery?: string | null;
   fact_check?: FactCheck | null;
   /** What the signed-in viewer may do with this row; absent on older servers. */
   capabilities?: ApprovalCapabilities;

@@ -8,7 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter
 from datetime import UTC, datetime
+from itertools import product
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -36,6 +39,7 @@ from deerflow.integrations.buffer import (
     BufferNotConfiguredError,
     BufferOutcomeUnknownError,
     BufferRateLimitError,
+    buffer_delivery,
     build_post_request,
     scrub_secret,
 )
@@ -2142,45 +2146,102 @@ async def test_autopilot_leaves_a_post_edited_after_its_fact_check_to_a_person(m
         assert (auto_ran, ran, (await repo.get(row["id"]))["status"]) == (False, [], "pending")
 
 
+RECEIPTS = json.loads((Path(__file__).parents[2] / "contracts/buffer_delivery_cases.json").read_text(encoding="utf-8"))["cases"]
+
+
 @async_test
-async def test_calendar_and_chat_say_what_buffer_confirmed(monkeypatch, org_world):  # noqa: F811
+@parametrize("screen", ["inbox", "calendar", "chat"])
+@parametrize("case", RECEIPTS, ids=lambda case: case["name"])
+async def test_every_screen_gives_the_one_answer(monkeypatch, org_world_pooled, screen: str, case: dict[str, Any]):  # noqa: F811
     from types import SimpleNamespace
 
-    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as, auth_headers
 
     from app.gateway.routers import publishing
     from deerflow.approvals import autonomy
-    from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.tools.builtins.propose_action_tool import propose_action
 
-    repo = PendingActionRepository(org_world)
-    pending = await _file_post(repo)
-    queued = await _settled_post(repo)
-    guessed = await _settled_post(repo, state="draft_saved")  # how a draft Buffer never answered used to be saved
-    drafted = await _settled_post(repo, state="draft_saved", status_source="buffer")
-    blank = await _file_post(repo)
-    monkeypatch.setattr("app.gateway.deps.get_pending_action_repo", lambda _request: repo)
-    monkeypatch.setattr(publishing, "get_current_user_from_request", _anyone)
+    app, repo, _ = _inbox(monkeypatch, org_world_pooled, _mock_transport(None)[0])
+    waiting, row = await _file_post(repo), await _file_post(repo)
     with acting_as(USER_C, ORG_S):
-        await repo.decide(blank["id"], approve=True, decided_by=USER_C)
-        await repo.record_outcome(blank["id"], status="executed", result={})
-        calendar = await publishing.get_social_calendar.__wrapped__(SimpleNamespace(), limit=10)
-        assert {item["id"]: item["state"] for item in calendar["items"]} == {
-            pending["id"]: None,
-            queued["id"]: "scheduled",
-            guessed["id"]: "unknown",
-            drafted["id"]: "draft_saved",
-            blank["id"]: "unknown",
-        }
+        await repo.decide(row["id"], approve=True, decided_by=USER_C)
+        settled = await repo.record_outcome(row["id"], status="executed", result=case["receipt"])
+        if screen == "chat":
 
-        async def _auto(_repo, row, **_kwargs):
-            return {**row, "status": "executed", "execution_result": {"state": "unknown"}}, True
+            async def _auto(_repo, _row, **_kwargs):
+                return settled, True
 
-        monkeypatch.setattr(autonomy, "maybe_auto_execute_proposal", _auto)
-        said = json.loads(
-            await propose_action.coroutine(runtime=SimpleNamespace(context={}, state={}), action_type=ACTION_TYPE, target="ch_1", payload={"service": "linkedin", "text": "Hello"}, title="Post")
-        )
-    assert said["execution_result"]["state"] == "unknown" and "not status" in said["note"]
+            monkeypatch.setattr(autonomy, "maybe_auto_execute_proposal", _auto)
+            said = json.loads(await propose_action.coroutine(runtime=SimpleNamespace(context={}, state={}), action_type=ACTION_TYPE, target="ch_1", payload=row["payload"], title="Post"))
+            assert said["execution_result"]["state"] == case["delivery"] and "not status" in said["note"]
+            return
+        if screen == "calendar":
+            monkeypatch.setattr("app.gateway.deps.get_pending_action_repo", lambda _request: repo)
+            monkeypatch.setattr(publishing, "get_current_user_from_request", _anyone)
+            items = (await publishing.get_social_calendar.__wrapped__(SimpleNamespace(), limit=10))["items"]
+            shown = {item["id"]: item["state"] for item in items}
+        else:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                items = (await client.get("/api/approvals", headers=auth_headers(USER_C, ORG_S))).json()["approvals"]
+            shown = {item["id"]: item.get("delivery", "no answer") for item in items}
+    assert shown == {waiting["id"]: None, row["id"]: case["delivery"]}
+
+
+def _row(status: str = "executed", **receipt: Any) -> dict[str, Any]:
+    """An approved post on ch_1. ``receipt`` replaces parts of a complete, confirmed one; ``...`` leaves a part out."""
+    full = {"provider": "buffer", "action_id": "a1", "channel_id": "ch_1", "dry_run": False, "post_id": "p", "state": "published", "post_status": "sent", "status_source": "buffer", **receipt}
+    return {"id": "a1", "action_type": ACTION_TYPE, "target": "ch_1", "payload": {}, "status": status, "error": None, "execution_result": {k: v for k, v in full.items() if v is not ...}}
+
+
+def test_the_one_rule_over_every_combination():
+    """Row status x saved state x Buffer's word x post id x age. What may show is listed by hand; the rest must be unknown."""
+    states = ["published", "sending", "scheduled", "draft_saved", "needs_approval", "publish_error", "mutation_rejected", "created_in_buffer", "outcome_unknown", "unknown", "dry_run", "", None, ...]
+    words = ["sent", "published", "sending", "scheduled", "buffer", "queued", "draft", "needs_approval", "error", "paused", "not_found", "conflicting_answers", "unknown", "", None, ...]
+    ages = {
+        "just now": {"timestamp_utc": "2026-12-30T23:00:00+00:00"},
+        "last year": {"timestamp_utc": "2025-12-30T23:00:00+00:00", "checked_at": "2025-12-31T00:00:00+00:00"},
+        "before sources were kept": {"timestamp_utc": "2026-12-01T00:00:00+00:00", "status_source": ...},
+    }
+    proven = {("published", "sent"), ("published", "published"), ("sending", "sending"), ("draft_saved", "draft"), ("needs_approval", "needs_approval")}
+    proven |= {("scheduled", word) for word in ("scheduled", "buffer", "queued")}
+    silent = ("unknown", "", None, ...)
+    seen: Counter[str | None] = Counter()
+    for status, state, word, post_id, (age, dated) in product(["pending", "approved", "rejected", "executed", "failed"], states, words, ["p", " ", None, ...], ages.items()):
+        sourced, has_id = age != "before sources were kept", post_id == "p"
+        if status in ("pending", "rejected"):
+            expected = None
+        elif status == "approved" and state == "dry_run" and word in ("", None, ...) and not has_id:
+            expected = "dry_run"
+        elif status == "executed" and (state, word) in proven and has_id and sourced:
+            expected = state
+        elif status == "failed" and state in ("publish_error", "mutation_rejected") and word in ("error", *silent):
+            expected = "failed"
+        elif status in ("approved", "executed") and (state, word) == ("publish_error", "error") and has_id and sourced:
+            expected = "failed"
+        else:
+            expected = "unknown"
+        row = _row(status, state=state, post_status=word, post_id=post_id, **dated)
+        assert buffer_delivery(row) == expected, (status, state, word, post_id, age)
+        seen[expected] += 1
+    assert sum(seen.values()) == 5 * 14 * 16 * 4 * 3
+    assert {k: v for k, v in seen.items() if k in ("published", "sending", "scheduled", "draft_saved", "needs_approval")} == {"published": 4, "sending": 2, "scheduled": 6, "draft_saved": 2, "needs_approval": 2}
+
+
+@parametrize(
+    "change",
+    [{"channel_id": "ch_2"}, {"channel_id": ...}, {"action_id": "a2"}, {"provider": "gbp"}, {"dry_run": True}, {"conflict": {"saved": {}, "other": {}}}],
+    ids=["another-channel", "no-channel", "another-approval", "another-provider", "practice-run", "two-answers"],
+)
+def test_a_receipt_about_something_else_proves_nothing(change: dict[str, Any]):
+    assert buffer_delivery(_row()) == "published"
+    assert buffer_delivery(_row(**change)) == "unknown"
+    assert buffer_delivery({**_row(), "error": "Buffer could not publish this post"}) == "unknown"
+    assert buffer_delivery({**_row(), "action_type": "gbp_post"}) is None
+
+
+def test_no_receipt_and_a_channel_kept_in_the_payload():
+    assert [buffer_delivery({**_row(status), "execution_result": None}) for status in ("approved", "executed", "failed")] == [None, "unknown", "unknown"]
+    assert buffer_delivery({**_row(), "target": "", "payload": {"channelId": "ch_1"}}) == "published"
 
 
 async def _anyone(_request: Any) -> None:
@@ -2441,23 +2502,24 @@ async def test_a_second_disagreement_does_not_rewrite_the_first(org_world_pooled
 
 @async_test
 async def test_a_draft_says_where_its_status_came_from(monkeypatch, org_world_pooled):  # noqa: F811
-    """An old row may have guessed "draft". It stays as saved, and counts as confirmed only once Buffer says so."""
+    """An old row may have guessed "draft", and a torn one can disagree with itself. Both stay as saved, and count as
+    confirmed only once Buffer says so."""
     from org_isolation_fixtures import ORG_S, USER_C, auth_headers
-
-    from deerflow.integrations.buffer import shown_state
 
     reply = {"status": "draft"}
     create = _create_handler(lambda _request: _created(**reply))
     transport, _ = _mock_transport(lambda request, body: _one_post(**reply) if "GetPost" in body["query"] else create(request, body))
     app, repo, _ = _inbox(monkeypatch, org_world_pooled, transport)
     old = await _settled_post(repo, state="draft_saved", post_status="draft", save_to_draft=True)
+    torn = await _settled_post(repo, state="published", post_status="error", status_source="buffer")
     new, silent = await _file_post(repo), await _file_post(repo)
     me = auth_headers(USER_C, ORG_S)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        as_saved = (await client.get(f"/api/approvals/{old['id']}", headers=me)).json()["execution_result"]
-        assert as_saved == old["execution_result"] and shown_state(as_saved) == "unknown"
-        checked = await client.post(f"/api/approvals/{old['id']}/check-buffer", headers=me)
-        for confirmed in (checked, await _approve_as_shown(client, new["id"], me)):
-            assert confirmed.status_code == 200 and shown_state(confirmed.json()["execution_result"]) == "draft_saved"
+        confirmed = [await _approve_as_shown(client, new["id"], me)]
+        for row in (old, torn):
+            before = (await client.get(f"/api/approvals/{row['id']}", headers=me)).json()
+            assert (before["execution_result"], before["delivery"]) == (row["execution_result"], "unknown")
+            confirmed.append(await client.post(f"/api/approvals/{row['id']}/check-buffer", headers=me))
+        assert [(response.status_code, response.json()["delivery"]) for response in confirmed] == [(200, "draft_saved")] * 3
         reply["status"] = ""  # Buffer accepts the next draft without saying what it did with it
-        assert shown_state((await _approve_as_shown(client, silent["id"], me)).json()["execution_result"]) == "unknown"
+        assert (await _approve_as_shown(client, silent["id"], me)).json()["delivery"] == "unknown"

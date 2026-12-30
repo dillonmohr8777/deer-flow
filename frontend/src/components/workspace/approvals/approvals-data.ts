@@ -75,42 +75,32 @@ export function isDryRunReceipt(approval: Approval): boolean {
   );
 }
 
-/** Buffer accepts a post before the network does, so only ``published`` may say Published. */
-const BUFFER_STATE_LABEL: Record<string, string> = {
-  published: "Published",
-  sending: "Sending from Buffer",
-  scheduled: "Queued in Buffer",
-  draft_saved: "Draft in Buffer",
-  needs_approval: "Waiting in Buffer",
-};
+/** Label and badge colour for each answer of the server's `buffer_delivery`. Green is only for a confirmed result. */
+const BUFFER_DELIVERY = new Map<string, [string, StatusTone]>([
+  ["published", ["Published", "ok"]],
+  ["sending", ["Sending from Buffer", "active"]],
+  ["scheduled", ["Queued in Buffer", "active"]],
+  ["draft_saved", ["Draft in Buffer", "active"]],
+  ["needs_approval", ["Waiting in Buffer", "active"]],
+  ["dry_run", ["Dry run verified", "active"]],
+  ["failed", ["Failed", "danger"]],
+]);
 
-/** What Buffer has confirmed about a post it was asked to create; ``unknown`` until a read says otherwise. */
-function bufferState(approval: Approval): string | null {
+/** How to show a Buffer post that was handed over. The server decides what is proven; this only words it. */
+function bufferBadge(approval: Approval): [string, StatusTone] | null {
   if (approval.action_type !== "buffer_post") return null;
-  const state = approval.execution_result?.state;
-  if (approval.status === "executed") {
-    // Older rows said draft_saved even when Buffer had not answered (`shown_state` on the server has the same rule).
-    if (
-      state === "draft_saved" &&
-      approval.execution_result?.status_source !== "buffer"
-    ) {
-      return "unknown";
-    }
-    return typeof state === "string" && Object.hasOwn(BUFFER_STATE_LABEL, state)
-      ? state
-      : "unknown";
-  }
-  return approval.status === "approved" && state === "outcome_unknown"
-    ? "unknown"
-    : null;
+  // An executed row without an answer comes from an older server, so nothing is proven.
+  if (!approval.delivery && approval.status !== "executed") return null;
+  return (
+    BUFFER_DELIVERY.get(approval.delivery ?? "") ?? [
+      "Status unknown",
+      "unknown",
+    ]
+  );
 }
 
-/** Badge colour. Green is for a confirmed result, so a Buffer post earns it only once Buffer says it went out. */
 export function approvalTone(approval: Approval): StatusTone {
-  const state = bufferState(approval);
-  if (state === null) return statusTone(approval.status);
-  if (state === "unknown") return "unknown";
-  return state === "published" ? "ok" : "active";
+  return bufferBadge(approval)?.[1] ?? statusTone(approval.status);
 }
 
 /** A settled Buffer post whose real outcome can still be read back from Buffer. */
@@ -119,12 +109,14 @@ export function canCheckBuffer(approval: Approval): boolean {
     approval.action_type === "buffer_post" &&
     (approval.status === "executed" || approval.status === "failed") &&
     typeof approval.execution_result?.post_id === "string" &&
-    approval.execution_result.state !== "published"
+    approval.delivery !== "published"
   );
 }
 
 /** Human-readable status badge label accounting for publishing provider receipts. */
 export function approvalStatusLabel(approval: Approval): string {
+  const buffer = bufferBadge(approval);
+  if (buffer) return buffer[0];
   if (isReadyToSend(approval)) {
     return "Ready to send";
   }
@@ -164,10 +156,6 @@ export function approvalStatusLabel(approval: Approval): string {
     approval.status === "executed"
   ) {
     return "Published in portal";
-  }
-  const buffer = bufferState(approval);
-  if (buffer !== null) {
-    return BUFFER_STATE_LABEL[buffer] ?? "Status unknown";
   }
   if (
     (approval.action_type === "gbp_review_reply" ||

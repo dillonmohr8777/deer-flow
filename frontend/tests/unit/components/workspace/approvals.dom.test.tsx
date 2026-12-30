@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -14,6 +17,23 @@ import {
   targetLabel,
 } from "@/components/workspace/approvals/approvals-data";
 import type { Approval } from "@/core/approvals";
+
+// The backend tests check that the server gives these answers for these receipts.
+const RECEIPTS = (
+  JSON.parse(
+    readFileSync(
+      resolve(__dirname, "../../../../../contracts/buffer_delivery_cases.json"),
+      "utf-8",
+    ),
+  ) as {
+    cases: {
+      name: string;
+      receipt: Record<string, unknown> | null;
+      delivery: string;
+      label: string;
+    }[];
+  }
+).cases;
 
 const mocks = rs.hoisted(() => ({
   rows: [] as Approval[],
@@ -272,41 +292,38 @@ describe("Buffer posts after approval", () => {
     ["draft_saved", "Draft in Buffer"],
     ["sending", "Sending from Buffer"],
     ["needs_approval", "Waiting in Buffer"],
+    ["dry_run", "Dry run verified"],
+    ["failed", "Failed"],
     ["unknown", "Status unknown"],
-    ["created_in_buffer", "Status unknown"], // older rows: a guess from before the status was kept as reported
     ["constructor", "Status unknown"],
+    [undefined, "Status unknown"], // an older server gives no answer
     ["published", "Published"],
-  ])("labels a post Buffer reports as %s: %s", (state, label) => {
-    const row = buffer({
-      status: "executed",
-      execution_result: { state, post_id: "p1", status_source: "buffer" },
-    });
+  ])("words the server's answer %s as %s", (delivery, label) => {
+    const row = buffer({ status: "executed", delivery });
     expect(approvalStatusLabel(row)).toBe(label);
     // Green means confirmed, and only a published post is.
     expect(approvalTone(row) === "ok").toBe(label === "Published");
   });
 
-  it.each([
-    null,
-    {},
-    { state: null },
-    { post_id: "p1" },
-    // How an unanswered draft request was saved before receipts named their source. A real draft looked the same.
-    { state: "draft_saved", post_status: "draft", post_id: "p1" },
-  ])(
-    "shows Status unknown for an old row whose receipt is %j",
-    (execution_result) => {
-      mocks.rows = [buffer({ status: "executed", execution_result })];
+  it.each(RECEIPTS.map((receipt) => [receipt.name, receipt] as const))(
+    "shows the server's answer, not the stored state: %s",
+    (_name, { receipt, delivery, label }) => {
+      mocks.rows = [
+        buffer({ status: "executed", execution_result: receipt, delivery }),
+      ];
       render(<ApprovalsBody />);
       fireEvent.click(screen.getByText("Tell the team"));
-      const badges = screen.getAllByText("Status unknown");
+      const badges = screen.getAllByText(label);
       expect(badges).toHaveLength(2); // the list row and the open post
       for (const badge of badges) {
-        expect(badge.getAttribute("data-tone")).toBe("unknown");
+        expect(badge.getAttribute("data-tone")).toBe(
+          label === "Published" ? "ok" : "unknown",
+        );
       }
+      // Anything unproven can still be checked, as long as there is a post to ask about.
       expect(
-        screen.queryByText(/Accepted by Buffer|Published|Sent/),
-      ).toBeNull();
+        screen.queryByRole("button", { name: "Check Buffer" }) !== null,
+      ).toBe(label !== "Published" && !!receipt?.post_id);
     },
   );
 
@@ -314,6 +331,7 @@ describe("Buffer posts after approval", () => {
     const lost = buffer({
       status: "approved",
       execution_result: { state: "outcome_unknown" },
+      delivery: "unknown",
     });
     expect(approvalStatusLabel(lost)).toBe("Status unknown");
     expect(approvalTone(lost)).toBe("unknown");
@@ -327,6 +345,7 @@ describe("Buffer posts after approval", () => {
       buffer({
         status: "executed",
         execution_result: { state: "published", post_id: "p1" },
+        delivery: "published",
       }),
     ];
     render(<ApprovalsBody />);
@@ -348,6 +367,7 @@ describe("Buffer posts after approval", () => {
       buffer({
         status: "executed",
         execution_result: { state: "scheduled", post_id: "p1" },
+        delivery: "scheduled",
       }),
     ];
     render(<ApprovalsBody />);
@@ -359,6 +379,7 @@ describe("Buffer posts after approval", () => {
         buffer({
           status: "executed",
           execution_result: { state: "published", post_id: "p1" },
+          delivery: "published",
         }),
       ),
     ).toBe(false);

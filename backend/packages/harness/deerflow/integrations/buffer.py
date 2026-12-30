@@ -1085,14 +1085,36 @@ def receipt_state_for(post_status: str) -> str:
     return _RECEIPT_STATES.get(post_status.strip().lower(), "unknown")
 
 
-def shown_state(receipt: Mapping[str, Any] | None) -> str | None:
-    """The state a stored receipt can prove.
+_DELIVERED = ("published", "sending", "scheduled", "draft_saved", "needs_approval")
+_NOT_A_FAILURE = (*_DELIVERED, "created_in_buffer", "dry_run", "outcome_unknown", "unknown")
 
-    Receipts from before ``status_source`` existed said ``draft_saved`` even when Buffer had not answered, and a real
-    draft looks the same. So a draft without a source is ``unknown`` until Buffer is asked. The inbox applies the same rule.
+
+def buffer_delivery(row: Mapping[str, Any]) -> str | None:
+    """What a stored ``buffer_post`` row proves about its post. The only rule for this: screens and tools show its answer.
+
+    A ``_DELIVERED`` state needs a complete receipt that agrees with itself: Buffer's own status, for this post on the
+    approved channel, matching the saved state and the row. Otherwise it is ``failed`` when everything recorded says so,
+    and ``unknown`` when not. A practice run is ``dry_run``, and ``None`` means nothing was tried yet. The receipt's age
+    proves nothing either way.
     """
-    state = (receipt or {}).get("state")
-    return "unknown" if state == "draft_saved" and receipt.get("status_source") != "buffer" else state
+    status, receipt = row.get("status"), row.get("execution_result") or {}
+    if row.get("action_type") != ACTION_TYPE or status in ("pending", "rejected"):
+        return None
+    state = receipt.get("state")
+    post_id = str(receipt.get("post_id") or "").strip()
+    said = str(receipt.get("post_status") or "").strip().lower()
+    if status == "approved" and (not receipt or (state == "dry_run" and not post_id and not said)):
+        return state
+    payload = row.get("payload") or {}
+    channel = str(row.get("target") or payload.get("channel_id") or payload.get("channelId") or "").strip()
+    this_post = {"provider": "buffer", "action_id": row.get("id"), "channel_id": channel, "dry_run": False, "conflict": None}
+    if any(receipt.get(key, value) != value for key, value in this_post.items()):
+        return "unknown"
+    confirmed = bool(post_id and receipt.get("channel_id")) and receipt.get("status_source") == "buffer" and state == receipt_state_for(said)
+    if confirmed and status == "executed" and state in _DELIVERED and not row.get("error"):
+        return state
+    failed = (confirmed or status == "failed") and state and state not in _NOT_A_FAILURE and said in ("", "unknown", "error")
+    return "failed" if failed else "unknown"
 
 
 class BufferGraphQLClient:
