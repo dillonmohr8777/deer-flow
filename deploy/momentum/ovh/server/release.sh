@@ -58,7 +58,12 @@ start_and_check() { # <commit>
   say "ready after $((SECONDS - began))s, now checking for ${SOAK}s more"
   python3 -I "$KIT/check.py" verify "$side" "$1" "$ROOT/run/before.json" "$SOAK"
 }
-stop_app() { systemctl stop "$UNIT"; [[ -z $(docker ps -q --filter "name=^$NAME-") ]]; }
+stop_app() {
+  systemctl stop "$UNIT" || true
+  # A start that failed halfway leaves its other parts running, and systemd skips the stop step for those.
+  ops/stack.sh down || true
+  [[ -z $(docker ps -q --filter "name=^$NAME-") ]] || { say "some parts of the app would not stop"; return 1; }
+}
 copy_db() { # <from dir> <to dir>
   local f
   mkdir -p "$2" || return 1
@@ -76,10 +81,43 @@ put_db_back() { # the failed build's database is kept, not deleted
   copy_db "$1" "$(dirname "$DB")" || return 1
   say "database put back from the copy made while the app was stopped; the failed one is in $aside"
 }
+kept="" stack_swapped=0 up_at=$SECONDS
+back_up() { # to $current, whatever state the failed switch left behind
+  stop_app || return 1
+  if [[ -n $kept ]]; then put_db_back "$kept" || return 1; fi
+  if (( stack_swapped )); then cat ops/stack.sh.before-release-tool >ops/stack.sh || return 1; fi
+  settle "$current" || return 1
+  start_and_check "$current"
+}
+finished() { if [[ -e .unfinished ]]; then unlink .unfinished; fi; }
+take_over() { # one release or backup at a time
+  exec 8>release.lock
+  flock -n 8 || die "a backup or another release is running"
+}
+stand_down() { # the watchdog leaves the app alone until this script ends
+  : >MAINTENANCE
+  trap 'unlink "$ROOT/MAINTENANCE"' EXIT
+}
 
 current=$(cut -c1-8 .release)
+if [[ $act == back && -s .unfinished ]]; then
+  read -r current kept <.unfinished || true
+  [[ $side == test || ${MOMO_LIVE_OK:-} == "$current" ]] || die "going back on live needs the owner's go for exactly $current"
+  take_over
+  stand_down
+  say "the last switch did not finish, starting $current again"
+  if back_up; then
+    finished
+    note "recovered, $current is back"
+    say "DONE: $current is running and passed every check"
+    exit 0
+  fi
+  say "$current is still not healthy. A person is needed now."
+  exit 4
+fi
 case $act in
   state)
+    if [[ -s .unfinished ]]; then say "THE LAST SWITCH DID NOT FINISH. Run back to start $(cut -c1-8 .unfinished) again"; fi
     say "running $current, before it $(cat .before-release 2>/dev/null || echo none)$([[ -e MAINTENANCE ]] && echo ', MAINTENANCE is on')"
     tail -5 release.log 2>/dev/null || true
     exit 0 ;;
@@ -91,9 +129,10 @@ case $act in
 esac
 [[ $want =~ ^[0-9a-f]{8,40}$ ]] || die "give the commit, 8 or more characters"
 want=${want:0:8}
-[[ $want != "$current" ]] || { say "$want is already running, nothing to do"; exit 0; }
 
 # ---- Refuse early. Nothing has changed yet.
+[[ ! -s .unfinished ]] || die "the last switch did not finish, run back first"
+[[ $want != "$current" ]] || { say "$want is already running, nothing to do"; exit 0; }
 [[ ! -e MAINTENANCE ]] || die "MAINTENANCE exists: someone is already working on this side"
 [[ -s src/.momo-commit ]] || cp .release src/.momo-commit
 if [[ ! -d src.$want ]]; then
@@ -158,8 +197,7 @@ if [[ $act == switch ]]; then
   say "backup first"
   ops/backup.sh || die "the backup failed, nothing was changed"
 fi
-exec 8>release.lock
-flock -n 8 || die "a backup or another release is running"
+take_over
 waited=$SECONDS
 until python3 -I "$KIT/check.py" idle "$side"; do
   (( SECONDS - waited < IDLE_LIMIT )) || die "someone is still chatting after ${IDLE_LIMIT}s, nothing was changed"
@@ -167,10 +205,10 @@ until python3 -I "$KIT/check.py" idle "$side"; do
 done
 
 # ---- From here the app is down until the new or the old build is healthy.
-: >MAINTENANCE
-trap 'rm -f "$ROOT/MAINTENANCE"' EXIT
+stand_down
+echo "$current" >.unfinished
 note "start $current -> $want schema=$schema"
-down=$SECONDS up_at=$SECONDS kept="" stack_swapped=0
+down=$SECONDS up_at=$SECONDS
 say "stopping $current"
 new_is_up() {
   # First, so that even the first release stops the app the quick and clean way.
@@ -183,7 +221,8 @@ new_is_up() {
   if [[ $schema == changed ]]; then
     kept=$ROOT/pre-release/$current-to-$want-$(date -u +%Y%m%dT%H%M%SZ)
     say "this build changes the database format, so the stopped database is copied first"
-    copy_db "$(dirname "$DB")" "$kept" || return 1
+    copy_db "$(dirname "$DB")" "$kept" || { kept=""; return 1; }
+    echo "$current $kept" >.unfinished
   fi
   settle "$want" || return 1
   say "starting $want"
@@ -191,6 +230,7 @@ new_is_up() {
 }
 if new_is_up; then
   echo "$current" >.before-release
+  finished
   note "ok $current -> $want"
   if [[ $side == test ]]; then python3 -I "$KIT/check.py" write-receipt "$want"; fi
   say "DONE: $want is running and passed every check. Out of service for $((up_at - down))s"
@@ -199,18 +239,12 @@ fi
 
 say "RETURNING to $current"
 docker logs --tail 400 "$NAME-gateway" >"run/failed-$want-$(date -u +%H%M%S).log" 2>&1 || true
-back_up() {
-  stop_app || return 1
-  if [[ -n $kept ]]; then put_db_back "$kept" || return 1; fi
-  if (( stack_swapped )); then cat ops/stack.sh.before-release-tool >ops/stack.sh || return 1; fi
-  settle "$current" || return 1
-  start_and_check "$current"
-}
 if back_up; then
+  finished
   note "returned $want failed, $current is back"
   say "RETURNED: $want failed, $current is running and healthy again. Out of service for $((up_at - down))s"
   exit 3
 fi
 note "RETURN-FAILED $want then $current"
-say "THE RETURN FAILED. $current is set but not healthy. A person is needed now."
+say "THE RETURN FAILED and $current is not healthy. A person is needed now. Running back tries the return again."
 exit 4

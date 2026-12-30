@@ -71,8 +71,11 @@ def host(tmp_path: Path, request) -> SimpleNamespace:
     root = tmp_path / "opt" / {"test": "momobot-test", "live": "momobot"}[side]
     for folder in (kit, bin_dir, root / "ops", root / "src"):
         folder.mkdir(parents=True)
-    for name in ("release.sh", "live-stack.sh"):
-        shutil.copy(OVH / "server" / name, kit / name)
+    shutil.copy(OVH / "server/release.sh", kit / "release.sh")
+    # `parts` stands for the app's running containers. Both start scripts can take them down.
+    parts = tmp_path / "parts"
+    parts.write_text("")
+    _exe(kit / "live-stack.sh", f'# the new start script\n[ "$1" != down ] || [ ! -e {parts} ] || unlink {parts}\n')
     (kit / "check.py").write_text(CHECK.format(box=str(tmp_path)))
     name = {"test": "momobot-test", "live": "momobot-prod"}[side]
     volumes = root / "engine/volumes" if side == "test" else tmp_path / "volumes"
@@ -83,16 +86,29 @@ def host(tmp_path: Path, request) -> SimpleNamespace:
     (root / f"src.{NEW}").mkdir()
     (root / f"src.{NEW}/.momo-commit").write_text(NEW * 5 + "\n")
     (root / "compose.pc.yaml").write_text("services:\n  gateway:\n    volumes:\n      - /opt/momobot/code/x.py:/app/x.py:ro\n")
-    (root / "ops/stack.sh").write_text("the start script that was there before\n")
+    _exe(root / "ops/stack.sh", f'# the start script that was there before\n[ "$1" != down ] || [ ! -e {parts} ] || unlink {parts}\n')
     _exe(root / "ops/backup.sh", f"echo backup >>{calls}\n[ ! -e {tmp_path}/backup-fails ]\n")
-    # The new build writes to the database as it starts, as a migration would.
+    # The new build writes to the database as it starts, as a migration would. As on the real server, a start that fails
+    # halfway leaves parts running, and stopping a failed service does not run its stop step.
+    failed = tmp_path / "service-failed"
     _exe(
         bin_dir / "systemctl",
-        f'case "$1" in stop) echo "stop" >>{calls} ;; start) r=$(cut -c1-8 {root}/.release); echo "start $r" >>{calls}\n[ "$r" = {OLD} ] || echo "changed by $r" >>{db} ;; is-active) echo activating ;; esac\n',
+        f"""case "$1" in
+  stop) echo stop >>{calls}; if [ ! -e {failed} ] && [ -e {parts} ]; then unlink {parts}; fi ;;
+  reset-failed) [ ! -e {failed} ] || unlink {failed} ;;
+  start)
+    r=$(cut -c1-8 {root}/.release); echo "start $r" >>{calls}; : >{parts}
+    [ "$r" = {OLD} ] || echo "changed by $r" >>{db}
+    [ ! -e {tmp_path}/crashes-$r ] || : >{failed} ;;
+  is-active) if [ -e {failed} ]; then echo failed; else echo activating; fi ;;
+esac
+exit 0
+""",
     )
     _exe(
         bin_dir / "docker",
         f"""case "$*" in
+  "ps -q"*) [ ! -e {parts} ] || echo a-running-part ;;
   "image inspect"*) exit 0 ;;
   *" ls "*{NEW}*|*{NEW}*" ls "*|*"{NEW}-amd64 /app"*) echo 0001_a.py; [ ! -e {tmp_path}/new-schema ] || echo 0002_b.py ;;
   *"/versions") echo 0001_a.py; [ ! -e {tmp_path}/old-has-more ] || echo 0003_c.py ;;
@@ -156,9 +172,41 @@ def test_a_broken_build_returns_to_the_old_one(host, fault):
     assert host.running() == OLD
     assert host.calls() == ["backup", "stop", f"start {NEW}", "stop", f"start {OLD}"]
     assert (host.root / f"src.{NEW}").is_dir()
-    assert (host.root / "ops/stack.sh").read_text() == "the start script that was there before\n"
+    assert "the start script that was there before" in (host.root / "ops/stack.sh").read_text()
     assert not (host.root / "MAINTENANCE").exists()
     assert not (host.root / ".before-release").exists()
+
+
+@linux_only
+def test_a_build_that_dies_halfway_through_starting_still_returns(host):
+    # Found by a real rehearsal on Dec 30, 2026: the leftovers of the failed start made the return give up.
+    host.flag(f"crashes-{NEW}")
+    host.flag(f"never-ready-{NEW}")
+    result = host.run()
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "did not start" in result.stdout
+    assert host.running() == OLD
+
+
+@linux_only
+@pytest.mark.parametrize("schema", ["same", "changed"])
+def test_back_finishes_a_switch_that_broke_off(host, tmp_path, schema):
+    if schema == "changed":
+        host.flag("new-schema")
+    host.flag(f"bad-{NEW}")
+    host.flag(f"bad-{OLD}")
+    assert host.run().returncode == 4
+    assert "run back first" in host.run().stdout, "no new release on top of an unfinished one"
+    assert "DID NOT FINISH" in host.run("state").stdout
+    (tmp_path / f"bad-{OLD}").unlink()
+    before = len(host.calls())
+    result = host.run("back", MOMO_LIVE_OK=OLD)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert host.calls()[before:] == ["stop", f"start {OLD}"]
+    assert host.running() == OLD
+    assert ("changed by" in host.db.read_text()) == (schema == "same")
+    assert "DID NOT FINISH" not in host.run("state").stdout
+    assert not (host.root / "MAINTENANCE").exists()
 
 
 @linux_only
@@ -259,7 +307,7 @@ def test_a_later_failed_release_keeps_the_start_script_that_follows_the_release_
     host.flag(f"bad-{third}")
     assert host.run(commit=third, MOMO_LIVE_OK=third).returncode == 3
     assert host.running() == NEW
-    assert (host.root / "ops/stack.sh").read_text() == (OVH / "server/live-stack.sh").read_text()
+    assert "the new start script" in (host.root / "ops/stack.sh").read_text()
 
 
 def test_live_start_script_runs_the_released_build_not_a_fixed_one():

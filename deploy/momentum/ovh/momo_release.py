@@ -236,7 +236,7 @@ def main(argv=None):
             return on_server("test", "back")
         if not args.yes_live:
             raise SystemExit("REFUSED: add --yes-live. This restarts the live app")
-        before = need(server("cat /opt/momobot/.before-release"), "there is no earlier live build to return to")
+        before = need(server("cat /opt/momobot/.unfinished 2>/dev/null || cat /opt/momobot/.before-release"), "there is no earlier live build to return to")
         return on_server("live", "back", "", [f"MOMO_LIVE_OK={before[:8]}"])
     if args.action == "state":
         print(need(server(f"for s in live test; do [[ -e {BASE}/kit/release.sh ]] && {BASE}/kit/release.sh $s state; done; true"), "the server did not answer"))
