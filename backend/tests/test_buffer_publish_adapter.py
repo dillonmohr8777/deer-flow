@@ -2193,6 +2193,12 @@ def _row(status: str = "executed", **receipt: Any) -> dict[str, Any]:
     return {"id": "a1", "action_type": ACTION_TYPE, "target": "ch_1", "payload": {}, "status": status, "error": None, "execution_result": {k: v for k, v in full.items() if v is not ...}}
 
 
+@parametrize("approved, sent, same", [("gbp", "Google Business", True), ("x", "twitter", True), ("ig", "instagram", True), ("linkedin", "facebook", False), ("twitter", "gbp", False), ("linkedin", None, True)])
+def test_a_receipt_from_another_network_proves_nothing(approved: str, sent: str | None, same: bool):
+    row = _row(service=sent) | {"payload": {"service": approved}}
+    assert buffer_delivery(row) == ("published" if same else "unknown")
+
+
 def test_the_one_rule_over_every_combination():
     """Row status x saved state x Buffer's word x post id x age. What may show is listed by hand; the rest must be unknown."""
     states = ["published", "sending", "scheduled", "draft_saved", "needs_approval", "publish_error", "mutation_rejected", "created_in_buffer", "outcome_unknown", "unknown", "dry_run", "", None, ...]

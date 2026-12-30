@@ -26,6 +26,24 @@
       "label": "Status unknown"
     },
     {
+      "name": "sent-on-another-network",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1", "service": "facebook" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "post-id-is-not-text",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": { "value": null }, "channel_id": "ch_1" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "confirmed-on-the-same-network",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1", "service": "LinkedIn" },
+      "delivery": "published",
+      "label": "Published"
+    },
+    {
       "name": "confirmed-sent",
       "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1" },
       "delivery": "published",

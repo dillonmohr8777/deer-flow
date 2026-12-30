@@ -1093,7 +1093,7 @@ def buffer_delivery(row: Mapping[str, Any]) -> str | None:
     """What a stored ``buffer_post`` row proves about its post. The only rule for this: screens and tools show its answer.
 
     A ``_DELIVERED`` state needs a complete receipt that agrees with itself: Buffer's own status, for this post on the
-    approved channel, matching the saved state and the row. Otherwise it is ``failed`` when everything recorded says so,
+    approved channel and network, matching the saved state and the row. Otherwise it is ``failed`` when everything recorded says so,
     and ``unknown`` when not. A practice run is ``dry_run``, and ``None`` means nothing was tried yet. The receipt's age
     proves nothing either way.
     """
@@ -1101,14 +1101,17 @@ def buffer_delivery(row: Mapping[str, Any]) -> str | None:
     if row.get("action_type") != ACTION_TYPE or status in ("pending", "rejected"):
         return None
     state = receipt.get("state")
-    post_id = str(receipt.get("post_id") or "").strip()
+    raw_id = receipt.get("post_id")
+    post_id = raw_id.strip() if isinstance(raw_id, str) else ""
     said = str(receipt.get("post_status") or "").strip().lower()
     if status == "approved" and (not receipt or (state == "dry_run" and not post_id and not said)):
         return state
     payload = row.get("payload") or {}
     channel = str(row.get("target") or payload.get("channel_id") or payload.get("channelId") or "").strip()
     this_post = {"provider": "buffer", "action_id": row.get("id"), "channel_id": channel, "dry_run": False, "conflict": None}
-    if any(receipt.get(key, value) != value for key, value in this_post.items()):
+    named = (str(part.get("service") or "").strip().lower().replace("-", "_").replace(" ", "_") for part in (payload, receipt))
+    networks = {SERVICE_ALIASES.get(name, name) for name in named if name}
+    if len(networks) > 1 or any(receipt.get(key, value) != value for key, value in this_post.items()):
         return "unknown"
     confirmed = bool(post_id and receipt.get("channel_id")) and receipt.get("status_source") == "buffer" and state == receipt_state_for(said)
     if confirmed and status == "executed" and state in _DELIVERED and not row.get("error"):
