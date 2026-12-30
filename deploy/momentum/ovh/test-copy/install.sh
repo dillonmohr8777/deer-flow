@@ -36,7 +36,6 @@ if [[ ! -s $T/test.env ]]; then
     echo "BETTER_AUTH_SECRET=$(random)"
     echo "DEER_FLOW_INTERNAL_AUTH_TOKEN=$(random)"
     echo "AUTH_JWT_SECRET=$(random)"
-    echo "DEER_FLOW_AUTH_COOKIE_PREFIX=test_"
     echo "MOMOBOT_NEON_BRIDGE_TOKEN=$ai_key"
     echo GATEWAY_ENABLE_DOCS=false
     # Practice mode for every way out. There is no real key behind any of them either.

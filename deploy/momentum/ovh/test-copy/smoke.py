@@ -43,6 +43,22 @@ def call(role, method, path, body=None, timeout=200):
         return error.code, None
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def page(role, path):
+    """Status of a screen for a signed-in person. A redirect means the screens do not accept the sign-in."""
+    uid, version = people[role].split()
+    token = create_access_token(uid, expires_delta=timedelta(minutes=10), token_version=int(version))
+    request = urllib.request.Request(BASE + path, headers={"Cookie": f"{ACCESS_TOKEN_COOKIE_NAME}={token}; {WORKSPACE_COOKIE_NAME}={workspace[0]}"})
+    try:
+        return urllib.request.build_opener(NoRedirect).open(request, timeout=60).status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
 def check(name, good, detail=""):
     results.append(bool(good))
     print(f"{'PASS' if good else 'FAIL'}  {name}{'  ' + str(detail) if detail != '' else ''}")
@@ -54,6 +70,7 @@ for role in ("admin", "client"):
     check(f"{label} is signed in", status == 200 and me["system_role"] == role, status)
     status, seen = call(role, "GET", "/api/workspaces")
     names = [w["name"] for w in (seen or {}).get("workspaces", [])]
+    check(f"{label}'s chat page opens", page(role, "/workspace/chats/new") == 200)
     check(f"{label} sees the test workspace", "Philly Ecomm Test" in names and (role == "admin" or len(names) == 1), names)
 
 check("owner can open Approvals", call("admin", "GET", "/api/approvals")[0] == 200)
