@@ -173,16 +173,17 @@ note "start $current -> $want schema=$schema"
 down=$SECONDS up_at=$SECONDS kept="" stack_swapped=0
 say "stopping $current"
 new_is_up() {
+  # First, so that even the first release stops the app the quick and clean way.
+  if [[ $side == live ]] && ! cmp -s "$KIT/live-stack.sh" ops/stack.sh; then
+    cp -p ops/stack.sh ops/stack.sh.before-release-tool || return 1
+    stack_swapped=1
+    cat "$KIT/live-stack.sh" >ops/stack.sh || return 1
+  fi
   stop_app || return 1
   if [[ $schema == changed ]]; then
     kept=$ROOT/pre-release/$current-to-$want-$(date -u +%Y%m%dT%H%M%SZ)
     say "this build changes the database format, so the stopped database is copied first"
     copy_db "$(dirname "$DB")" "$kept" || return 1
-  fi
-  if [[ $side == live ]] && ! cmp -s "$KIT/live-stack.sh" ops/stack.sh; then
-    cp -p ops/stack.sh ops/stack.sh.before-release-tool || return 1
-    stack_swapped=1
-    cat "$KIT/live-stack.sh" >ops/stack.sh || return 1
   fi
   settle "$want" || return 1
   say "starting $want"

@@ -5,17 +5,20 @@ cd /opt/momobot
 D=$PWD
 project=momobot-prod
 # Ask the app itself to stop. Its container starts it through a shell that never passes the stop signal on, so a plain
-# `docker stop` waits the full 90 seconds and then kills it. Asked directly, it closes its database and exits at once.
+# `docker stop` waits out its whole timer and then kills it. Asked directly, it closes its database and its chat
+# containers and exits. Finds it by walking down from the container's first process, which works in any engine.
 ask_to_stop() {
   local pid i
-  pid=$(docker top "$1" -eo pid,args 2>/dev/null | awk '/bin\/uvicorn /{print $1; exit}') || true
-  if [[ -n $pid ]]; then
-    kill -TERM "$pid" 2>/dev/null || true
-    for ((i = 0; i < 60; i++)); do
-      [[ $(docker inspect "$1" --format '{{.State.Running}}') == true ]] || return 0
-      sleep 0.5
-    done
-  fi
+  pid=$(docker inspect "$1" --format '{{.State.Pid}}' 2>/dev/null) || return 0
+  while [[ -n $pid && $pid != 0 ]] && ! tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q '/bin/uvicorn '; do
+    pid=$(pgrep -P "$pid" | head -1) || true
+  done
+  if [[ -z $pid || $pid == 0 ]]; then echo "Could not find the app inside $1, using the slow stop"; return 0; fi
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((i = 0; i < 90; i++)); do
+    if [[ $(docker inspect "$1" --format '{{.State.Running}}') != true ]]; then echo "The app closed cleanly"; return 0; fi
+    sleep 0.5
+  done
 }
 if [[ ${1:-} == down ]]; then
   ask_to_stop "$project-gateway"
