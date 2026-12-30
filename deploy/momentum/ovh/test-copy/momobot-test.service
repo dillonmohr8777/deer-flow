@@ -1,0 +1,12 @@
+[Unit]
+Description=MomoBot test copy (made-up data, no outside connections)
+Requires=momobot-test-engine.service
+After=momobot-test-engine.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=DOCKER_HOST=unix:///opt/momobot-test/engine-run/docker.sock
+ExecStart=/opt/momobot-test/ops/stack.sh up
+ExecStop=/opt/momobot-test/ops/stack.sh down
+TimeoutStartSec=600
+TimeoutStopSec=300

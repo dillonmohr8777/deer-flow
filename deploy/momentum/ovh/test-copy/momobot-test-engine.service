@@ -1,0 +1,23 @@
+[Unit]
+Description=Container engine of the MomoBot test copy (own user, no network, capped)
+After=network.target
+[Service]
+# An ordinary user with no login and no sudo. Whoever controls this engine controls only this user's files.
+User=momotest
+Group=momotest
+Slice=momobot-test.slice
+OOMScoreAdjust=800
+Environment=HOME=/opt/momobot-test/engine-home
+Environment=XDG_RUNTIME_DIR=/opt/momobot-test/engine-run
+Environment=PATH=/usr/bin:/usr/sbin:/bin:/sbin
+# No network driver at all: the engine and everything in it has no route to production, the server or the internet.
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=none
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=none
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
+ExecStart=/usr/bin/dockerd-rootless.sh --config-file /opt/momobot-test/ops/engine.json
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+InaccessiblePaths=-/opt/momobot -/opt/momobot-neon -/opt/momobot-release -/var/lib/docker -/run/docker.sock -/var/lib/momobot-neon

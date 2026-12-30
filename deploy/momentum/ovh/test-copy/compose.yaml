@@ -1,0 +1,74 @@
+# The test copy of MomoBot. Layer on the release's own docker files (see stack.sh).
+# It shares a server with production, so its containers run in a second engine that belongs to an ordinary Linux user
+# and has no network (momobot-test-engine.service), under one ceiling (momobot-test.slice). Nothing here may name a
+# production path, and nothing is published: the only way in is a unix socket reached over ssh. Tests pin this.
+x-common: &common
+  restart: "no"
+  pull_policy: never
+  networks: [deer-flow]
+
+services:
+  redis:
+    <<: *common
+    image: momobot-test-redis:pinned
+    container_name: momobot-test-redis
+  gateway:
+    <<: *common
+    image: ${MOMENTUM_GATEWAY_IMAGE:?}
+    container_name: momobot-test-gateway
+    env_file: !override ["${TEST_ROOT:?}/test.env"]
+    environment:
+      # Where this engine keeps the app's files, for the container it starts per chat. Same setting as production.
+      - DEER_FLOW_HOST_BASE_DIR=${TEST_ROOT}/engine/volumes/momobot-test_gateway-data/_data
+    volumes:
+      - ${TEST_ROOT}/ops/seed.py:/opt/momobot-test/seed.py:ro
+      - ${TEST_ROOT}/ops/smoke.py:/opt/momobot-test/smoke.py:ro
+  frontend:
+    <<: *common
+    image: ${MOMENTUM_FRONTEND_IMAGE:?}
+    container_name: momobot-test-frontend
+    env_file: !override ["${TEST_ROOT}/frontend.env"]
+  nginx:
+    <<: *common
+    image: momobot-test-nginx:pinned
+    container_name: momobot-test-nginx
+    ports: !reset []
+    volumes:
+      - ${TEST_ROOT}/sock/web:/run/momobot-test
+    # The release's own nginx.conf, plus one extra listener on a unix socket. The grep stops a silent miss.
+    command: !override
+      - sh
+      - -c
+      - |
+        mkdir -p /etc/nginx/momentum-extra
+        [ ! -e /run/momobot-test/web.sock ] || unlink /run/momobot-test/web.sock
+        sed 's|listen 2026 default_server;|listen 2026 default_server; listen unix:/run/momobot-test/web.sock;|' /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
+        grep -q 'unix:/run/momobot-test/web.sock' /etc/nginx/nginx.conf || exit 1
+        exec nginx -g 'daemon off;'
+  # Stands in for the AI service. Real answers only while someone holds the ssh door open with an AI attached.
+  ai:
+    <<: *common
+    image: ${MOMENTUM_GATEWAY_IMAGE}
+    container_name: momobot-test-ai
+    read_only: true
+    init: true
+    entrypoint: ["/app/backend/.venv/bin/python", "-I", "/opt/momobot-test/practice_ai.py"]
+    volumes:
+      - ${TEST_ROOT}/ops/practice_ai.py:/opt/momobot-test/practice_ai.py:ro
+      - ${TEST_ROOT}/sock/ai:/run/momobot-test-ai
+  provisioner:
+    env_file: !override ["${TEST_ROOT}/frontend.env"]
+
+volumes:
+  gateway-data:
+    external: true
+    name: momobot-test_gateway-data
+  redis-data:
+    external: true
+    name: momobot-test_redis-data
+
+networks:
+  deer-flow:
+    ipam:
+      config:
+        - subnet: 172.30.27.0/24

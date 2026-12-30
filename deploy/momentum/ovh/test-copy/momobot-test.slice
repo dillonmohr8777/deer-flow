@@ -1,0 +1,10 @@
+[Unit]
+Description=Hard ceiling for the MomoBot test copy. Production always wins.
+[Slice]
+MemoryHigh=2400M
+MemoryMax=2600M
+MemorySwapMax=0
+CPUQuota=150%
+CPUWeight=20
+IOWeight=10
+TasksMax=2000
