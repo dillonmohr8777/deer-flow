@@ -14,6 +14,9 @@ Environment=PATH=/usr/bin:/usr/sbin:/bin:/sbin
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_NET=none
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=none
 Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false
+# Without a network driver the engine sees the server's AppArmor list, which only root may read, and refuses to start
+# anything. This makes it behave like every other engine run by an ordinary user, which goes without that module.
+Environment=container=momobot-test
 ExecStart=/usr/bin/dockerd-rootless.sh --config-file /opt/momobot-test/ops/engine.json
 KillMode=mixed
 TimeoutStopSec=60
