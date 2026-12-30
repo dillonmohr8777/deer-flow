@@ -2288,6 +2288,10 @@ async def test_a_decision_checks_the_content_it_writes_and_returns_exactly_that(
     from deerflow.approvals import content_version
     from deerflow.persistence.approvals import PendingActionRepository
 
+    class NoSecondRead(PendingActionRepository):
+        async def get(self, *_args, **_kwargs):  # someone else's change could be in it
+            raise AssertionError("a decision must return what it wrote")
+
     repo = PendingActionRepository(org_world_pooled)
     row = await _file_post(repo, "Seen A")
     checked = {"gate": "pass"}
@@ -2295,7 +2299,7 @@ async def test_a_decision_checks_the_content_it_writes_and_returns_exactly_that(
         edited = await repo.edit(row["id"], payload={"service": "linkedin", "text": "Unseen B"})
         assert await repo.decide(row["id"], approve=True, decided_by=USER_C, version=content_version(row), fact_check=checked) is None
         assert await repo.get(row["id"]) == edited  # a refused decision leaves nothing behind, not even its fact check
-        approved = await repo.decide(row["id"], approve=True, decided_by=USER_C, version=content_version(edited), fact_check=checked)
+        approved = await NoSecondRead(org_world_pooled).decide(row["id"], approve=True, decided_by=USER_C, version=content_version(edited), fact_check=checked)
         assert (approved["status"], approved["payload"]["text"], approved["fact_check"]) == ("approved", "Unseen B", checked)
         assert await repo.get(row["id"]) == approved
 
@@ -2417,6 +2421,22 @@ async def test_answers_that_disagree_before_an_outage_show_unknown(monkeypatch, 
         fresh = (await client.post(url + "/check-buffer", headers=me)).json()
         assert (fresh["status"], fresh["execution_result"]["state"]) == (winner["status"], winner["execution_result"]["state"])
         assert "conflict" not in fresh["execution_result"]
+
+
+@async_test
+async def test_a_second_disagreement_does_not_rewrite_the_first(org_world_pooled):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    repo = PendingActionRepository(org_world_pooled)
+    row = await _settled_post(repo)
+    with acting_as(USER_C, ORG_S):
+        assert await repo.mark_buffer_conflict(row["id"], answer={"state": "publish_error"}, error="Page access was removed")
+        marked = await repo.get(row["id"])
+        assert marked["execution_result"]["conflict"]["saved"]["state"] == "scheduled"
+        assert not await repo.mark_buffer_conflict(row["id"], answer={"state": "published"})
+        assert await repo.get(row["id"]) == marked
 
 
 @async_test
