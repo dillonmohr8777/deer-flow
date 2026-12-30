@@ -33,6 +33,7 @@ from deerflow.integrations.buffer import (
     parse_workspace_channel_map,
     parse_workspace_org_map,
     scrub_secret,
+    shown_state,
 )
 from deerflow.integrations.gbp import (
     GbpClient,
@@ -551,7 +552,7 @@ async def get_social_calendar(
                 "title": row.get("title") or "",
                 "status": row.get("status") or "pending",
                 # "executed" only means the provider took it. This says what the provider confirmed.
-                "state": (row.get("execution_result") or {}).get("state") or ("unknown" if row.get("status") == "executed" else None),
+                "state": shown_state(row.get("execution_result")) or ("unknown" if row.get("status") == "executed" else None),
                 "scheduled_for": scheduled_for,
                 "text_preview": str(payload.get("text") or payload.get("summary") or payload.get("comment") or payload.get("answer") or "")[:240],
                 "target": row.get("target") or "",

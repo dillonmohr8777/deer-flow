@@ -64,6 +64,8 @@ export type Approval = {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Names the exact title, target and payload in this answer. Approve sends it back. Absent on older servers. */
+  version?: string;
 };
 
 export type ApprovalCapabilities = {

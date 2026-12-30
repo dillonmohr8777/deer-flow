@@ -306,6 +306,8 @@ class BufferPostResult:
             "elapsed_ms": self.elapsed_ms,
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.post_status not in (None, "unknown"):
+            receipt["status_source"] = "buffer"
         if action_id is not None:
             receipt["action_id"] = action_id
         if self.dry_run and self.graphql_input is not None:
@@ -1083,6 +1085,16 @@ def receipt_state_for(post_status: str) -> str:
     return _RECEIPT_STATES.get(post_status.strip().lower(), "unknown")
 
 
+def shown_state(receipt: Mapping[str, Any] | None) -> str | None:
+    """The state a stored receipt can prove.
+
+    Receipts from before ``status_source`` existed said ``draft_saved`` even when Buffer had not answered, and a real
+    draft looks the same. So a draft without a source is ``unknown`` until Buffer is asked. The inbox applies the same rule.
+    """
+    state = (receipt or {}).get("state")
+    return "unknown" if state == "draft_saved" and receipt.get("status_source") != "buffer" else state
+
+
 class BufferGraphQLClient:
     """Async client for Buffer's official GraphQL API (``https://api.buffer.com``)."""
 
@@ -1256,6 +1268,7 @@ class BufferGraphQLClient:
         """Read one post back from Buffer: what happened to it after it was accepted. Never writes.
 
         ``None`` means Buffer answered that it has no such post, for example because someone deleted it there.
+        The post is always the requested one, but its ``status`` can be missing.
         """
         try:
             data, _, _ = await self._post_graphql(GET_POST_QUERY, {"input": {"id": post_id}})
@@ -1265,7 +1278,7 @@ class BufferGraphQLClient:
                 return None
             raise
         post = data.get("post")
-        if not isinstance(post, dict) or str(post.get("id") or "") != post_id or not str(post.get("status") or "").strip():
+        if not isinstance(post, dict) or str(post.get("id") or "") != post_id:
             raise BufferAPIError("Buffer post response did not match the requested post")
         return post
 

@@ -390,25 +390,29 @@ class BufferPublishAdapter:
         """
         env = self._env()
         buffer_key = (env.get(BUFFER_API_KEY_ENV) or "").strip()
-        receipt = dict(action.get("execution_result") or {})
+        receipt = {k: v for k, v in (action.get("execution_result") or {}).items() if k != "conflict"}
         workspace_id, channel_id = str(action.get("organization_id") or "").strip(), str(receipt.get("channel_id") or "")
         if channel_id not in ((parse_workspace_channel_map(env) or {}).get(workspace_id) or ()):
             raise InvalidPayloadError("This Buffer channel is not bound to the workspace")
         # Stamped before asking: the answer can be newer than this, never older.
         receipt["checked_at"] = datetime.now(UTC).isoformat()
         post = await self._client(env).get_post(str(receipt["post_id"]))
-        if post is None and action.get("status") == "failed":
+        if post is not None and str(post.get("channelId") or "") != channel_id:
+            raise InvalidPayloadError("Buffer returned a post from a different channel")
+        status = str((post or {}).get("status") or "").strip().lower()
+        if not status and action.get("status") == "failed":
             return AdapterOutcome("failed", receipt, error=action.get("error"))  # still failed, and still for the same reason
         if post is None:
-            receipt.update(state="unknown", post_status="not_found", due_at=None)
+            receipt.update(state="unknown", post_status="not_found", status_source=None, due_at=None)
             return AdapterOutcome("executed", receipt, error="Buffer no longer has this post. Check the social page to see whether it went out.")
-        if str(post.get("channelId") or "") != channel_id:
-            raise InvalidPayloadError("Buffer returned a post from a different channel")
-        status = str(post["status"]).strip().lower()
+        if not status:
+            receipt.update(state="unknown", post_status="unknown", status_source=None)
+            return AdapterOutcome("executed", receipt, error="Buffer did not say what happened to this post. Check the social page to see whether it went out.")
         link = post.get("externalLink")
         receipt.update(
             state=receipt_state_for(status),
             post_status=status,
+            status_source="buffer",
             due_at=post.get("dueAt"),
             sent_at=post.get("sentAt"),
             external_link=sanitize_receipt_value(str(link), secret=buffer_key) if link else None,

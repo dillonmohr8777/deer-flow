@@ -68,7 +68,7 @@ function approval(patch: Partial<Approval> = {}): Approval {
 
 describe("ApprovalsBody", () => {
   beforeEach(() => {
-    mocks.rows = [approval()];
+    mocks.rows = [approval({ version: "v1" })];
     mocks.edit.mockClear();
     mocks.approve.mockClear();
     mocks.reject.mockClear();
@@ -142,7 +142,7 @@ describe("ApprovalsBody", () => {
     expect(mocks.approve).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Tell the team"));
     fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
-    expect(mocks.approve).toHaveBeenCalledWith({ id: "a1" });
+    expect(mocks.approve).toHaveBeenCalledWith({ id: "a1", version: "v1" });
   });
 
   it("requires saving edits before approving, and saves the edited payload", () => {
@@ -279,14 +279,21 @@ describe("Buffer posts after approval", () => {
   ])("labels a post Buffer reports as %s: %s", (state, label) => {
     const row = buffer({
       status: "executed",
-      execution_result: { state, post_id: "p1" },
+      execution_result: { state, post_id: "p1", status_source: "buffer" },
     });
     expect(approvalStatusLabel(row)).toBe(label);
     // Green means confirmed, and only a published post is.
     expect(approvalTone(row) === "ok").toBe(label === "Published");
   });
 
-  it.each([null, {}, { state: null }, { post_id: "p1" }])(
+  it.each([
+    null,
+    {},
+    { state: null },
+    { post_id: "p1" },
+    // How an unanswered draft request was saved before receipts named their source. A real draft looked the same.
+    { state: "draft_saved", post_status: "draft", post_id: "p1" },
+  ])(
     "shows Status unknown for an old row whose receipt is %j",
     (execution_result) => {
       mocks.rows = [buffer({ status: "executed", execution_result })];

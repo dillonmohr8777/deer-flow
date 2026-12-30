@@ -89,6 +89,13 @@ function bufferState(approval: Approval): string | null {
   if (approval.action_type !== "buffer_post") return null;
   const state = approval.execution_result?.state;
   if (approval.status === "executed") {
+    // Older rows said draft_saved even when Buffer had not answered (`shown_state` on the server has the same rule).
+    if (
+      state === "draft_saved" &&
+      approval.execution_result?.status_source !== "buffer"
+    ) {
+      return "unknown";
+    }
     return typeof state === "string" && Object.hasOwn(BUFFER_STATE_LABEL, state)
       ? state
       : "unknown";
