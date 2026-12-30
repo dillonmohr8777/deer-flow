@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tarfile
@@ -198,6 +199,9 @@ def door(ai_port):
     if ai_port:
         need(server(f"if [[ -S {sockets}/ai/ai.sock ]]; then unlink {sockets}/ai/ai.sock; fi"), "could not clear the old AI door")
         cmd += ["-R", f"{sockets}/ai/ai.sock:127.0.0.1:{ai_port}"]
+    # An agent runs this in the background, where Ctrl-C is ignored. A plain kill must close the connection too.
+    for stop in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(stop, signal.default_int_handler)
     connection = subprocess.Popen([*cmd, SERVER])
     try:
         if ai_port:
