@@ -585,7 +585,8 @@ async def maybe_auto_execute_proposal(
     if not ok:
         return row, False
     decider = f"autopilot:{policy.full_approval_granted_by or 'org_admin'}"
-    approved = await repo.decide(row["id"], approve=True, decided_by=decider)
+    # Tied to the exact row that was fact-checked: an edit made since then goes to a person instead.
+    approved = await repo.decide(row["id"], approve=True, decided_by=decider, seen=row.get("updated_at"))
     if approved is None:
         return row, False
     try:

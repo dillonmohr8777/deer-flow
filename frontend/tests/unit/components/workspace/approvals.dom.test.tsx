@@ -5,6 +5,7 @@ import { ApprovalsBody } from "@/components/workspace/approvals/approvals";
 import {
   TYPE_LABEL,
   approvalStatusLabel,
+  approvalTone,
   canCheckBuffer,
   fieldsFor,
   isDryRunReceipt,
@@ -271,17 +272,67 @@ describe("Buffer posts after approval", () => {
     ["draft_saved", "Draft in Buffer"],
     ["sending", "Sending from Buffer"],
     ["needs_approval", "Waiting in Buffer"],
-    ["created_in_buffer", "Accepted by Buffer"],
+    ["unknown", "Status unknown"],
+    ["created_in_buffer", "Status unknown"], // older rows: a guess from before the status was kept as reported
+    ["constructor", "Status unknown"],
     ["published", "Published"],
   ])("labels a post Buffer reports as %s: %s", (state, label) => {
-    expect(
-      approvalStatusLabel(
-        buffer({
-          status: "executed",
-          execution_result: { state, post_id: "p1" },
-        }),
-      ),
-    ).toBe(label);
+    const row = buffer({
+      status: "executed",
+      execution_result: { state, post_id: "p1" },
+    });
+    expect(approvalStatusLabel(row)).toBe(label);
+    // Green means confirmed, and only a published post is.
+    expect(approvalTone(row) === "ok").toBe(label === "Published");
+  });
+
+  it.each([null, {}, { state: null }, { post_id: "p1" }])(
+    "shows Status unknown for an old row whose receipt is %j",
+    (execution_result) => {
+      mocks.rows = [buffer({ status: "executed", execution_result })];
+      render(<ApprovalsBody />);
+      fireEvent.click(screen.getByText("Tell the team"));
+      const badges = screen.getAllByText("Status unknown");
+      expect(badges).toHaveLength(2); // the list row and the open post
+      for (const badge of badges) {
+        expect(badge.getAttribute("data-tone")).toBe("unknown");
+      }
+      expect(
+        screen.queryByText(/Accepted by Buffer|Published|Sent/),
+      ).toBeNull();
+    },
+  );
+
+  it("shows Status unknown when Buffer never confirmed the attempt", () => {
+    const lost = buffer({
+      status: "approved",
+      execution_result: { state: "outcome_unknown" },
+    });
+    expect(approvalStatusLabel(lost)).toBe("Status unknown");
+    expect(approvalTone(lost)).toBe("unknown");
+    expect(approvalStatusLabel(buffer({ status: "approved" }))).toBe(
+      "Approved",
+    );
+  });
+
+  it("dates the approval, not the publishing", () => {
+    mocks.rows = [
+      buffer({
+        status: "executed",
+        execution_result: { state: "published", post_id: "p1" },
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("Tell the team"));
+    expect(screen.getByText(/^Approved .*2026/)).toBeTruthy();
+    expect(screen.queryByText(/^Published .*2026/)).toBeNull();
+  });
+
+  it("does not file queued or unconfirmed posts under a tab called Sent", () => {
+    render(<ApprovalsBody />);
+    expect(screen.queryByRole("button", { name: "Sent" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Handled" }));
+    expect(mocks.statusArg).toBe("executed");
   });
 
   it("offers a read-back until Buffer says it was published", () => {

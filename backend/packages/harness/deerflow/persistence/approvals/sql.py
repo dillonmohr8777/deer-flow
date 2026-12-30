@@ -277,8 +277,11 @@ class PendingActionRepository:
             await session.commit()
         return rejected
 
-    async def _transition(self, action_id: str, uid: str, expected: str, **values: Any) -> dict | None:
+    async def _transition(self, action_id: str, uid: str, expected: str, *, seen: str | None = None, **values: Any) -> dict | None:
+        """``seen`` is the ``updated_at`` the caller based its change on; a row that changed since is left alone."""
         stmt = self._scope(update(PendingActionRow).where(PendingActionRow.id == action_id, PendingActionRow.status == expected), uid)
+        if seen is not None:
+            stmt = stmt.where(PendingActionRow.updated_at == datetime.fromisoformat(seen))
         stmt = stmt.values(updated_at=datetime.now(UTC), **values)
         async with self._sf() as session:
             result = await session.execute(stmt)
@@ -301,19 +304,20 @@ class PendingActionRepository:
         values: dict[str, Any] = {"target": new_target[:512], "payload": new_payload}
         if title is not None:
             values["title"] = title[:255]
-        return await self._transition(action_id, uid, "pending", **values)
+        return await self._transition(action_id, uid, "pending", seen=current["updated_at"], **values)
 
-    async def set_fact_check(self, action_id: str, fact_check: dict | None, *, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+    async def set_fact_check(self, action_id: str, fact_check: dict | None, *, seen: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
         """Replace the stored fact check of a still-pending action (used when an edit changes the claims)."""
         uid = resolve_user_id(user_id, method_name="PendingActionRepository.set_fact_check")
-        return await self._transition(action_id, uid, "pending", fact_check=fact_check)
+        return await self._transition(action_id, uid, "pending", seen=seen, fact_check=fact_check)
 
-    async def decide(self, action_id: str, *, approve: bool, decided_by: str, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+    async def decide(self, action_id: str, *, approve: bool, decided_by: str, seen: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
         uid = resolve_user_id(user_id, method_name="PendingActionRepository.decide")
         return await self._transition(
             action_id,
             uid,
             "pending",
+            seen=seen,
             status="approved" if approve else "rejected",
             decided_by=decided_by,
             decided_at=datetime.now(UTC),
@@ -369,16 +373,24 @@ class PendingActionRepository:
                 return None
         return await self.get(action_id, user_id=uid)
 
-    async def record_buffer_read_back(self, action_id: str, *, status: str, result: dict, error: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
-        """Update a settled Buffer row with what Buffer reports now. Never reopens a row or makes it publishable."""
+    async def record_buffer_read_back(self, action_id: str, *, status: str, result: dict, error: str | None = None, seen: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Update a settled Buffer row with what Buffer reports now. Never reopens a row or makes it publishable.
+
+        ``seen`` is the row's ``updated_at`` read before Buffer was asked. If the row changed since, nothing is
+        written and this returns ``None``, so a slow older answer cannot replace a newer one. A caller that does
+        not pass it is held to ``checked_at`` order instead.
+        """
         if status not in {"executed", "failed"}:
             raise ValueError("A Buffer read-back can only settle a row as executed or failed")
         uid = resolve_user_id(user_id, method_name="PendingActionRepository.record_buffer_read_back")
+        stored_check = PendingActionRow.execution_result["checked_at"].as_string()
+        not_newer = PendingActionRow.updated_at == datetime.fromisoformat(seen) if seen else or_(stored_check.is_(None), stored_check < str(result.get("checked_at") or ""))
         stmt = self._scope(
             update(PendingActionRow).where(
                 PendingActionRow.id == action_id,
                 PendingActionRow.action_type == "buffer_post",
                 PendingActionRow.status.in_(("executed", "failed")),
+                not_newer,
             ),
             uid,
         ).values(status=status, execution_result=result, error=error, updated_at=datetime.now(UTC))

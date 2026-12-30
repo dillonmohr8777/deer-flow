@@ -39,7 +39,7 @@ import {
   canCheckBuffer,
   fieldsFor,
   hasUnmappedPublishablePayloadKeys,
-  statusTone,
+  approvalTone,
   targetLabel,
 } from "./approvals-data";
 
@@ -196,7 +196,7 @@ export function ApprovalsBody() {
                       <span>{TYPE_LABEL[row.action_type]}</span>
                       <span>{row.agent_name ?? "Agent"}</span>
                     </span>
-                    <StatusTag tone={statusTone(row.status)}>
+                    <StatusTag tone={approvalTone(row)}>
                       {approvalStatusLabel(row)}
                     </StatusTag>
                   </button>
@@ -366,7 +366,7 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
             </Link>
           ) : null}
         </div>
-        <StatusTag tone={statusTone(approval.status)}>
+        <StatusTag tone={approvalTone(approval)}>
           {approvalStatusLabel(approval)}
         </StatusTag>
       </header>
@@ -576,7 +576,10 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         </div>
       ) : approval.decided_at ? (
         <p className={boardStyles.muted}>
-          {approvalStatusLabel(approval)}{" "}
+          {approval.action_type === "buffer_post" &&
+          approval.status !== "rejected"
+            ? "Approved" // this is the time of the decision, not of anything Buffer did
+            : approvalStatusLabel(approval)}{" "}
           {new Date(approval.decided_at).toLocaleString()}
         </p>
       ) : null}

@@ -5,8 +5,10 @@ All HTTP traffic is mocked via ``httpx.MockTransport`` (zero live network calls)
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -1809,3 +1811,354 @@ async def test_check_buffer_reads_back_late_failure_and_never_publishes(monkeypa
         env["BUFFER_WORKSPACE_CHANNELS"] = json.dumps({"another": ["ch_1"]})
         assert (await check()).status_code == 409  # the workspace lost the channel: no read either
     assert writes() == 1
+
+
+# --- Never show a better status than Buffer confirmed, and one approval makes at most one post ---------------
+
+
+def _interrupted_repo(sf, interrupt):
+    """Real repository whose first ``get`` is followed by someone else's change before the caller can act on it."""
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    class Interrupted(PendingActionRepository):
+        fired = False
+
+        async def get(self, action_id, **kwargs):
+            row = await super().get(action_id, **kwargs)
+            if not self.fired:
+                self.fired = True
+                await interrupt(PendingActionRepository(sf), row)
+            return row
+
+    return Interrupted(sf)
+
+
+def _create_handler(create: Any):
+    """Buffer double for one bound LinkedIn channel; ``create`` answers the createPost mutation."""
+
+    def _handler(request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+        if "GetOrganizations" in body["query"]:
+            return httpx.Response(200, json={"data": {"account": {"id": "a", "organizations": [{"id": "org_1", "name": "Org"}]}}})
+        if "GetChannels" in body["query"]:
+            return httpx.Response(200, json={"data": {"channels": [{"id": "ch_1", "name": "li", "service": "linkedin"}]}})
+        return create(request)
+
+    return _handler
+
+
+def _created(**post: Any) -> httpx.Response:
+    return httpx.Response(200, json={"data": {"createPost": {"__typename": "PostActionSuccess", "post": {"id": "post_1", **post}}}})
+
+
+def _inbox(monkeypatch, sf, transport, repo=None):
+    """The real approvals routes over a mocked Buffer. Returns the app, its repository and the live adapter."""
+    from fastapi import FastAPI
+    from org_isolation_fixtures import ORG_S
+
+    from app.gateway.auth_middleware import AuthMiddleware
+    from deerflow.persistence import engine as db_engine
+    from deerflow.persistence.approvals import PendingActionRepository
+    from deerflow.persistence.audit_events import AuditEventRepository
+
+    env = {"BUFFER_API_KEY": KEY, "BUFFER_WORKSPACE_CHANNELS": json.dumps({ORG_S: ["ch_1"]})}
+    adapter = BufferPublishAdapter(client_factory=lambda: BufferGraphQLClient(api_key=KEY, transport=transport), env_getter=lambda: env)
+    monkeypatch.setitem(approval_adapters.ADAPTERS, ACTION_TYPE, adapter)
+    monkeypatch.setattr(approvals, "BUFFER_ADAPTER", adapter)
+    monkeypatch.setattr(db_engine, "get_session_factory", lambda: sf)
+    app = FastAPI()
+    app.add_middleware(AuthMiddleware)
+    app.state.pending_action_repo, app.state.audit_repo = repo or PendingActionRepository(sf), AuditEventRepository(sf)
+    app.include_router(approvals.router)
+    return app, PendingActionRepository(sf), adapter
+
+
+async def _file_post(repo, text: str = "Only publish once") -> dict[str, Any]:
+    from org_isolation_fixtures import ORG_S
+
+    return await repo.create(action_type=ACTION_TYPE, target="ch_1", payload={"service": "linkedin", "text": text}, title="Post", user_id="storage-s", organization_id=ORG_S)
+
+
+async def _settled_post(repo, *, state: str = "scheduled", status: str = "executed", error: str | None = None) -> dict[str, Any]:
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    row = await _file_post(repo)
+    receipt = {"provider": "buffer", "channel_id": "ch_1", "post_id": "post_1", "state": state}
+    with acting_as(USER_C, ORG_S):
+        await repo.decide(row["id"], approve=True, decided_by=USER_C)
+        return await repo.record_outcome(row["id"], status=status, result=receipt, error=error)
+
+
+def _mutations(captured: list[dict[str, Any]]) -> int:
+    return sum("mutation" in call["body"]["query"] for call in captured)
+
+
+@async_test
+async def test_two_simultaneous_executions_make_one_post(monkeypatch, org_world):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    transport, captured = _mock_transport(_create_handler(lambda _request: _created(status="scheduled")))
+    _, repo, adapter = _inbox(monkeypatch, org_world, transport)
+    row = await _file_post(repo)
+    with acting_as(USER_C, ORG_S):
+        approved = await repo.decide(row["id"], approve=True, decided_by=USER_C)
+        both = await asyncio.gather(adapter.execute(approved), adapter.execute(approved))
+    assert _mutations(captured) == 1
+    assert sorted(outcome.status for outcome in both) == ["approved", "executed"]
+
+
+@async_test
+async def test_retry_after_a_lost_response_does_not_post_again(monkeypatch, org_world):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    def _lost(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("lost response", request=request)
+
+    transport, captured = _mock_transport(_create_handler(_lost))
+    _, repo, adapter = _inbox(monkeypatch, org_world, transport)
+    row = await _file_post(repo)
+    with acting_as(USER_C, ORG_S):
+        approved = await repo.decide(row["id"], approve=True, decided_by=USER_C)
+        for _ in range(2):
+            assert (await adapter.execute(approved)).detail["state"] == "outcome_unknown"
+    assert _mutations(captured) == 1
+
+
+@async_test
+@parametrize("mode", ["draft", "addToQueue"])
+@parametrize(("post", "post_status"), [({}, "unknown"), ({"status": None}, "unknown"), ({"status": "  "}, "unknown"), ({"status": "paused"}, "paused")])
+async def test_missing_or_unfamiliar_buffer_status_is_unknown_not_guessed(mode: str, post: dict, post_status: str):
+    transport, _ = _mock_transport(_create_handler(lambda _request: _created(dueAt=None, externalLink=None, **post)))
+    adapter = BufferPublishAdapter(client_factory=lambda: BufferGraphQLClient(api_key=KEY, transport=transport), env_getter=_live_env, claim_execution=_one_shot_claimer())
+    outcome = await adapter.execute(_action(target="ch_1", payload={"service": "linkedin", "text": "Draft requested", "mode": mode}))
+    assert (outcome.status, outcome.detail["state"], outcome.detail["post_status"], outcome.detail["post_id"]) == ("executed", "unknown", post_status, "post_1")
+
+
+@async_test
+async def test_requested_time_is_not_recorded_as_buffers_time():
+    transport, _ = _mock_transport(_create_handler(lambda _request: _created(status="scheduled", dueAt=None)))
+    adapter = BufferPublishAdapter(client_factory=lambda: BufferGraphQLClient(api_key=KEY, transport=transport), env_getter=_live_env, claim_execution=_one_shot_claimer())
+    outcome = await adapter.execute(_action(target="ch_1", payload={"service": "linkedin", "text": "Later", "mode": "customScheduled", "due_at": "2027-12-01T12:00:00Z"}))
+    assert (outcome.detail["state"], outcome.detail["due_at"]) == ("scheduled", None)
+
+
+@async_test
+async def test_old_buffer_answer_does_not_overwrite_a_newer_failure(org_world):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    repo = PendingActionRepository(org_world)
+    row = await _settled_post(repo)
+    receipt = row["execution_result"]
+    with acting_as(USER_C, ORG_S):
+        failed = {**receipt, "state": "publish_error", "checked_at": "2026-12-30T10:02:00+00:00"}
+        assert await repo.record_buffer_read_back(row["id"], status="failed", result=failed, error="failed")
+        for late in ({**receipt, "checked_at": "2026-12-30T10:01:00+00:00"}, receipt):  # older, and undated
+            assert await repo.record_buffer_read_back(row["id"], status="executed", result=late) is None
+        now = await repo.get(row["id"])
+        assert (now["status"], now["error"], now["execution_result"]) == ("failed", "failed", failed)
+
+
+@async_test
+async def test_read_back_is_tied_to_the_version_read_before_asking(org_world):  # noqa: F811
+    """Clocks can disagree between servers, so a later ``checked_at`` must not rescue an answer to an old version."""
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    repo = PendingActionRepository(org_world)
+    row = await _settled_post(repo)
+    receipt = row["execution_result"]
+    with acting_as(USER_C, ORG_S):
+        failed = await repo.record_buffer_read_back(row["id"], status="failed", result={**receipt, "checked_at": "2026-12-30T10:00:00+00:00"}, error="failed", seen=row["updated_at"])
+        assert failed["status"] == "failed"
+        fast_clock = {**receipt, "checked_at": "2026-12-30T23:00:00+00:00"}
+        assert await repo.record_buffer_read_back(row["id"], status="executed", result=fast_clock, seen=row["updated_at"]) is None
+        assert (await repo.get(row["id"]))["error"] == "failed"
+        assert (await repo.record_buffer_read_back(row["id"], status="executed", result=fast_clock, seen=failed["updated_at"]))["status"] == "executed"
+
+
+@async_test
+@parametrize(
+    ("first", "second"),
+    [
+        pytest.param("scheduled", "error", id="slow-old-queued-answer"),
+        pytest.param("error", "scheduled", id="slow-answer-is-the-newer-failure"),
+    ],
+)
+async def test_overlapping_checks_end_on_what_buffer_says_last(monkeypatch, org_world, first: str, second: str):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_A, USER_C, auth_headers
+
+    asked, release = asyncio.Event(), asyncio.Event()
+    answers = [first, second, "error"]
+    reads: list[str] = []
+    asked_at: list[str] = []
+
+    async def _buffer(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert "mutation" not in body["query"]
+        status = answers[len(reads)]
+        reads.append(status)
+        asked_at.append(datetime.now(UTC).isoformat())
+        if len(reads) == 1:
+            asked.set()
+            await release.wait()
+        error = {"message": "Page access was removed"} if status == "error" else None
+        return httpx.Response(200, json={"data": {"post": {"id": "post_1", "status": status, "channelId": "ch_1", "error": error}}})
+
+    app, repo, _ = _inbox(monkeypatch, org_world, httpx.MockTransport(_buffer))
+    row = await _settled_post(repo)
+    url = f"/api/approvals/{row['id']}/check-buffer"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(client.post(url, headers=auth_headers(USER_C, ORG_S)))
+        await asyncio.wait_for(asked.wait(), 5)
+        assert (await client.post(url, headers=auth_headers(USER_A, ORG_S))).status_code == 200
+        release.set()
+        shown = (await slow).json()
+        stored = (await client.get(f"/api/approvals/{row['id']}", headers=auth_headers(USER_C, ORG_S))).json()
+    assert reads == answers  # the slow check threw its answer away and asked again
+    assert stored["execution_result"]["checked_at"] <= asked_at[-1]  # dated from the question, so an answer never looks newer than it is
+    for view in (shown, stored):
+        assert (view["status"], view["execution_result"]["state"]) == ("failed", "publish_error")
+        assert "Page access was removed" in view["error"]
+
+
+@async_test
+async def test_check_gives_up_without_writing_when_the_row_keeps_changing(monkeypatch, org_world):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, auth_headers
+
+    reads = 0
+
+    async def _buffer(_request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        reads += 1
+        current = await repo.get(row["id"])
+        assert await repo.record_buffer_read_back(row["id"], status="failed", result=current["execution_result"], error=f"other check {reads}", seen=current["updated_at"])
+        return httpx.Response(200, json={"data": {"post": {"id": "post_1", "status": "sent", "channelId": "ch_1"}}})
+
+    app, repo, _ = _inbox(monkeypatch, org_world, httpx.MockTransport(_buffer))
+    row = await _settled_post(repo)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post(f"/api/approvals/{row['id']}/check-buffer", headers=auth_headers(USER_C, ORG_S))).status_code == 409
+        stored = (await client.get(f"/api/approvals/{row['id']}", headers=auth_headers(USER_C, ORG_S))).json()
+    assert (reads, stored["status"], stored["error"]) == (3, "failed", "other check 3")
+
+
+@async_test
+@parametrize(
+    ("before", "after"),
+    [
+        (("executed", "scheduled", None), ("executed", "unknown", "Buffer no longer has this post")),
+        (("failed", "publish_error", "Page access was removed"), ("failed", "publish_error", "Page access was removed")),
+    ],
+)
+async def test_post_missing_from_buffer_never_keeps_or_gains_a_good_status(monkeypatch, org_world, before: tuple, after: tuple):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, auth_headers
+
+    # The exact answer Buffer's live API gives for a post id it does not have (read Dec 30, 2026).
+    gone = {"errors": [{"message": "Post not found", "path": ["post"], "extensions": {"code": "NOT_FOUND"}}], "data": None}
+    transport, _ = _mock_transport(lambda _request, _body: httpx.Response(200, json=gone))
+    app, repo, _ = _inbox(monkeypatch, org_world, transport)
+    row = await _settled_post(repo, status=before[0], state=before[1], error=before[2])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"/api/approvals/{row['id']}/check-buffer", headers=auth_headers(USER_C, ORG_S))
+    body = response.json()
+    assert (response.status_code, body["status"], body["execution_result"]["state"], body["execution_result"]["post_id"]) == (200, *after[:2], "post_1")
+    assert body["error"].startswith(after[2])
+
+
+@async_test
+async def test_an_edit_based_on_an_old_read_does_not_undo_a_newer_edit(org_world):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    async def _other_editor(repo, row):
+        await repo.edit(row["id"], payload={**row["payload"], "text": "Newer words"})
+
+    repo = PendingActionRepository(org_world)
+    row = await _file_post(repo)
+    with acting_as(USER_C, ORG_S):
+        assert await _interrupted_repo(org_world, _other_editor).edit(row["id"], title="New title") is None
+        assert (await repo.get(row["id"]))["payload"]["text"] == "Newer words"
+
+
+@async_test
+@parametrize("already_edited", [False, True])
+async def test_approval_only_covers_the_text_that_was_checked(monkeypatch, org_world, already_edited: bool):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as, auth_headers
+
+    async def _other_editor(repo, row):
+        await repo.edit(row["id"], payload={**row["payload"], "text": "Rated 5 stars by 4,900 customers"})
+
+    transport, captured = _mock_transport(_create_handler(lambda _request: _created(status="scheduled")))
+    app, repo, _ = _inbox(monkeypatch, org_world, transport, repo=_interrupted_repo(org_world, _other_editor))
+    row = await _file_post(repo)
+    if already_edited:  # an edited row is fact-checked again on approval, which writes to it first
+        with acting_as(USER_C, ORG_S):
+            await repo.edit(row["id"], payload={**row["payload"], "text": "We grew sales 37% in 2026"})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(f"/api/approvals/{row['id']}/approve", headers=auth_headers(USER_C, ORG_S))
+        assert (first.status_code, _mutations(captured)) == (409, 0)
+        second = await client.post(f"/api/approvals/{row['id']}/approve", headers=auth_headers(USER_C, ORG_S))
+        assert (second.status_code, _mutations(captured)) == (200, 1)
+    assert second.json()["fact_check"]["claims"]  # the newer words were checked before they went out
+
+
+@async_test
+async def test_autopilot_leaves_a_post_edited_after_its_fact_check_to_a_person(monkeypatch, org_world, tmp_path):  # noqa: F811
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from deerflow.approvals import AdapterOutcome, autonomy
+    from deerflow.persistence.approvals import PendingActionRepository
+
+    monkeypatch.setattr(autonomy, "can_auto_execute", lambda *_args, **_kwargs: (True, "ok"))
+    ran: list[str] = []
+
+    async def _execute(action: dict[str, Any]) -> AdapterOutcome:
+        ran.append(action["payload"]["text"])
+        return AdapterOutcome("executed", {"state": "scheduled"})
+
+    repo = PendingActionRepository(org_world)
+    row = await _file_post(repo)
+    with acting_as(USER_C, ORG_S):
+        await repo.edit(row["id"], payload={**row["payload"], "text": "Never fact-checked"})
+        _, auto_ran = await autonomy.maybe_auto_execute_proposal(repo, row, organization_id=ORG_S, fact_check_gate="pass", executor=_execute, base_dir=tmp_path)
+        assert (auto_ran, ran, (await repo.get(row["id"]))["status"]) == (False, [], "pending")
+
+
+@async_test
+async def test_calendar_and_chat_say_what_buffer_confirmed(monkeypatch, org_world):  # noqa: F811
+    from types import SimpleNamespace
+
+    from org_isolation_fixtures import ORG_S, USER_C, acting_as
+
+    from app.gateway.routers import publishing
+    from deerflow.approvals import autonomy
+    from deerflow.persistence.approvals import PendingActionRepository
+    from deerflow.tools.builtins.propose_action_tool import propose_action
+
+    repo = PendingActionRepository(org_world)
+    pending = await _file_post(repo)
+    queued = await _settled_post(repo)
+    blank = await _file_post(repo)
+    monkeypatch.setattr("app.gateway.deps.get_pending_action_repo", lambda _request: repo)
+    monkeypatch.setattr(publishing, "get_current_user_from_request", _anyone)
+    with acting_as(USER_C, ORG_S):
+        await repo.decide(blank["id"], approve=True, decided_by=USER_C)
+        await repo.record_outcome(blank["id"], status="executed", result={})
+        calendar = await publishing.get_social_calendar.__wrapped__(SimpleNamespace(), limit=10)
+        assert {item["id"]: item["state"] for item in calendar["items"]} == {pending["id"]: None, queued["id"]: "scheduled", blank["id"]: "unknown"}
+
+        async def _auto(_repo, row, **_kwargs):
+            return {**row, "status": "executed", "execution_result": {"state": "unknown"}}, True
+
+        monkeypatch.setattr(autonomy, "maybe_auto_execute_proposal", _auto)
+        said = json.loads(
+            await propose_action.coroutine(runtime=SimpleNamespace(context={}, state={}), action_type=ACTION_TYPE, target="ch_1", payload={"service": "linkedin", "text": "Hello"}, title="Post")
+        )
+    assert said["execution_result"]["state"] == "unknown" and "not status" in said["note"]
+
+
+async def _anyone(_request: Any) -> None:
+    return None

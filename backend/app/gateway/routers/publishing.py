@@ -550,6 +550,8 @@ async def get_social_calendar(
                 "platform": platform,
                 "title": row.get("title") or "",
                 "status": row.get("status") or "pending",
+                # "executed" only means the provider took it. This says what the provider confirmed.
+                "state": (row.get("execution_result") or {}).get("state") or ("unknown" if row.get("status") == "executed" else None),
                 "scheduled_for": scheduled_for,
                 "text_preview": str(payload.get("text") or payload.get("summary") or payload.get("comment") or payload.get("answer") or "")[:240],
                 "target": row.get("target") or "",

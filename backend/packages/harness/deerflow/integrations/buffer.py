@@ -1076,8 +1076,11 @@ _RECEIPT_STATES: dict[str, str] = {
 
 
 def receipt_state_for(post_status: str) -> str:
-    """MomoBot's receipt state for a Buffer post status. Only ``published`` means the post is public."""
-    return _RECEIPT_STATES.get(post_status.strip().lower(), "created_in_buffer")
+    """MomoBot's receipt state for a Buffer post status. Only ``published`` means the post is public.
+
+    A missing or unfamiliar status is ``unknown``: never guess one from what was requested.
+    """
+    return _RECEIPT_STATES.get(post_status.strip().lower(), "unknown")
 
 
 class BufferGraphQLClient:
@@ -1249,9 +1252,18 @@ class BufferGraphQLClient:
                 )
         return channels
 
-    async def get_post(self, post_id: str) -> dict[str, Any]:
-        """Read one post back from Buffer: what happened to it after it was accepted. Never writes."""
-        data, _, _ = await self._post_graphql(GET_POST_QUERY, {"input": {"id": post_id}})
+    async def get_post(self, post_id: str) -> dict[str, Any] | None:
+        """Read one post back from Buffer: what happened to it after it was accepted. Never writes.
+
+        ``None`` means Buffer answered that it has no such post, for example because someone deleted it there.
+        """
+        try:
+            data, _, _ = await self._post_graphql(GET_POST_QUERY, {"input": {"id": post_id}})
+        except BufferGraphQLError as exc:
+            extensions = [err.get("extensions") for err in exc.errors if isinstance(err, dict)]
+            if any(isinstance(ext, dict) and ext.get("code") == "NOT_FOUND" for ext in extensions):
+                return None
+            raise
         post = data.get("post")
         if not isinstance(post, dict) or str(post.get("id") or "") != post_id or not str(post.get("status") or "").strip():
             raise BufferAPIError("Buffer post response did not match the requested post")
@@ -1324,9 +1336,7 @@ class BufferGraphQLClient:
                 raise BufferOutcomeUnknownError(
                     "Buffer PostActionSuccess response missing post.id after mutation; check Buffer before retrying"
                 )
-            raw_post_status = str(post.get("status") or "").strip().lower()
-            resolved_post_status = raw_post_status or ("draft" if request.save_to_draft else "scheduled")
-            receipt_state = receipt_state_for(raw_post_status) if raw_post_status or not request.save_to_draft else "draft_saved"
+            post_status = str(post.get("status") or "").strip().lower() or "unknown"
             return BufferPostResult(
                 provider="buffer",
                 channel_id=request.channel_id,
@@ -1335,10 +1345,10 @@ class BufferGraphQLClient:
                 scheduling_type=request.scheduling_type,
                 save_to_draft=request.save_to_draft,
                 dry_run=False,
-                status=receipt_state,
+                status=receipt_state_for(post_status),
                 post_id=str(post["id"]),
-                post_status=resolved_post_status,
-                due_at=str(post["dueAt"]) if post.get("dueAt") else request.due_at,
+                post_status=post_status,
+                due_at=str(post["dueAt"]) if post.get("dueAt") else None,
                 external_link=str(post["externalLink"]) if post.get("externalLink") else None,
                 http_status=http_status,
                 elapsed_ms=elapsed_ms,

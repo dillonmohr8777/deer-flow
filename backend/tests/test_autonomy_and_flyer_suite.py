@@ -872,7 +872,7 @@ async def test_autopilot_auto_executes_proposals_and_kill_switch_halts_scheduler
         def __init__(self) -> None:
             self.rows: dict[str, dict] = {}
 
-        async def decide(self, action_id: str, *, approve: bool, decided_by: str):
+        async def decide(self, action_id: str, *, approve: bool, decided_by: str, seen: str | None = None):
             row = self.rows.get(action_id)
             if row is None or row["status"] != "pending":
                 return None

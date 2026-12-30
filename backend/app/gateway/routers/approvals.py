@@ -133,6 +133,9 @@ class LoopFilingRequest(BaseModel):
     evidence: list[EvidenceIn] = Field(default_factory=list, max_length=20)
 
 
+CHANGED_DETAIL = "This action was already decided or was just edited. Reload it and try again."
+
+
 def _not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Approval not found")
 
@@ -262,14 +265,17 @@ async def edit_approval(action_id: str, body: ApprovalEditRequest, request: Requ
     except InvalidPayloadError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if row is None:
-        raise HTTPException(status_code=409, detail="Only a pending action can be edited")
+        raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
     return await _out(row, request)
 
 
-async def _recheck_if_edited(repo, row: dict) -> None:
-    """Fact-check an edited payload before it is approved: contradicted refuses, unsupported updates the stored flag."""
+async def _recheck_if_edited(repo, row: dict) -> dict:
+    """Fact-check an edited payload before it is approved: contradicted refuses, unsupported updates the stored flag.
+
+    Returns the exact row that was checked, so the approval can be tied to it.
+    """
     if row["status"] != "pending" or row["payload"] == row["original_payload"]:
-        return
+        return row
     stored = row.get("fact_check") or {}
     evidence = [Evidence(str(e.get("source", "")), str(e.get("text", ""))) for e in stored.get("evidence", []) if isinstance(e, dict)]
     report = verify_draft(draft_text(row["title"], row["payload"]), evidence)
@@ -278,7 +284,10 @@ async def _recheck_if_edited(repo, row: dict) -> None:
         raise HTTPException(status_code=422, detail="The edited text contradicts evidence from the original run: " + "; ".join(f'"{c["text"]}" ({c["reason"]})' for c in bad) + ". Fix or remove those claims, then approve again.")
     new = {**report.to_dict(), "evidence": stored.get("evidence", [])} if report.claims else None
     if new != row.get("fact_check"):
-        await repo.set_fact_check(row["id"], new)
+        row = await repo.set_fact_check(row["id"], new, seen=row["updated_at"])
+        if row is None:
+            raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
+    return row
 
 
 async def _record_correction(repo, approved: dict, reviewer: str) -> None:
@@ -334,10 +343,10 @@ async def approve_action(action_id: str, request: Request) -> ApprovalResponse:
             await _audit(request, "approvals.executed", authority.decider, action_id, "success" if outcome.status != "failed" else "failure", {**details, "status": outcome.status, "error": outcome.error})
             return await _out(settled or {**approved, "execution_result": {"state": "outcome_unknown"}, "error": "Composio outcome could not be settled; reconcile before any new proposal"}, request)
     reviewer = await _require_reviewer(request)
-    await _recheck_if_edited(repo, current)
-    approved = await repo.decide(action_id, approve=True, decided_by=reviewer)
+    checked = await _recheck_if_edited(repo, current)
+    approved = await repo.decide(action_id, approve=True, decided_by=reviewer, seen=checked["updated_at"])
     if approved is None:
-        raise HTTPException(status_code=409, detail="This action was already decided")
+        raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
     await _audit(request, "approvals.approved", reviewer, action_id, "success", {"action_type": approved["action_type"], "target": approved["target"]})
     await _record_correction(repo, approved, reviewer)
     outcome = await execute_approved(approved)
@@ -352,21 +361,26 @@ async def check_buffer_post(action_id: str, request: Request) -> ApprovalRespons
     """Read a Buffer post back and record what Buffer says now. Publishes nothing."""
     reviewer = await _require_reviewer(request)
     repo = get_pending_action_repo(request)
-    row = await repo.get(action_id)
-    if row is None:
-        raise _not_found()
-    if row["action_type"] != BUFFER_POST_ACTION_TYPE or row["status"] not in {"executed", "failed"} or not (row.get("execution_result") or {}).get("post_id"):
-        raise HTTPException(status_code=409, detail="There is no Buffer post to check for this action")
-    try:
-        outcome = await BUFFER_ADAPTER.read_back(row)
-    except InvalidPayloadError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except BufferError as exc:
-        logger.warning("Buffer read-back failed for %s: %s", action_id, type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Buffer did not answer, so the last known status is unchanged. Try again.") from exc
-    settled = await repo.record_buffer_read_back(action_id, status=outcome.status, result=outcome.detail, error=outcome.error)
-    if settled is None:
-        raise HTTPException(status_code=409, detail="This action changed while Buffer was being checked")
+    for _ in range(3):
+        row = await repo.get(action_id)
+        if row is None:
+            raise _not_found()
+        if row["action_type"] != BUFFER_POST_ACTION_TYPE or row["status"] not in {"executed", "failed"} or not (row.get("execution_result") or {}).get("post_id"):
+            raise HTTPException(status_code=409, detail="There is no Buffer post to check for this action")
+        try:
+            outcome = await BUFFER_ADAPTER.read_back(row)
+        except InvalidPayloadError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BufferError as exc:
+            logger.warning("Buffer read-back failed for %s: %s", action_id, type(exc).__name__)
+            raise HTTPException(status_code=502, detail="Buffer did not answer, so the last known status is unchanged. Try again.") from exc
+        settled = await repo.record_buffer_read_back(action_id, status=outcome.status, result=outcome.detail, error=outcome.error, seen=row["updated_at"])
+        if settled is not None:
+            break
+        # Another check stored its answer while this one was waiting, and either could be the older one. Drop this
+        # answer, reload the row and ask again: that answer is newer than everything stored.
+    else:
+        raise HTTPException(status_code=409, detail="This post is being checked by someone else, so nothing was changed. Try again.")
     await _audit(request, "approvals.buffer_checked", reviewer, action_id, "success" if outcome.status != "failed" else "failure", {"status": outcome.status, "state": outcome.detail.get("state")})
     return await _out(settled, request)
 

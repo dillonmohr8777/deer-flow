@@ -111,6 +111,7 @@ async def propose_action(
                 "fact_check_gate": gate,
                 "execution_result": settled.get("execution_result"),
                 "error": settled.get("error"),
+                **({"note": "Report execution_result.state, not status. The post is public only when state is 'published'; 'unknown' means Buffer has not confirmed anything."} if action_type == "buffer_post" else {}),
             }
         )
     return json.dumps({"status": "pending_approval", "id": row["id"], "fact_check_gate": gate, "note": "Waiting for the owner to approve in the Approvals inbox. Nothing has been sent."})

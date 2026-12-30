@@ -36,7 +36,8 @@ export const STATUS_FILTERS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "pending", label: STATUS_LABEL.pending },
-  { value: "executed", label: STATUS_LABEL.executed },
+  // Not "Sent": this tab also holds Buffer posts that are only queued, drafted or unconfirmed.
+  { value: "executed", label: "Handled" },
   { value: "approved", label: STATUS_LABEL.approved },
   { value: "failed", label: STATUS_LABEL.failed },
   { value: "rejected", label: STATUS_LABEL.rejected },
@@ -82,6 +83,28 @@ const BUFFER_STATE_LABEL: Record<string, string> = {
   draft_saved: "Draft in Buffer",
   needs_approval: "Waiting in Buffer",
 };
+
+/** What Buffer has confirmed about a post it was asked to create; ``unknown`` until a read says otherwise. */
+function bufferState(approval: Approval): string | null {
+  if (approval.action_type !== "buffer_post") return null;
+  const state = approval.execution_result?.state;
+  if (approval.status === "executed") {
+    return typeof state === "string" && Object.hasOwn(BUFFER_STATE_LABEL, state)
+      ? state
+      : "unknown";
+  }
+  return approval.status === "approved" && state === "outcome_unknown"
+    ? "unknown"
+    : null;
+}
+
+/** Badge colour. Green is for a confirmed result, so a Buffer post earns it only once Buffer says it went out. */
+export function approvalTone(approval: Approval): StatusTone {
+  const state = bufferState(approval);
+  if (state === null) return statusTone(approval.status);
+  if (state === "unknown") return "unknown";
+  return state === "published" ? "ok" : "active";
+}
 
 /** A settled Buffer post whose real outcome can still be read back from Buffer. */
 export function canCheckBuffer(approval: Approval): boolean {
@@ -135,15 +158,9 @@ export function approvalStatusLabel(approval: Approval): string {
   ) {
     return "Published in portal";
   }
-  if (
-    approval.action_type === "buffer_post" &&
-    approval.status === "executed"
-  ) {
-    const state = approval.execution_result?.state;
-    return (
-      (typeof state === "string" ? BUFFER_STATE_LABEL[state] : undefined) ??
-      "Accepted by Buffer"
-    );
+  const buffer = bufferState(approval);
+  if (buffer !== null) {
+    return BUFFER_STATE_LABEL[buffer] ?? "Status unknown";
   }
   if (
     (approval.action_type === "gbp_review_reply" ||
