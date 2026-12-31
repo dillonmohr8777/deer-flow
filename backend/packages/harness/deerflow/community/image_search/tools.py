@@ -3,13 +3,11 @@ Image Search Tool - Search images using DuckDuckGo for reference in image genera
 """
 
 import json
-import logging
 
 from langchain.tools import tool
 
+from deerflow.community.search_failure import SearchFailedError, run_ddgs, search_failed_result
 from deerflow.config import get_app_config
-
-logger = logging.getLogger(__name__)
 
 
 def _search_images(
@@ -38,40 +36,29 @@ def _search_images(
         license_image: License filter
 
     Returns:
-        List of search results
+        List of search results, empty only when there was truly nothing to find
+
+    Raises:
+        SearchFailedError: The search did not complete.
     """
-    try:
-        from ddgs import DDGS
-    except ImportError:
-        logger.error("ddgs library not installed. Run: pip install ddgs")
-        return []
+    kwargs = {
+        "region": region,
+        "safesearch": safesearch,
+        "max_results": max_results,
+    }
 
-    ddgs = DDGS(timeout=30)
+    if size:
+        kwargs["size"] = size
+    if color:
+        kwargs["color"] = color
+    if type_image:
+        kwargs["type_image"] = type_image
+    if layout:
+        kwargs["layout"] = layout
+    if license_image:
+        kwargs["license_image"] = license_image
 
-    try:
-        kwargs = {
-            "region": region,
-            "safesearch": safesearch,
-            "max_results": max_results,
-        }
-
-        if size:
-            kwargs["size"] = size
-        if color:
-            kwargs["color"] = color
-        if type_image:
-            kwargs["type_image"] = type_image
-        if layout:
-            kwargs["layout"] = layout
-        if license_image:
-            kwargs["license_image"] = license_image
-
-        results = ddgs.images(query, **kwargs)
-        return list(results) if results else []
-
-    except Exception as e:
-        logger.error(f"Failed to search images: {e}")
-        return []
+    return run_ddgs("images", query, **kwargs)
 
 
 @tool("image_search", parse_docstring=True)
@@ -112,15 +99,18 @@ def image_search_tool(
     if config is not None and "max_results" in config.model_extra:
         max_results = config.model_extra.get("max_results", max_results)
 
-    results = _search_images(
-        query=query,
-        max_results=max_results,
-        size=size,
-        color=color,
-        type_image=type_image,
-        layout=layout,
-        license_image=license_image,
-    )
+    try:
+        results = _search_images(
+            query=query,
+            max_results=max_results,
+            size=size,
+            color=color,
+            type_image=type_image,
+            layout=layout,
+            license_image=license_image,
+        )
+    except SearchFailedError:
+        return search_failed_result("Image search", query)
 
     if not results:
         return json.dumps({"error": "No images found", "query": query}, ensure_ascii=False)

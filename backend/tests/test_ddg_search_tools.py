@@ -89,7 +89,7 @@ def test_search_text_time_range_replaces_auto_with_filter_capable_backends(monke
 
         def text(self, query: str, **kwargs):
             calls.update(kwargs)
-            return []
+            return [{"title": "Result", "href": "https://example.com", "body": "Snippet"}]
 
     monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=FakeDDGS))
 
@@ -121,7 +121,7 @@ def test_search_text_time_range_excludes_explicit_filter_agnostic_backends(
 
         def text(self, query: str, **kwargs):
             calls.update(kwargs)
-            return []
+            return [{"title": "Result", "href": "https://example.com", "body": "Snippet"}]
 
     monkeypatch.setitem(sys.modules, "ddgs", SimpleNamespace(DDGS=FakeDDGS))
 
