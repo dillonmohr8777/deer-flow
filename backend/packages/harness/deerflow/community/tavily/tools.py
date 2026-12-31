@@ -1,10 +1,27 @@
 import json
+import logging
 
 from langchain.tools import tool
 from tavily import TavilyClient
+from tavily.errors import ForbiddenError, InvalidAPIKeyError, MissingAPIKeyError, UsageLimitExceededError
 
+from deerflow.community.ddg_search.tools import web_search_tool as free_web_search_tool
+from deerflow.community.search_failure import search_failed_result
 from deerflow.community.search_time_range import SearchTimeRange
 from deerflow.config import get_app_config
+
+logger = logging.getLogger(__name__)
+
+# The SDK waits 60 seconds. With a backup ready, a person should not wait that long.
+_SECONDS_BEFORE_BACKUP = 15
+
+# What staff read in the log. The error's own text can hold the key or the search, so it is never logged.
+_WHY = {
+    MissingAPIKeyError: "no key is set",
+    InvalidAPIKeyError: "the key was refused",
+    ForbiddenError: "the plan's searches are used up, or access is blocked",
+    UsageLimitExceededError: "too many searches at once",
+}
 
 
 def _get_tavily_client(tool_name: str = "web_search") -> TavilyClient:
@@ -15,21 +32,14 @@ def _get_tavily_client(tool_name: str = "web_search") -> TavilyClient:
     return TavilyClient(api_key=api_key)
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> str:
-    """Search the web.
-
-    Args:
-        query: The query to search for.
-        time_range: Optional relative publication/update window. Use only when the request requires recent results.
-    """
+def _search(query: str, time_range: SearchTimeRange | None, **search_kwargs: object) -> dict:
     config = get_app_config().get_tool_config("web_search")
     max_results = 5
     if config is not None and "max_results" in config.model_extra:
         max_results = config.model_extra.get("max_results")
 
     client = _get_tavily_client()
-    search_kwargs: dict[str, object] = {"max_results": max_results}
+    search_kwargs["max_results"] = max_results
     if config is not None:
         for key in ("include_domains", "exclude_domains"):
             if key in config.model_extra:
@@ -38,8 +48,11 @@ def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> st
         search_kwargs["include_domains_mode"] = "filter"
     if time_range is not None:
         search_kwargs["time_range"] = time_range
-    res = client.search(query, **search_kwargs)
-    normalized_results = [
+    return client.search(query, **search_kwargs)
+
+
+def _normalize(res: dict) -> list[dict]:
+    return [
         {
             "title": result["title"],
             "url": result["url"],
@@ -47,8 +60,41 @@ def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> st
         }
         for result in res["results"]
     ]
-    json_results = json.dumps(normalized_results, indent=2, ensure_ascii=False)
-    return json_results
+
+
+@tool("web_search", parse_docstring=True)
+def web_search_tool(query: str, time_range: SearchTimeRange | None = None) -> str:
+    """Search the web.
+
+    Args:
+        query: The query to search for.
+        time_range: Optional relative publication/update window. Use only when the request requires recent results.
+    """
+    return json.dumps(_normalize(_search(query, time_range)), indent=2, ensure_ascii=False)
+
+
+@tool("web_search", parse_docstring=True)
+def web_search_with_backup_tool(query: str, time_range: SearchTimeRange | None = None) -> str:
+    """Search the web for information. Use this tool to find current information, news, articles, and facts from the internet.
+
+    Args:
+        query: Search keywords describing what you want to find. Be specific for better results.
+        time_range: Optional relative publication/update window. Use only when the request requires recent results.
+    """
+    try:
+        results = _normalize(_search(query, time_range, timeout=_SECONDS_BEFORE_BACKUP))
+        if any(result["url"] for result in results):
+            return json.dumps(results, indent=2, ensure_ascii=False)
+        why = "no usable results"
+    except Exception as e:
+        why = _WHY.get(type(e), type(e).__name__)
+    logger.warning("Tavily did not answer a web search: %s", why)
+
+    config = get_app_config().get_tool_config("web_search")
+    if config is not None and (config.model_extra.get("include_domains") or config.model_extra.get("exclude_domains")):
+        # The free search cannot honor a source restriction, so do not widen it.
+        return search_failed_result(query)
+    return free_web_search_tool.func(query=query, time_range=time_range)
 
 
 @tool("web_fetch", parse_docstring=True)

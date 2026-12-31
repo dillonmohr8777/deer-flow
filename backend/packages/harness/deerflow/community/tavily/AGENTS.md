@@ -14,3 +14,13 @@ in `backend/tests/test_tavily_tools.py` pin SDK arguments and the tool schema.
 For non-empty `include_domains`, explicitly send `include_domains_mode="filter"`
 through the SDK's keyword arguments; inclusion must restrict sources rather than
 boost them. Omit the mode when the include list is absent or empty.
+
+`web_search_with_backup_tool` is a second `web_search` entry, off unless `use:`
+names it: Tavily for 15 seconds, then `ddg_search`, then `search_failed_result`.
+Any exception moves on, including a missing key and the 429, 432 and 433 limits,
+and so does a reply with no linked result. It never says "No results found".
+Staff get one warning per fallback, worded by `_WHY`; never log the SDK's error
+text, which can hold the key or the query.
+A configured domain restriction skips the backup, which cannot honor it.
+`backend/tests/test_search_with_backup.py` pins this with both real libraries and
+fake HTTP clients.
