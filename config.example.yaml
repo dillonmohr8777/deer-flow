@@ -978,6 +978,14 @@ tools:
   #   # exclude_domains: []
   #   # api_key: $TAVILY_API_KEY  # Set if needed
 
+  # Tavily with the free search as backup (requires TAVILY_API_KEY in the environment).
+  # Tries Tavily for 15 seconds, then DuckDuckGo, then says it could not search.
+  # A missing key or a used-up plan also goes to DuckDuckGo. Off unless this replaces the entry above.
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.tavily.tools:web_search_with_backup_tool
+  #   max_results: 5
+
   # Web search tool (uses InfoQuest, requires InfoQuest API key)
   # - name: web_search
   #   group: web
