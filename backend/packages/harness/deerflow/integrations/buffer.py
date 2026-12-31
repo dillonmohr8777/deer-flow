@@ -1102,9 +1102,10 @@ def buffer_delivery(row: Mapping[str, Any]) -> str | None:
         return None
     state = receipt.get("state")
     raw_id = receipt.get("post_id")
-    post_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    any_id = str(raw_id or "").strip()
+    post_id = any_id if isinstance(raw_id, str) else ""  # only text names a post, but anything here contradicts a practice run
     said = str(receipt.get("post_status") or "").strip().lower()
-    if status == "approved" and (not receipt or (state == "dry_run" and not post_id and not said)):
+    if status == "approved" and (not receipt or (state == "dry_run" and not any_id and not said)):
         return state
     payload = row.get("payload") or {}
     channel = str(row.get("target") or payload.get("channel_id") or payload.get("channelId") or "").strip()

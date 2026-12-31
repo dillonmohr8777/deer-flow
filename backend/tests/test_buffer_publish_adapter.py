@@ -2199,6 +2199,12 @@ def test_a_receipt_from_another_network_proves_nothing(approved: str, sent: str 
     assert buffer_delivery(row) == ("published" if same else "unknown")
 
 
+@parametrize("post_id, answer", [(..., "dry_run"), (None, "dry_run"), (" ", "dry_run"), ("p", "unknown"), ({"value": None}, "unknown"), (["p"], "unknown"), (7, "unknown")])
+def test_a_practice_run_has_no_post(post_id: Any, answer: str):
+    row = _row(status="approved", state="dry_run", post_status=..., status_source=..., post_id=post_id)
+    assert buffer_delivery(row) == answer
+
+
 def test_the_one_rule_over_every_combination():
     """Row status x saved state x Buffer's word x post id x age. What may show is listed by hand; the rest must be unknown."""
     states = ["published", "sending", "scheduled", "draft_saved", "needs_approval", "publish_error", "mutation_rejected", "created_in_buffer", "outcome_unknown", "unknown", "dry_run", "", None, ...]
