@@ -7,7 +7,7 @@ import logging
 
 from langchain.tools import tool
 
-from deerflow.community.search_failure import SearchFailedError, run_ddgs, search_failed_result
+from deerflow.community.search_failure import search_failed_result
 from deerflow.community.search_time_range import DDGS_TIMELIMIT_BY_TIME_RANGE, SearchTimeRange
 from deerflow.config import get_app_config
 
@@ -124,21 +124,29 @@ def _search_text(
         time_range: Optional relative publication/update window
 
     Returns:
-        List of search results, empty only when there was truly nothing to find
-
-    Raises:
-        SearchFailedError: The search did not complete.
+        List of search results
     """
-    backend = _resolve_time_range_backend(backend) if time_range is not None else _normalize_backend(backend)
-    search_kwargs: dict[str, object] = {
-        "region": _resolve_ddgs_region(query, region, backend),
-        "safesearch": _normalize_setting(safesearch, DEFAULT_SAFESEARCH),
-        "max_results": max_results,
-        "backend": backend,
-    }
-    if time_range is not None:
-        search_kwargs["timelimit"] = DDGS_TIMELIMIT_BY_TIME_RANGE[time_range]
-    return run_ddgs("text", query, **search_kwargs)
+    try:
+        from ddgs import DDGS
+
+        ddgs = DDGS(timeout=30)
+        backend = _resolve_time_range_backend(backend) if time_range is not None else _normalize_backend(backend)
+        safesearch = _normalize_setting(safesearch, DEFAULT_SAFESEARCH)
+        effective_region = _resolve_ddgs_region(query, region, backend)
+        search_kwargs: dict[str, object] = {
+            "region": effective_region,
+            "safesearch": safesearch,
+            "max_results": max_results,
+            "backend": backend,
+        }
+        if time_range is not None:
+            search_kwargs["timelimit"] = DDGS_TIMELIMIT_BY_TIME_RANGE[time_range]
+        results = ddgs.text(query, **search_kwargs)
+        return list(results) if results else []
+
+    except Exception as e:
+        logger.error(f"Failed to search web: {e}")
+        return []
 
 
 @tool("web_search", parse_docstring=True)
@@ -166,20 +174,17 @@ def web_search_tool(
         safesearch = config.model_extra.get("safesearch", safesearch)
         backend = config.model_extra.get("backend", backend)
 
-    try:
-        results = _search_text(
-            query=query,
-            max_results=max_results,
-            region=region,
-            safesearch=safesearch,
-            backend=backend,
-            time_range=time_range,
-        )
-    except SearchFailedError:
-        return search_failed_result("Web search", query)
+    results = _search_text(
+        query=query,
+        max_results=max_results,
+        region=region,
+        safesearch=safesearch,
+        backend=backend,
+        time_range=time_range,
+    )
 
-    if not results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+    if not any(r.get("href") or r.get("link") for r in results):
+        return search_failed_result(query)
 
     normalized_results = [
         {
