@@ -118,7 +118,7 @@ def image_search_tool(
         license_image=license_image,
     )
 
-    if not any(r.get("image") for r in results):
+    if not any(r.get("image") or r.get("thumbnail") for r in results):
         return search_failed_result(query)
 
     normalized_results = [

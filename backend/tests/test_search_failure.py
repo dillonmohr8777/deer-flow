@@ -103,6 +103,14 @@ def test_usable_results_are_returned_when_another_engine_fails(run) -> None:
     assert result["results"] == [{"title": "A", "image_url": "https://example.com/a.jpg", "thumbnail_url": "https://example.com/t.jpg"}]
 
 
+@pytest.mark.parametrize("image", ["", '"image":"",', '"image":null,'], ids=["missing", "empty", "null"])
+def test_a_picture_with_only_a_thumbnail_is_kept(run, image):
+    hit = '{"results":[{"title":"Photo",' + image + '"thumbnail":"https://example.org/thumb.jpg"}]}'
+    result = json.loads(run(images.image_search_tool, {"i.js": hit, **IMAGE_TOKEN}))
+    assert result["results"][0]["thumbnail_url"] == "https://example.org/thumb.jpg"
+    assert "error" not in result
+
+
 def _broken_library(**kwargs):
     raise RuntimeError(SECRET)
 
