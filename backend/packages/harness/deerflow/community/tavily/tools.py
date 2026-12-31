@@ -3,6 +3,7 @@ import logging
 
 from langchain.tools import tool
 from tavily import TavilyClient
+from tavily.errors import ForbiddenError, InvalidAPIKeyError, MissingAPIKeyError, UsageLimitExceededError
 
 from deerflow.community.ddg_search.tools import web_search_tool as free_web_search_tool
 from deerflow.community.search_failure import search_failed_result
@@ -13,6 +14,14 @@ logger = logging.getLogger(__name__)
 
 # The SDK waits 60 seconds. With a backup ready, a person should not wait that long.
 _SECONDS_BEFORE_BACKUP = 15
+
+# What staff read in the log. The error's own text can hold the key or the search, so it is never logged.
+_WHY = {
+    MissingAPIKeyError: "no key is set",
+    InvalidAPIKeyError: "the key was refused",
+    ForbiddenError: "the plan's searches are used up, or access is blocked",
+    UsageLimitExceededError: "too many searches at once",
+}
 
 
 def _get_tavily_client(tool_name: str = "web_search") -> TavilyClient:
@@ -73,22 +82,19 @@ def web_search_with_backup_tool(query: str, time_range: SearchTimeRange | None =
         time_range: Optional relative publication/update window. Use only when the request requires recent results.
     """
     try:
-        res = _search(query, time_range, timeout=_SECONDS_BEFORE_BACKUP)
-        results = _normalize(res)
-        if not results and "response_time" not in res:
-            # The SDK turns an unreadable reply into an empty list. A real one is always timed.
-            raise ValueError("reply has no results and no response_time")
+        results = _normalize(_search(query, time_range, timeout=_SECONDS_BEFORE_BACKUP))
+        if any(result["url"] for result in results):
+            return json.dumps(results, indent=2, ensure_ascii=False)
+        why = "no usable results"
     except Exception as e:
-        # Any failure counts: no key, limit reached, timeout, outage, unreadable reply.
-        logger.warning("Tavily search failed, trying the free search: %s: %s", type(e).__name__, str(e)[:200])
-        config = get_app_config().get_tool_config("web_search")
-        if config is not None and (config.model_extra.get("include_domains") or config.model_extra.get("exclude_domains")):
-            # The free search cannot honor a source restriction, so do not widen it.
-            return search_failed_result("Web search", query)
-        return free_web_search_tool.func(query=query, time_range=time_range)
-    if not results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
-    return json.dumps(results, indent=2, ensure_ascii=False)
+        why = _WHY.get(type(e), type(e).__name__)
+    logger.warning("Tavily did not answer a web search: %s", why)
+
+    config = get_app_config().get_tool_config("web_search")
+    if config is not None and (config.model_extra.get("include_domains") or config.model_extra.get("exclude_domains")):
+        # The free search cannot honor a source restriction, so do not widen it.
+        return search_failed_result(query)
+    return free_web_search_tool.func(query=query, time_range=time_range)
 
 
 @tool("web_fetch", parse_docstring=True)

@@ -17,9 +17,10 @@ boost them. Omit the mode when the include list is absent or empty.
 
 `web_search_with_backup_tool` is a second `web_search` entry, off unless `use:`
 names it: Tavily for 15 seconds, then `ddg_search`, then `search_failed_result`.
-Any exception moves on, including a missing key and the 429, 432 and 433 limits.
-An empty list counts as "No results found" only when the reply has
-`response_time`, because the SDK fills in `results: []` for an unreadable reply.
+Any exception moves on, including a missing key and the 429, 432 and 433 limits,
+and so does a reply with no linked result. It never says "No results found".
+Staff get one warning per fallback, worded by `_WHY`; never log the SDK's error
+text, which can hold the key or the query.
 A configured domain restriction skips the backup, which cannot honor it.
 `backend/tests/test_search_with_backup.py` pins this with both real libraries and
 fake HTTP clients.
