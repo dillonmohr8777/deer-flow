@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -5,6 +8,8 @@ import { ApprovalsBody } from "@/components/workspace/approvals/approvals";
 import {
   TYPE_LABEL,
   approvalStatusLabel,
+  approvalTone,
+  canCheckBuffer,
   fieldsFor,
   isDryRunReceipt,
   isReadyToSend,
@@ -13,12 +18,30 @@ import {
 } from "@/components/workspace/approvals/approvals-data";
 import type { Approval } from "@/core/approvals";
 
+// The backend tests check that the server gives these answers for these receipts.
+const RECEIPTS = (
+  JSON.parse(
+    readFileSync(
+      resolve(__dirname, "../../../../../contracts/buffer_delivery_cases.json"),
+      "utf-8",
+    ),
+  ) as {
+    cases: {
+      name: string;
+      receipt: Record<string, unknown> | null;
+      delivery: string;
+      label: string;
+    }[];
+  }
+).cases;
+
 const mocks = rs.hoisted(() => ({
   rows: [] as Approval[],
   statusArg: undefined as string | undefined,
   edit: rs.fn(),
   approve: rs.fn(),
   reject: rs.fn(),
+  check: rs.fn(),
 }));
 
 const idle = { isPending: false, isError: false, error: null };
@@ -37,6 +60,7 @@ rs.mock("@/core/approvals", () => ({
   useEditApproval: () => ({ ...idle, mutate: mocks.edit }),
   useApproveApproval: () => ({ ...idle, mutate: mocks.approve }),
   useRejectApproval: () => ({ ...idle, mutate: mocks.reject }),
+  useCheckBufferPost: () => ({ ...idle, mutate: mocks.check }),
 }));
 
 function approval(patch: Partial<Approval> = {}): Approval {
@@ -64,7 +88,7 @@ function approval(patch: Partial<Approval> = {}): Approval {
 
 describe("ApprovalsBody", () => {
   beforeEach(() => {
-    mocks.rows = [approval()];
+    mocks.rows = [approval({ version: "v1" })];
     mocks.edit.mockClear();
     mocks.approve.mockClear();
     mocks.reject.mockClear();
@@ -138,7 +162,7 @@ describe("ApprovalsBody", () => {
     expect(mocks.approve).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Tell the team"));
     fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
-    expect(mocks.approve).toHaveBeenCalledWith({ id: "a1" });
+    expect(mocks.approve).toHaveBeenCalledWith({ id: "a1", version: "v1" });
   });
 
   it("requires saving edits before approving, and saves the edited payload", () => {
@@ -252,6 +276,119 @@ describe("ApprovalsBody", () => {
   });
 });
 
+describe("Buffer posts after approval", () => {
+  const buffer = (patch: Partial<Approval>) =>
+    approval({
+      action_type: "buffer_post",
+      target: "ch_1",
+      payload: { service: "linkedin", text: "hello" },
+      decided_at: "2026-12-30T11:00:00Z",
+      ...patch,
+    });
+  afterEach(cleanup);
+
+  it.each([
+    ["scheduled", "Queued in Buffer"],
+    ["draft_saved", "Draft in Buffer"],
+    ["sending", "Sending from Buffer"],
+    ["needs_approval", "Waiting in Buffer"],
+    ["dry_run", "Dry run verified"],
+    ["failed", "Failed"],
+    ["unknown", "Status unknown"],
+    ["constructor", "Status unknown"],
+    [undefined, "Status unknown"], // an older server gives no answer
+    ["published", "Published"],
+  ])("words the server's answer %s as %s", (delivery, label) => {
+    const row = buffer({ status: "executed", delivery });
+    expect(approvalStatusLabel(row)).toBe(label);
+    // Green means confirmed, and only a published post is.
+    expect(approvalTone(row) === "ok").toBe(label === "Published");
+  });
+
+  it.each(RECEIPTS.map((receipt) => [receipt.name, receipt] as const))(
+    "shows the server's answer, not the stored state: %s",
+    (_name, { receipt, delivery, label }) => {
+      mocks.rows = [
+        buffer({ status: "executed", execution_result: receipt, delivery }),
+      ];
+      render(<ApprovalsBody />);
+      fireEvent.click(screen.getByText("Tell the team"));
+      const badges = screen.getAllByText(label);
+      expect(badges).toHaveLength(2); // the list row and the open post
+      for (const badge of badges) {
+        expect(badge.getAttribute("data-tone")).toBe(
+          label === "Published" ? "ok" : "unknown",
+        );
+      }
+      // Anything unproven can still be checked, as long as there is a post to ask about.
+      expect(
+        screen.queryByRole("button", { name: "Check Buffer" }) !== null,
+      ).toBe(
+        label !== "Published" && typeof receipt?.post_id === "string",
+      );
+    },
+  );
+
+  it("shows Status unknown when Buffer never confirmed the attempt", () => {
+    const lost = buffer({
+      status: "approved",
+      execution_result: { state: "outcome_unknown" },
+      delivery: "unknown",
+    });
+    expect(approvalStatusLabel(lost)).toBe("Status unknown");
+    expect(approvalTone(lost)).toBe("unknown");
+    expect(approvalStatusLabel(buffer({ status: "approved" }))).toBe(
+      "Approved",
+    );
+  });
+
+  it("dates the approval, not the publishing", () => {
+    mocks.rows = [
+      buffer({
+        status: "executed",
+        execution_result: { state: "published", post_id: "p1" },
+        delivery: "published",
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("Tell the team"));
+    expect(screen.getByText(/^Approved .*2026/)).toBeTruthy();
+    expect(screen.queryByText(/^Published .*2026/)).toBeNull();
+  });
+
+  it("does not file queued or unconfirmed posts under a tab called Sent", () => {
+    render(<ApprovalsBody />);
+    expect(screen.queryByRole("button", { name: "Sent" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Handled" }));
+    expect(mocks.statusArg).toBe("executed");
+  });
+
+  it("offers a read-back until Buffer says it was published", () => {
+    mocks.check.mockClear();
+    mocks.rows = [
+      buffer({
+        status: "executed",
+        execution_result: { state: "scheduled", post_id: "p1" },
+        delivery: "scheduled",
+      }),
+    ];
+    render(<ApprovalsBody />);
+    fireEvent.click(screen.getByText("Tell the team"));
+    fireEvent.click(screen.getByRole("button", { name: "Check Buffer" }));
+    expect(mocks.check).toHaveBeenCalledWith({ id: "a1" });
+    expect(
+      canCheckBuffer(
+        buffer({
+          status: "executed",
+          execution_result: { state: "published", post_id: "p1" },
+          delivery: "published",
+        }),
+      ),
+    ).toBe(false);
+    expect(canCheckBuffer(buffer({ status: "pending" }))).toBe(false);
+  });
+});
+
 describe("approvals-data", () => {
   it("maps tone and detects stubbed sends", () => {
     expect(statusTone("pending")).toBe("attention");
@@ -359,7 +496,9 @@ describe("approvals-data", () => {
         .disabled,
     ).toBe(true);
 
-    fireEvent.change(summaryInput, { target: { value: "Edited canonical copy" } });
+    fireEvent.change(summaryInput, {
+      target: { value: "Edited canonical copy" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Save edits" }));
     expect(mocks.edit).toHaveBeenCalledWith({
       id: "gbp-alias-1",
@@ -389,7 +528,8 @@ describe("approvals-data", () => {
     ];
     render(<ApprovalsBody />);
     fireEvent.click(screen.getByText("LinkedIn post with image asset"));
-    const jsonBox = screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
+    const jsonBox =
+      screen.getByLabelText<HTMLTextAreaElement>("Details (JSON)");
     expect(jsonBox.value).toContain("https://example.com/photo.jpg");
     expect(jsonBox.value).toContain('"assets"');
 

@@ -13,6 +13,8 @@ needs the IM channel service the harness must not import).
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -67,6 +69,12 @@ class InvalidPayloadError(ValueError):
     """The proposed or edited payload cannot be sent as the given action type."""
 
 
+def content_version(row: dict[str, Any]) -> str:
+    """Fingerprint of what a reviewer reads and an approval sends: title, target and payload."""
+    content = [row.get("title"), row.get("target"), row.get("payload")]
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
 def _text(payload: dict[str, Any], key: str) -> str:
     value = payload.get(key)
     return value.strip() if isinstance(value, str) else ""
@@ -78,8 +86,6 @@ def validate_payload(action_type: str, target: str, payload: Any) -> None:
         raise InvalidPayloadError(f"Unknown action type {action_type!r}")
     if not isinstance(payload, dict):
         raise InvalidPayloadError("Payload must be an object")
-    import json
-
     if len(json.dumps(payload, default=str)) > MAX_PAYLOAD_BYTES:
         raise InvalidPayloadError("Payload is too large")
     if action_type == "slack_message":

@@ -355,3 +355,40 @@ async def test_unedited_approve_skips_recheck(org_world, slack):  # noqa: F811
     row = (await _rows(org_world))[0]
     async with _http(_app(org_world)) as client:
         assert (await client.post(f"/api/approvals/{row['id']}/approve", headers=auth_headers(USER_A))).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action_type", "target", "payload", "edited"),
+    [
+        ("email", "client@example.com", {"subject": "Hi", "body": "Seen"}, {"subject": "Hi", "body": "Unseen"}),
+        ("slack_message", "C123", {"text": "Seen"}, {"text": "Unseen"}),
+        ("ad_change", "campaign-1", {"change": "pause"}, {"change": "double the budget"}),
+        ("meta_ad_change", "act_123", {"operation": "pause_campaign", "campaign_id": "1"}, {"operation": "pause_campaign", "campaign_id": "2"}),
+        ("gbp_post", "accounts/1/locations/2", {"summary": "Seen"}, {"summary": "Unseen"}),
+        ("gbp_review_reply", "accounts/1/locations/2/reviews/3", {"comment": "Seen"}, {"comment": "Unseen"}),
+    ],
+)
+async def test_other_types_approve_without_a_version_but_refuse_a_stale_one(org_world, monkeypatch, action_type, target, payload, edited):  # noqa: F811
+    """Callers that never heard of ``version`` keep working. A screen that sends one gets the same protection as a post."""
+    sent = []
+
+    class Adapter:
+        async def execute(self, action):
+            sent.append(action["payload"])
+            return approval_adapters.AdapterOutcome("executed", {"state": "done"})
+
+    monkeypatch.setitem(approval_adapters.ADAPTERS, action_type, Adapter())
+    h = auth_headers(USER_A)
+    async with _http(_app(org_world)) as client:
+        old_caller = await _propose(org_world, action_type=action_type, target=target, payload=payload)
+        assert (await client.post(f"/api/approvals/{old_caller['id']}/approve", headers=h)).status_code == 200
+        row = await _propose(org_world, action_type=action_type, target=target, payload=payload)
+        url = f"/api/approvals/{row['id']}"
+        shown = (await client.get(url, headers=h)).json()
+        assert (await client.patch(url, headers=h, json={"payload": edited})).status_code == 200
+        assert (await client.post(url + "/approve", headers=h, json={"version": shown.get("version")})).status_code == 409
+        assert sent == [payload]
+        now = (await client.get(url, headers=h)).json()
+        assert (await client.post(url + "/approve", headers=h, json={"version": now["version"]})).status_code == 200
+    assert sent == [payload, edited]

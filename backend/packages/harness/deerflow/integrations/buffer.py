@@ -136,6 +136,23 @@ mutation CreatePost($input: CreatePostInput!) {
 """.strip()
 
 
+GET_POST_QUERY = """
+query GetPost($input: PostInput!) {
+  post(input: $input) {
+    id
+    status
+    channelId
+    dueAt
+    sentAt
+    externalLink
+    error {
+      message
+    }
+  }
+}
+""".strip()
+
+
 class BufferError(RuntimeError):
     """Base error for Buffer API operations."""
 
@@ -289,6 +306,8 @@ class BufferPostResult:
             "elapsed_ms": self.elapsed_ms,
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.post_status not in (None, "unknown"):
+            receipt["status_source"] = "buffer"
         if action_id is not None:
             receipt["action_id"] = action_id
         if self.dry_run and self.graphql_input is not None:
@@ -616,17 +635,19 @@ def _normalize_annotations(raw: Any, *, url_key: str, field_prefix: str) -> list
     return cleaned
 
 
+# Buffer refuses a post on these networks without a post type, so a plain text post still carries one.
+_REQUIRED_METADATA_DEFAULTS: dict[str, dict[str, Any]] = {
+    "googlebusiness": {"google": {"type": "whats_new"}},
+    "facebook": {"facebook": {"type": "post"}},
+    "instagram": {"instagram": {"type": "post", "shouldShareToFeed": True}},
+}
+
+
 def _normalize_service_metadata(service: str, raw_meta: Any, *, has_assets: bool) -> dict[str, Any]:
-    if raw_meta is None:
-        if service == "instagram":
-            return {"instagram": {"type": "post", "shouldShareToFeed": True}}
-        return {}
-    if not isinstance(raw_meta, dict):
+    if raw_meta is not None and not isinstance(raw_meta, dict):
         raise InvalidPayloadError("payload.metadata must be an object")
     if not raw_meta:
-        if service == "instagram":
-            return {"instagram": {"type": "post", "shouldShareToFeed": True}}
-        return {}
+        return {key: dict(value) for key, value in _REQUIRED_METADATA_DEFAULTS.get(service, {}).items()}
     meta_key = SUPPORTED_SERVICES[service]
     # Accept either {"google": {...}} / {"linkedin": {...}} or flat platform fields — never mixed.
     service_keys = set(SUPPORTED_SERVICES.values())
@@ -790,8 +811,7 @@ def _normalize_service_metadata(service: str, raw_meta: Any, *, has_assets: bool
             cleaned["linkAttachment"] = _normalize_link_attachment(link_attachment, "metadata.facebook.linkAttachment")
         if "annotations" in section and section["annotations"] is not None:
             cleaned["annotations"] = _normalize_annotations(section["annotations"], url_key="url", field_prefix="metadata.facebook.annotations")
-        if cleaned and "type" not in cleaned:
-            cleaned["type"] = "post"
+        cleaned.setdefault("type", "post")
 
     elif service == "instagram":
         if section.get("type") is not None and section.get("post_type") is not None:
@@ -1044,6 +1064,63 @@ def validate_buffer_post_payload(target: str, payload: dict[str, Any]) -> None:
 register_action_type(ACTION_TYPE, validate_buffer_post_payload)
 
 
+_RECEIPT_STATES: dict[str, str] = {
+    "error": "publish_error",
+    "sent": "published",
+    "published": "published",
+    "draft": "draft_saved",
+    "scheduled": "scheduled",
+    "buffer": "scheduled",
+    "queued": "scheduled",
+    "needs_approval": "needs_approval",
+    "sending": "sending",
+}
+
+
+def receipt_state_for(post_status: str) -> str:
+    """MomoBot's receipt state for a Buffer post status. Only ``published`` means the post is public.
+
+    A missing or unfamiliar status is ``unknown``: never guess one from what was requested.
+    """
+    return _RECEIPT_STATES.get(post_status.strip().lower(), "unknown")
+
+
+_DELIVERED = ("published", "sending", "scheduled", "draft_saved", "needs_approval")
+_NOT_A_FAILURE = (*_DELIVERED, "created_in_buffer", "dry_run", "outcome_unknown", "unknown")
+
+
+def buffer_delivery(row: Mapping[str, Any]) -> str | None:
+    """What a stored ``buffer_post`` row proves about its post. The only rule for this: screens and tools show its answer.
+
+    A ``_DELIVERED`` state needs a complete receipt that agrees with itself: Buffer's own status, for this post on the
+    approved channel and network, matching the saved state and the row. Otherwise it is ``failed`` when everything recorded says so,
+    and ``unknown`` when not. A practice run is ``dry_run``, and ``None`` means nothing was tried yet. The receipt's age
+    proves nothing either way.
+    """
+    status, receipt = row.get("status"), row.get("execution_result") or {}
+    if row.get("action_type") != ACTION_TYPE or status in ("pending", "rejected"):
+        return None
+    state = receipt.get("state")
+    raw_id = receipt.get("post_id")
+    any_id = str(raw_id or "").strip()
+    post_id = any_id if isinstance(raw_id, str) else ""  # only text names a post, but anything here contradicts a practice run
+    said = str(receipt.get("post_status") or "").strip().lower()
+    if status == "approved" and (not receipt or (state == "dry_run" and not any_id and not said)):
+        return state
+    payload = row.get("payload") or {}
+    channel = str(row.get("target") or payload.get("channel_id") or payload.get("channelId") or "").strip()
+    this_post = {"provider": "buffer", "action_id": row.get("id"), "channel_id": channel, "dry_run": False, "conflict": None}
+    named = (str(part.get("service") or "").strip().lower().replace("-", "_").replace(" ", "_") for part in (payload, receipt))
+    networks = {SERVICE_ALIASES.get(name, name) for name in named if name}
+    if len(networks) > 1 or any(receipt.get(key, value) != value for key, value in this_post.items()):
+        return "unknown"
+    confirmed = bool(post_id and receipt.get("channel_id")) and receipt.get("status_source") == "buffer" and state == receipt_state_for(said)
+    if confirmed and status == "executed" and state in _DELIVERED and not row.get("error"):
+        return state
+    failed = (confirmed or status == "failed") and state and state not in _NOT_A_FAILURE and said in ("", "unknown", "error")
+    return "failed" if failed else "unknown"
+
+
 class BufferGraphQLClient:
     """Async client for Buffer's official GraphQL API (``https://api.buffer.com``)."""
 
@@ -1213,6 +1290,24 @@ class BufferGraphQLClient:
                 )
         return channels
 
+    async def get_post(self, post_id: str) -> dict[str, Any] | None:
+        """Read one post back from Buffer: what happened to it after it was accepted. Never writes.
+
+        ``None`` means Buffer answered that it has no such post, for example because someone deleted it there.
+        The post is always the requested one, but its ``status`` can be missing.
+        """
+        try:
+            data, _, _ = await self._post_graphql(GET_POST_QUERY, {"input": {"id": post_id}})
+        except BufferGraphQLError as exc:
+            extensions = [err.get("extensions") for err in exc.errors if isinstance(err, dict)]
+            if any(isinstance(ext, dict) and ext.get("code") == "NOT_FOUND" for ext in extensions):
+                return None
+            raise
+        post = data.get("post")
+        if not isinstance(post, dict) or str(post.get("id") or "") != post_id:
+            raise BufferAPIError("Buffer post response did not match the requested post")
+        return post
+
     async def create_post(
         self,
         request: BufferPostRequest,
@@ -1280,26 +1375,7 @@ class BufferGraphQLClient:
                 raise BufferOutcomeUnknownError(
                     "Buffer PostActionSuccess response missing post.id after mutation; check Buffer before retrying"
                 )
-            raw_post_status = str(post.get("status") or "").strip().lower()
-            resolved_post_status = raw_post_status or ("draft" if request.save_to_draft else "scheduled")
-            if raw_post_status == "error":
-                receipt_state = "publish_error"
-            elif raw_post_status in {"sent", "published"}:
-                receipt_state = "published"
-            elif raw_post_status == "draft":
-                receipt_state = "draft_saved"
-            elif raw_post_status in {"scheduled", "buffer", "queued"}:
-                receipt_state = "scheduled"
-            elif raw_post_status == "needs_approval":
-                receipt_state = "needs_approval"
-            elif raw_post_status == "sending":
-                receipt_state = "sending"
-            elif raw_post_status:
-                receipt_state = "created_in_buffer"
-            elif request.save_to_draft:
-                receipt_state = "draft_saved"
-            else:
-                receipt_state = "created_in_buffer"
+            post_status = str(post.get("status") or "").strip().lower() or "unknown"
             return BufferPostResult(
                 provider="buffer",
                 channel_id=request.channel_id,
@@ -1308,10 +1384,10 @@ class BufferGraphQLClient:
                 scheduling_type=request.scheduling_type,
                 save_to_draft=request.save_to_draft,
                 dry_run=False,
-                status=receipt_state,
+                status=receipt_state_for(post_status),
                 post_id=str(post["id"]),
-                post_status=resolved_post_status,
-                due_at=str(post["dueAt"]) if post.get("dueAt") else request.due_at,
+                post_status=post_status,
+                due_at=str(post["dueAt"]) if post.get("dueAt") else None,
                 external_link=str(post["externalLink"]) if post.get("externalLink") else None,
                 http_status=http_status,
                 elapsed_ms=elapsed_ms,
