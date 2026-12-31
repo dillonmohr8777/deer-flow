@@ -28,6 +28,7 @@ from deerflow.integrations.buffer import (
     BUFFER_API_KEY_ENV,
     BufferError,
     BufferGraphQLClient,
+    buffer_delivery,
     env_dry_run_enabled,
     parse_allowed_channel_ids,
     parse_workspace_channel_map,
@@ -550,6 +551,8 @@ async def get_social_calendar(
                 "platform": platform,
                 "title": row.get("title") or "",
                 "status": row.get("status") or "pending",
+                # "executed" only means the provider took it. This says what the provider confirmed.
+                "state": buffer_delivery(row) if atype == "buffer_post" else (row.get("execution_result") or {}).get("state") or ("unknown" if row.get("status") == "executed" else None),
                 "scheduled_for": scheduled_for,
                 "text_preview": str(payload.get("text") or payload.get("summary") or payload.get("comment") or payload.get("answer") or "")[:240],
                 "target": row.get("target") or "",

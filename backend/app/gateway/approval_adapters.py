@@ -100,7 +100,8 @@ def register_adapter(action_type: str, adapter: ActionAdapter) -> None:
 
 
 register_adapter("composio_tool_call", ComposioAdapter())
-register_adapter(BUFFER_POST_ACTION_TYPE, BufferPublishAdapter())
+BUFFER_ADAPTER = BufferPublishAdapter()
+register_adapter(BUFFER_POST_ACTION_TYPE, BUFFER_ADAPTER)
 register_adapter(GBP_POST_ACTION_TYPE, GbpPostPublishAdapter())
 register_adapter(GBP_REVIEW_REPLY_ACTION_TYPE, GbpReviewReplyAdapter())
 register_adapter(GBP_PHOTO_ACTION_TYPE, GbpPhotoPublishAdapter())

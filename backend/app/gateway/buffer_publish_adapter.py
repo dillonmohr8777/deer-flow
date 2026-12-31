@@ -41,6 +41,7 @@ from deerflow.integrations.buffer import (
     parse_allowed_channel_ids,
     parse_workspace_channel_map,
     parse_workspace_org_map,
+    receipt_state_for,
     sanitize_receipt_value,
     scrub_secret,
 )
@@ -379,6 +380,46 @@ class BufferPublishAdapter:
             result.http_status,
             result.elapsed_ms,
         )
+        return AdapterOutcome("executed", receipt)
+
+    async def read_back(self, action: dict[str, Any]) -> AdapterOutcome:
+        """Ask Buffer what became of an accepted post. Reads only; raises ``BufferError`` if Buffer cannot answer.
+
+        Buffer accepts a post before the network does, so a queued post can still fail later. That must
+        turn the row into ``failed`` instead of leaving it looking like a success.
+        """
+        env = self._env()
+        buffer_key = (env.get(BUFFER_API_KEY_ENV) or "").strip()
+        receipt = {k: v for k, v in (action.get("execution_result") or {}).items() if k != "conflict"}
+        workspace_id, channel_id = str(action.get("organization_id") or "").strip(), str(receipt.get("channel_id") or "")
+        if channel_id not in ((parse_workspace_channel_map(env) or {}).get(workspace_id) or ()):
+            raise InvalidPayloadError("This Buffer channel is not bound to the workspace")
+        # Stamped before asking: the answer can be newer than this, never older.
+        receipt["checked_at"] = datetime.now(UTC).isoformat()
+        post = await self._client(env).get_post(str(receipt["post_id"]))
+        if post is not None and str(post.get("channelId") or "") != channel_id:
+            raise InvalidPayloadError("Buffer returned a post from a different channel")
+        status = str((post or {}).get("status") or "").strip().lower()
+        if not status and action.get("status") == "failed":
+            return AdapterOutcome("failed", receipt, error=action.get("error"))  # still failed, and still for the same reason
+        if post is None:
+            receipt.update(state="unknown", post_status="not_found", status_source=None, due_at=None)
+            return AdapterOutcome("executed", receipt, error="Buffer no longer has this post. Check the social page to see whether it went out.")
+        if not status:
+            receipt.update(state="unknown", post_status="unknown", status_source=None)
+            return AdapterOutcome("executed", receipt, error="Buffer did not say what happened to this post. Check the social page to see whether it went out.")
+        link = post.get("externalLink")
+        receipt.update(
+            state=receipt_state_for(status),
+            post_status=status,
+            status_source="buffer",
+            due_at=post.get("dueAt"),
+            sent_at=post.get("sentAt"),
+            external_link=sanitize_receipt_value(str(link), secret=buffer_key) if link else None,
+        )
+        if status == "error":
+            reason = (post.get("error") or {}).get("message") or "no reason given"
+            return AdapterOutcome("failed", receipt, error=scrub_secret(f"Buffer could not publish this post: {reason}", buffer_key))
         return AdapterOutcome("executed", receipt)
 
 

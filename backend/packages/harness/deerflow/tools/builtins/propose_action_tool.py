@@ -57,10 +57,10 @@ async def propose_action(
     if not user_id or user_id == DEFAULT_USER_ID:
         return "propose_action requires an authenticated owner."
     # Ensure first-party publishing validators are registered.
-    import deerflow.integrations.buffer  # noqa: F401
     import deerflow.integrations.gbp  # noqa: F401
     import deerflow.integrations.marketing_validators  # noqa: F401
     from deerflow.approvals import InvalidPayloadError
+    from deerflow.integrations.buffer import buffer_delivery
     from deerflow.persistence.approvals import PendingActionRepository
     from deerflow.persistence.engine import get_session_factory
 
@@ -102,6 +102,9 @@ async def propose_action(
         fact_check_gate=gate,
     )
     if auto_ran:
+        result = settled.get("execution_result")
+        if action_type == "buffer_post":
+            result = {**(result or {}), "state": buffer_delivery(settled)}
         return json.dumps(
             {
                 "status": settled.get("status", "executed"),
@@ -109,8 +112,9 @@ async def propose_action(
                 "autopilot": True,
                 "decided_by": settled.get("decided_by"),
                 "fact_check_gate": gate,
-                "execution_result": settled.get("execution_result"),
+                "execution_result": result,
                 "error": settled.get("error"),
+                **({"note": "Report execution_result.state, not status. The post is public only when state is 'published'; 'unknown' means Buffer has not confirmed anything."} if action_type == "buffer_post" else {}),
             }
         )
     return json.dumps({"status": "pending_approval", "id": row["id"], "fact_check_gate": gate, "note": "Waiting for the owner to approve in the Approvals inbox. Nothing has been sent."})

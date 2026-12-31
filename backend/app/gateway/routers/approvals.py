@@ -18,14 +18,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from langchain_core.tools import ToolException
 from pydantic import BaseModel, Field
 
-from app.gateway.approval_adapters import execute_approved
+from app.gateway.approval_adapters import BUFFER_ADAPTER, BUFFER_POST_ACTION_TYPE, execute_approved
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_current_user_from_request, get_pending_action_repo, record_audit_event
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
 from app.gateway.routers.clients import _is_active_org_admin
-from deerflow.approvals import InvalidPayloadError
+from deerflow.approvals import InvalidPayloadError, content_version
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.factcheck import Evidence, check_for_filing, draft_text, verify_draft
+from deerflow.integrations.buffer import BufferError, buffer_delivery
 from deerflow.persistence.approvals.corrections import ClientCorrectionRepository
 from deerflow.persistence.organizations.delegation import OrganizationDelegationRepository
 from deerflow.persistence.organizations.model import OrganizationRow
@@ -80,10 +81,14 @@ class ApprovalResponse(BaseModel):
     decided_at: str | None = None
     executed_at: str | None = None
     execution_result: dict[str, Any] | None = None
+    # What that receipt proves about a Buffer post. Show this one, not ``execution_result.state``.
+    delivery: str | None = None
     fact_check: dict[str, Any] | None = None
     error: str | None = None
     created_at: str
     updated_at: str
+    # Send this back to approve: it says exactly which title, target and payload the reviewer was shown.
+    version: str
     capabilities: ApprovalCapabilities = Field(default_factory=ApprovalCapabilities)
     proposer: ApprovalProposer | None = None
     workspace: ApprovalWorkspace | None = None
@@ -97,6 +102,10 @@ class ApprovalEditRequest(BaseModel):
     title: str | None = Field(default=None, max_length=255)
     target: str | None = Field(default=None, max_length=512)
     payload: dict[str, Any] | None = None
+
+
+class ApproveRequest(BaseModel):
+    version: str | None = None
 
 
 class EvidenceIn(BaseModel):
@@ -132,12 +141,19 @@ class LoopFilingRequest(BaseModel):
     evidence: list[EvidenceIn] = Field(default_factory=list, max_length=20)
 
 
+CHANGED_DETAIL = "This action was already decided or was just edited. Reload it and try again."
+STALE_DETAIL = "Nothing was approved. This was changed after you opened it. Read the new version, then approve it again."
+NO_VERSION_DETAIL = "Nothing was approved. This page or app did not say which version of the post you read. Reload it, read the post, then approve it again."
+
+
 def _not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Approval not found")
 
 
 async def _out(row: dict, request: Request) -> ApprovalResponse:
     out = {k: row.get(k) for k in ApprovalResponse.model_fields}
+    out["version"] = content_version(row)
+    out["delivery"] = buffer_delivery(row)
     if out["fact_check"]:  # stored run evidence is for re-checks only, not for the page
         out["fact_check"] = {k: v for k, v in out["fact_check"].items() if k != "evidence"}
     repo = get_pending_action_repo(request)
@@ -261,23 +277,24 @@ async def edit_approval(action_id: str, body: ApprovalEditRequest, request: Requ
     except InvalidPayloadError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if row is None:
-        raise HTTPException(status_code=409, detail="Only a pending action can be edited")
+        raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
     return await _out(row, request)
 
 
-async def _recheck_if_edited(repo, row: dict) -> None:
-    """Fact-check an edited payload before it is approved: contradicted refuses, unsupported updates the stored flag."""
-    if row["status"] != "pending" or row["payload"] == row["original_payload"]:
-        return
+def _recheck_if_edited(row: dict) -> dict | None:
+    """Fact-check an edited payload before it is approved: contradicted refuses, unsupported updates the stored flag.
+
+    Returns the fact check to save together with the approval.
+    """
+    if row["payload"] == row["original_payload"]:
+        return row.get("fact_check")
     stored = row.get("fact_check") or {}
     evidence = [Evidence(str(e.get("source", "")), str(e.get("text", ""))) for e in stored.get("evidence", []) if isinstance(e, dict)]
     report = verify_draft(draft_text(row["title"], row["payload"]), evidence)
     if report.blocked:
         bad = [c for c in report.to_dict()["claims"] if c["verdict"] == "contradicted"]
         raise HTTPException(status_code=422, detail="The edited text contradicts evidence from the original run: " + "; ".join(f'"{c["text"]}" ({c["reason"]})' for c in bad) + ". Fix or remove those claims, then approve again.")
-    new = {**report.to_dict(), "evidence": stored.get("evidence", [])} if report.claims else None
-    if new != row.get("fact_check"):
-        await repo.set_fact_check(row["id"], new)
+    return {**report.to_dict(), "evidence": stored.get("evidence", [])} if report.claims else None
 
 
 async def _record_correction(repo, approved: dict, reviewer: str) -> None:
@@ -290,7 +307,12 @@ async def _record_correction(repo, approved: dict, reviewer: str) -> None:
 
 @router.post("/{action_id}/approve", response_model=ApprovalResponse)
 @require_permission("approvals", "write")
-async def approve_action(action_id: str, request: Request) -> ApprovalResponse:
+async def approve_action(action_id: str, request: Request, body: ApproveRequest | None = None) -> ApprovalResponse:
+    """Approve what the reviewer was shown, and only that.
+
+    ``version`` is the one the reviewer's screen got with the content. A Buffer post needs it. Other action types may
+    leave it out, as older callers do, but one that is sent must match. Composio calls cannot be edited, so it adds nothing there.
+    """
     repo = get_pending_action_repo(request)
     current = await repo.get(action_id) or await repo.get_composio_for_org(action_id)
     if current is None:
@@ -333,16 +355,58 @@ async def approve_action(action_id: str, request: Request) -> ApprovalResponse:
             await _audit(request, "approvals.executed", authority.decider, action_id, "success" if outcome.status != "failed" else "failure", {**details, "status": outcome.status, "error": outcome.error})
             return await _out(settled or {**approved, "execution_result": {"state": "outcome_unknown"}, "error": "Composio outcome could not be settled; reconcile before any new proposal"}, request)
     reviewer = await _require_reviewer(request)
-    await _recheck_if_edited(repo, current)
-    approved = await repo.decide(action_id, approve=True, decided_by=reviewer)
+    if current["status"] != "pending":
+        raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
+    read = body.version if body else None
+    if not read and current["action_type"] == BUFFER_POST_ACTION_TYPE:
+        raise HTTPException(status_code=409, detail=NO_VERSION_DETAIL)
+    if read and read != content_version(current):
+        raise HTTPException(status_code=409, detail=STALE_DETAIL)
+    approved = await repo.decide(action_id, approve=True, decided_by=reviewer, version=content_version(current), fact_check=_recheck_if_edited(current))
     if approved is None:
-        raise HTTPException(status_code=409, detail="This action was already decided")
+        raise HTTPException(status_code=409, detail=CHANGED_DETAIL)
     await _audit(request, "approvals.approved", reviewer, action_id, "success", {"action_type": approved["action_type"], "target": approved["target"]})
     await _record_correction(repo, approved, reviewer)
     outcome = await execute_approved(approved)
     settled = await repo.record_outcome(action_id, status=outcome.status, result=outcome.detail, error=outcome.error)
     await _audit(request, "approvals.executed", reviewer, action_id, "success" if outcome.status != "failed" else "failure", {"status": outcome.status, "error": outcome.error})
     return await _out(settled or approved, request)
+
+
+@router.post("/{action_id}/check-buffer", response_model=ApprovalResponse)
+@require_permission("approvals", "write")
+async def check_buffer_post(action_id: str, request: Request) -> ApprovalResponse:
+    """Read a Buffer post back and record what Buffer says now. Publishes nothing."""
+    reviewer = await _require_reviewer(request)
+    repo = get_pending_action_repo(request)
+    conflict = False
+    for _ in range(3):
+        row = await repo.get(action_id)
+        if row is None:
+            raise _not_found()
+        if row["action_type"] != BUFFER_POST_ACTION_TYPE or row["status"] not in {"executed", "failed"} or not (row.get("execution_result") or {}).get("post_id"):
+            raise HTTPException(status_code=409, detail="There is no Buffer post to check for this action")
+        try:
+            outcome = await BUFFER_ADAPTER.read_back(row)
+        except InvalidPayloadError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BufferError as exc:
+            logger.warning("Buffer read-back failed for %s: %s", action_id, type(exc).__name__)
+            if conflict:
+                raise HTTPException(status_code=502, detail="Buffer gave two different answers about this post and then stopped answering, so its status is not known. Try again.") from exc
+            raise HTTPException(status_code=502, detail=f"Buffer did not answer. The status shown has not changed since {row['updated_at'][:16].replace('T', ' ')} UTC. Try again.") from exc
+        settled = await repo.record_buffer_read_back(action_id, status=outcome.status, result=outcome.detail, error=outcome.error, seen=row["updated_at"])
+        if settled is not None:
+            break
+        # Another check saved its answer while this one was waiting, and either could be the older one. If they
+        # disagree, show that first, because the next answer may never come. Then ask again: that one is newer than both.
+        if await repo.mark_buffer_conflict(action_id, answer=outcome.detail, error=outcome.error):
+            conflict = True
+            await _audit(request, "approvals.buffer_checked", reviewer, action_id, "failure", {"status": "executed", "state": "unknown"})
+    else:
+        raise HTTPException(status_code=409, detail="Someone else is checking this post at the same time. Reload it, then check it again.")
+    await _audit(request, "approvals.buffer_checked", reviewer, action_id, "success" if outcome.status != "failed" else "failure", {"status": outcome.status, "state": outcome.detail.get("state")})
+    return await _out(settled, request)
 
 
 @router.post("/{action_id}/reject", response_model=ApprovalResponse)

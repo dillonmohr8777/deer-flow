@@ -36,7 +36,8 @@ export const STATUS_FILTERS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "pending", label: STATUS_LABEL.pending },
-  { value: "executed", label: STATUS_LABEL.executed },
+  // Not "Sent": this tab also holds Buffer posts that are only queued, drafted or unconfirmed.
+  { value: "executed", label: "Handled" },
   { value: "approved", label: STATUS_LABEL.approved },
   { value: "failed", label: STATUS_LABEL.failed },
   { value: "rejected", label: STATUS_LABEL.rejected },
@@ -74,8 +75,48 @@ export function isDryRunReceipt(approval: Approval): boolean {
   );
 }
 
+/** Label and badge colour for each answer of the server's `buffer_delivery`. Green is only for a confirmed result. */
+const BUFFER_DELIVERY = new Map<string, [string, StatusTone]>([
+  ["published", ["Published", "ok"]],
+  ["sending", ["Sending from Buffer", "active"]],
+  ["scheduled", ["Queued in Buffer", "active"]],
+  ["draft_saved", ["Draft in Buffer", "active"]],
+  ["needs_approval", ["Waiting in Buffer", "active"]],
+  ["dry_run", ["Dry run verified", "active"]],
+  ["failed", ["Failed", "danger"]],
+]);
+
+/** How to show a Buffer post that was handed over. The server decides what is proven; this only words it. */
+function bufferBadge(approval: Approval): [string, StatusTone] | null {
+  if (approval.action_type !== "buffer_post") return null;
+  // An executed row without an answer comes from an older server, so nothing is proven.
+  if (!approval.delivery && approval.status !== "executed") return null;
+  return (
+    BUFFER_DELIVERY.get(approval.delivery ?? "") ?? [
+      "Status unknown",
+      "unknown",
+    ]
+  );
+}
+
+export function approvalTone(approval: Approval): StatusTone {
+  return bufferBadge(approval)?.[1] ?? statusTone(approval.status);
+}
+
+/** A settled Buffer post whose real outcome can still be read back from Buffer. */
+export function canCheckBuffer(approval: Approval): boolean {
+  return (
+    approval.action_type === "buffer_post" &&
+    (approval.status === "executed" || approval.status === "failed") &&
+    typeof approval.execution_result?.post_id === "string" &&
+    approval.delivery !== "published"
+  );
+}
+
 /** Human-readable status badge label accounting for publishing provider receipts. */
 export function approvalStatusLabel(approval: Approval): string {
+  const buffer = bufferBadge(approval);
+  if (buffer) return buffer[0];
   if (isReadyToSend(approval)) {
     return "Ready to send";
   }
@@ -117,8 +158,7 @@ export function approvalStatusLabel(approval: Approval): string {
     return "Published in portal";
   }
   if (
-    (approval.action_type === "buffer_post" ||
-      approval.action_type === "gbp_review_reply" ||
+    (approval.action_type === "gbp_review_reply" ||
       approval.action_type === "gbp_photo" ||
       approval.action_type === "gbp_qa_answer" ||
       approval.action_type === "gbp_hours_update" ||
@@ -281,7 +321,11 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
       return [
         { key: "operation", label: "Operation", multiline: false },
         { key: "campaign_name", label: "Campaign name", multiline: false },
-        { key: "audience_name", label: "Audience / retargeting", multiline: false },
+        {
+          key: "audience_name",
+          label: "Audience / retargeting",
+          multiline: false,
+        },
       ];
     default:
       return null;
@@ -318,7 +362,12 @@ export function hasUnmappedPublishablePayloadKeys(
     if (!allowed.has(key)) {
       return true;
     }
-    if (key !== "loop" && value !== null && value !== undefined && typeof value !== "string") {
+    if (
+      key !== "loop" &&
+      value !== null &&
+      value !== undefined &&
+      typeof value !== "string"
+    ) {
       return true;
     }
   }

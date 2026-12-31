@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from deerflow.approvals.workflow import content_version
 from deerflow.config import paths as _paths_mod
 from deerflow.config.momobot_max_config import MomobotTier, tier_capabilities
 
@@ -585,7 +586,8 @@ async def maybe_auto_execute_proposal(
     if not ok:
         return row, False
     decider = f"autopilot:{policy.full_approval_granted_by or 'org_admin'}"
-    approved = await repo.decide(row["id"], approve=True, decided_by=decider)
+    # Tied to the exact content that was fact-checked: an edit made since then goes to a person instead.
+    approved = await repo.decide(row["id"], approve=True, decided_by=decider, version=content_version(row))
     if approved is None:
         return row, False
     try:
