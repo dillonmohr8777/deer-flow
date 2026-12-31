@@ -323,7 +323,9 @@ describe("Buffer posts after approval", () => {
       // Anything unproven can still be checked, as long as there is a post to ask about.
       expect(
         screen.queryByRole("button", { name: "Check Buffer" }) !== null,
-      ).toBe(label !== "Published" && !!receipt?.post_id);
+      ).toBe(
+        label !== "Published" && typeof receipt?.post_id === "string",
+      );
     },
   );
 
