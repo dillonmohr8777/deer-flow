@@ -1,7 +1,7 @@
 """social_posts: posts published to a workspace's own MomoBot page, plus per-workspace settings.
 
-Revision ID: 0054_social_posts
-Revises: 0053_board_work_plan
+Revision ID: 0056_social_posts
+Revises: 0055_client_engagements
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0054_social_posts"
-down_revision: str | Sequence[str] | None = "0053_board_work_plan"
+revision: str = "0056_social_posts"
+down_revision: str | Sequence[str] | None = "0055_client_engagements"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

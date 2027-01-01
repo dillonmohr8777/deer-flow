@@ -11,7 +11,31 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app.gateway.buffer_publish_adapter import ACTION_TYPE as BUFFER_POST_ACTION_TYPE
+from app.gateway.buffer_publish_adapter import BufferPublishAdapter
 from app.gateway.composio_approval_adapter import ComposioAdapter
+from app.gateway.gbp_publish_adapter import (
+    GBP_HOURS_UPDATE_ACTION_TYPE,
+    GBP_PHOTO_ACTION_TYPE,
+    GBP_POST_ACTION_TYPE,
+    GBP_QA_ANSWER_ACTION_TYPE,
+    GBP_REVIEW_REPLY_ACTION_TYPE,
+    GbpHoursUpdateAdapter,
+    GbpPhotoPublishAdapter,
+    GbpPostPublishAdapter,
+    GbpQaAnswerAdapter,
+    GbpReviewReplyAdapter,
+)
+from app.gateway.marketing_publish_adapters import (
+    META_AD_CHANGE_ACTION_TYPE,
+    SITE_PREVIEW_ACTION_TYPE,
+    WORDPRESS_DRAFT_ACTION_TYPE,
+    EmailPublishAdapter,
+    GoogleAdsDraftAdapter,
+    MetaAdsChangeAdapter,
+    SitePreviewDeployAdapter,
+    WordPressDraftAdapter,
+)
 from deerflow.approvals import ActionAdapter, AdapterOutcome
 
 logger = logging.getLogger(__name__)
@@ -61,8 +85,8 @@ class ReadyToSendStub:
 
 ADAPTERS: dict[str, ActionAdapter] = {
     "slack_message": SlackAdapter(),
-    "email": ReadyToSendStub("Approved. Gmail sending is not wired yet; send this manually."),
-    "ad_change": ReadyToSendStub("Approved. Ad changes are never applied automatically; apply this manually."),
+    "email": EmailPublishAdapter(),
+    "ad_change": GoogleAdsDraftAdapter(),
     "other": ReadyToSendStub("Approved. No executor exists for this type; handle it manually."),
 }
 
@@ -76,9 +100,33 @@ def register_adapter(action_type: str, adapter: ActionAdapter) -> None:
 
 
 register_adapter("composio_tool_call", ComposioAdapter())
+BUFFER_ADAPTER = BufferPublishAdapter()
+register_adapter(BUFFER_POST_ACTION_TYPE, BUFFER_ADAPTER)
+register_adapter(GBP_POST_ACTION_TYPE, GbpPostPublishAdapter())
+register_adapter(GBP_REVIEW_REPLY_ACTION_TYPE, GbpReviewReplyAdapter())
+register_adapter(GBP_PHOTO_ACTION_TYPE, GbpPhotoPublishAdapter())
+register_adapter(GBP_QA_ANSWER_ACTION_TYPE, GbpQaAnswerAdapter())
+register_adapter(GBP_HOURS_UPDATE_ACTION_TYPE, GbpHoursUpdateAdapter())
+register_adapter(META_AD_CHANGE_ACTION_TYPE, MetaAdsChangeAdapter())
+register_adapter(SITE_PREVIEW_ACTION_TYPE, SitePreviewDeployAdapter())
+register_adapter(WORDPRESS_DRAFT_ACTION_TYPE, WordPressDraftAdapter())
 
 
 async def execute_approved(action: dict[str, Any]) -> AdapterOutcome:
+    from deerflow.approvals.autonomy import is_kill_switch_active
+    from deerflow.runtime.user_context import resolve_organization_id
+
+    ws_id = str(action.get("organization_id") or action.get("workspace_id") or resolve_organization_id() or "").strip()
+    if ws_id and is_kill_switch_active(ws_id):
+        return AdapterOutcome(
+            "failed",
+            {
+                "state": "kill_switch_active",
+                "action_id": str(action.get("id") or ""),
+                "workspace_id": ws_id,
+            },
+            error="Workspace emergency kill switch is active; all outbound executions are halted.",
+        )
     adapter = ADAPTERS.get(action["action_type"]) or _EXTENSION_ADAPTERS.get(action["action_type"])
     if adapter is None:
         return AdapterOutcome("failed", error=f"No adapter for {action['action_type']!r}")

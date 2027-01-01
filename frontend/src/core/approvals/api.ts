@@ -36,6 +36,16 @@ export async function listApprovals(
   return ((await response.json()) as { approvals: Approval[] }).approvals;
 }
 
+/** ``GET /api/approvals/{id}`` -- one action as it is now. */
+export async function getApproval(id: string): Promise<Approval> {
+  const response = await send(
+    `/${id}`,
+    { method: "GET" },
+    "Failed to load the approval.",
+  );
+  return (await response.json()) as Approval;
+}
+
 /** ``PATCH /api/approvals/{id}`` -- edit a still-pending action. */
 export async function editApproval(
   id: string,
@@ -53,12 +63,29 @@ export async function editApproval(
   return (await response.json()) as Approval;
 }
 
-/** ``POST /api/approvals/{id}/approve`` -- releases the action to its executor. */
-export async function approveApproval(id: string): Promise<Approval> {
+/** ``POST /api/approvals/{id}/approve`` -- releases the action to its executor, if it still is what ``version`` names. */
+export async function approveApproval(
+  id: string,
+  version: string | undefined,
+): Promise<Approval> {
   const response = await send(
     `/${id}/approve`,
-    { method: "POST" },
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version }),
+    },
     "Failed to approve.",
+  );
+  return (await response.json()) as Approval;
+}
+
+/** ``POST /api/approvals/{id}/check-buffer`` -- reads the post back; publishes nothing. */
+export async function checkBufferPost(id: string): Promise<Approval> {
+  const response = await send(
+    `/${id}/check-buffer`,
+    { method: "POST" },
+    "Failed to check Buffer.",
   );
   return (await response.json()) as Approval;
 }

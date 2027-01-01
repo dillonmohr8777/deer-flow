@@ -4,6 +4,7 @@ import {
   BotIcon,
   BellIcon,
   CableIcon,
+  PlugZapIcon,
   InfoIcon,
   BrainIcon,
   GraduationCapIcon,
@@ -110,10 +111,24 @@ const AuditSettingsPage = dynamic(
     import("./audit-settings-page").then((module) => module.AuditSettingsPage),
   { loading: SettingsPageLoading },
 );
+const ConnectAiSettingsPage = dynamic(
+  () =>
+    import("./connect-ai-settings-page").then(
+      (module) => module.ConnectAiSettingsPage,
+    ),
+  { loading: SettingsPageLoading },
+);
 const InviteSettingsPage = dynamic(
   () =>
     import("./invite-settings-page").then(
       (module) => module.InviteSettingsPage,
+    ),
+  { loading: SettingsPageLoading },
+);
+const AutonomySettingsPage = dynamic(
+  () =>
+    import("./autonomy-settings-page").then(
+      (module) => module.AutonomySettingsPage,
     ),
   { loading: SettingsPageLoading },
 );
@@ -124,12 +139,14 @@ export type SettingsSection =
   | "security"
   | "appearance"
   | "channels"
+  | "autonomy"
   | "memory"
   | "subagents"
   | "notification"
   | "experience"
   | "audit"
   | "invite"
+  | "connectAi"
   | "about";
 
 type SettingsDialogProps = React.ComponentProps<typeof Dialog> & {
@@ -207,6 +224,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
         icon: CableIcon,
       },
       {
+        id: "autonomy",
+        label: t.settings.sections.autonomy,
+        icon: ShieldCheckIcon,
+      },
+      {
         id: "memory",
         label: t.settings.sections.memory,
         icon: BrainIcon,
@@ -226,6 +248,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
         label: t.settings.sections.invite,
         icon: UserPlusIcon,
       },
+      {
+        id: "connectAi",
+        label: t.settings.sections.connectAi,
+        icon: PlugZapIcon,
+      },
       { id: "about", label: t.settings.sections.about, icon: InfoIcon },
     ],
     [
@@ -234,12 +261,14 @@ export function SettingsDialog(props: SettingsDialogProps) {
       t.settings.sections.security,
       t.settings.sections.appearance,
       t.settings.sections.channels,
+      t.settings.sections.autonomy,
       t.settings.sections.memory,
       t.settings.sections.subagents,
       t.settings.sections.notification,
       t.settings.sections.experience,
       t.settings.sections.audit,
       t.settings.sections.invite,
+      t.settings.sections.connectAi,
       t.settings.sections.about,
     ],
   );
@@ -333,8 +362,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
               {activeSection === "notification" && <NotificationSettingsPage />}
               {activeSection === "experience" && <ExperienceSettingsPage />}
               {activeSection === "channels" && <ChannelsSettingsPage />}
+              {activeSection === "autonomy" && <AutonomySettingsPage />}
               {activeSection === "audit" && <AuditSettingsPage />}
               {activeSection === "invite" && <InviteSettingsPage />}
+              {activeSection === "connectAi" && <ConnectAiSettingsPage />}
               {activeSection === "about" && <AboutSettingsPage />}
             </div>
           </ScrollArea>

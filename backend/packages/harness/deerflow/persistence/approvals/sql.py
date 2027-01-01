@@ -20,7 +20,7 @@ from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from deerflow.approvals.workflow import STATUSES, InvalidPayloadError, notify_created, validate_payload
+from deerflow.approvals.workflow import STATUSES, InvalidPayloadError, content_version, notify_created, validate_payload
 from deerflow.persistence.approvals.model import PendingActionRow
 from deerflow.persistence.clients.model import ClientAssignmentRow
 from deerflow.persistence.organizations.identity import private_organization_id
@@ -31,6 +31,7 @@ from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user,
 from deerflow.utils.time import coerce_iso
 
 _TIME_KEYS = ("created_at", "updated_at", "decided_at", "executed_at")
+_KEEP = object()
 
 
 def _to_dict(row: PendingActionRow) -> dict[str, Any]:
@@ -277,15 +278,24 @@ class PendingActionRepository:
             await session.commit()
         return rejected
 
-    async def _transition(self, action_id: str, uid: str, expected: str, **values: Any) -> dict | None:
+    async def _transition(self, action_id: str, uid: str, expected: str, *, seen: str | None = None, version: str | None = None, **values: Any) -> dict | None:
+        """``seen`` is the ``updated_at`` the caller based its change on; a row that changed since is left alone.
+
+        ``version`` is the ``content_version`` a decision covers; a row with any other content is left alone too.
+        Returns the row as this transaction wrote it, never a later read that could hold someone else's change.
+        """
         stmt = self._scope(update(PendingActionRow).where(PendingActionRow.id == action_id, PendingActionRow.status == expected), uid)
-        stmt = stmt.values(updated_at=datetime.now(UTC), **values)
+        if seen is not None:
+            stmt = stmt.where(PendingActionRow.updated_at == datetime.fromisoformat(seen))
+        stmt = stmt.values(updated_at=datetime.now(UTC), **values).returning(PendingActionRow)
         async with self._sf() as session:
-            result = await session.execute(stmt)
-            await session.commit()
-            if result.rowcount != 1:
+            row = (await session.execute(stmt)).scalars().first()
+            written = _to_dict(row) if row is not None else None
+            if written is None or (version is not None and content_version(written) != version):
+                await session.rollback()
                 return None
-        return await self.get(action_id, user_id=uid)
+            await session.commit()
+            return written
 
     async def edit(self, action_id: str, *, target: str | None = None, payload: dict | None = None, title: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
         """Edit a still-pending action. Validated against the (possibly new) target."""
@@ -301,22 +311,23 @@ class PendingActionRepository:
         values: dict[str, Any] = {"target": new_target[:512], "payload": new_payload}
         if title is not None:
             values["title"] = title[:255]
-        return await self._transition(action_id, uid, "pending", **values)
+        return await self._transition(action_id, uid, "pending", seen=current["updated_at"], **values)
 
-    async def set_fact_check(self, action_id: str, fact_check: dict | None, *, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
-        """Replace the stored fact check of a still-pending action (used when an edit changes the claims)."""
-        uid = resolve_user_id(user_id, method_name="PendingActionRepository.set_fact_check")
-        return await self._transition(action_id, uid, "pending", fact_check=fact_check)
+    async def decide(self, action_id: str, *, approve: bool, decided_by: str, version: str | None = None, fact_check: Any = _KEEP, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Decide a pending action. With ``version``, only if its content is still exactly that.
 
-    async def decide(self, action_id: str, *, approve: bool, decided_by: str, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        ``fact_check`` replaces the stored one in the same transaction, so no edit can land between check and decision.
+        """
         uid = resolve_user_id(user_id, method_name="PendingActionRepository.decide")
         return await self._transition(
             action_id,
             uid,
             "pending",
+            version=version,
             status="approved" if approve else "rejected",
             decided_by=decided_by,
             decided_at=datetime.now(UTC),
+            **({} if fact_check is _KEEP else {"fact_check": fact_check}),
         )
 
     async def record_outcome(self, action_id: str, *, status: str, result: dict, error: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
@@ -345,3 +356,108 @@ class PendingActionRepository:
             if result.rowcount != 1:
                 return None
         return await self.get(action_id)
+
+    async def claim_buffer_execution(self, action_id: str, *, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Durably fence one Buffer publish attempt before transport; a crash leaves outcome_unknown, never retryable."""
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.claim_buffer_execution")
+        stmt = self._scope(
+            update(PendingActionRow).where(
+                PendingActionRow.id == action_id,
+                PendingActionRow.action_type == "buffer_post",
+                PendingActionRow.status == "approved",
+                PendingActionRow.execution_result.is_(None),
+            ),
+            uid,
+        ).values(
+            execution_result={"provider": "buffer", "state": "outcome_unknown", "attempted": True},
+            error="outcome_unknown: Buffer publish attempt claimed; reconcile Buffer before retrying",
+            updated_at=datetime.now(UTC),
+        )
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            if result.rowcount != 1:
+                return None
+        return await self.get(action_id, user_id=uid)
+
+    async def record_buffer_read_back(self, action_id: str, *, status: str, result: dict, error: str | None = None, seen: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Update a settled Buffer row with what Buffer reports now. Never reopens a row or makes it publishable.
+
+        ``seen`` is the row's ``updated_at`` read before Buffer was asked. If the row changed since, nothing is
+        written and this returns ``None``, so a slow older answer cannot replace a newer one. A caller that does
+        not pass it is held to ``checked_at`` order instead.
+        """
+        if status not in {"executed", "failed"}:
+            raise ValueError("A Buffer read-back can only settle a row as executed or failed")
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.record_buffer_read_back")
+        stored_check = PendingActionRow.execution_result["checked_at"].as_string()
+        not_newer = PendingActionRow.updated_at == datetime.fromisoformat(seen) if seen else or_(stored_check.is_(None), stored_check < str(result.get("checked_at") or ""))
+        stmt = self._scope(
+            update(PendingActionRow).where(
+                PendingActionRow.id == action_id,
+                PendingActionRow.action_type == "buffer_post",
+                PendingActionRow.status.in_(("executed", "failed")),
+                not_newer,
+            ),
+            uid,
+        ).values(status=status, execution_result=result, error=error, updated_at=datetime.now(UTC))
+        async with self._sf() as session:
+            changed = await session.execute(stmt)
+            await session.commit()
+            if changed.rowcount != 1:
+                return None
+        return await self.get(action_id, user_id=uid)
+
+    async def mark_buffer_conflict(self, action_id: str, *, answer: dict, error: str | None = None, user_id: str | None | _AutoSentinel = AUTO) -> bool:
+        """Show ``unknown`` on a settled Buffer row because Buffer also gave ``answer``, which disagrees with the saved one.
+
+        ``answer`` lost the race to be saved, so either of the two can be the older one. Both stay in ``conflict``
+        until a new check replaces them. Writes nothing if they agree or the row already shows ``unknown``, or if
+        ``answer`` only failed to say anything about a post that is saved as failed.
+        """
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.mark_buffer_conflict")
+        # Writing first takes the lock, so the row cannot change between being read here and being marked.
+        lock = self._scope(
+            update(PendingActionRow).where(PendingActionRow.id == action_id, PendingActionRow.action_type == "buffer_post", PendingActionRow.status.in_(("executed", "failed"))),
+            uid,
+        ).values(updated_at=datetime.now(UTC))
+        async with self._sf() as session:
+            row = (await session.execute(lock.returning(PendingActionRow))).scalars().first()
+            saved = dict((row.execution_result if row is not None else None) or {})
+            silent = row is not None and row.status == "failed" and answer.get("state") == "unknown"
+            if row is None or silent or saved.get("state") in ("unknown", answer.get("state")):
+                await session.rollback()
+                return False
+            keys = ("state", "post_status", "checked_at")
+            conflict = {"saved": {**{k: saved.get(k) for k in keys}, "error": row.error}, "other": {**{k: answer.get(k) for k in keys}, "error": error}}
+            reason = error or row.error
+            row.execution_result = {**saved, "state": "unknown", "post_status": "conflicting_answers", "status_source": None, "conflict": conflict}
+            row.error = "Buffer gave two different answers about this post, so its status is not known. Check Buffer again." + (f" One answer was: {reason}" if reason else "")
+            row.status = "executed"
+            await session.commit()
+            return True
+
+    async def claim_gbp_execution(self, action_id: str, *, action_type: str, user_id: str | None | _AutoSentinel = AUTO) -> dict | None:
+        """Durably fence one Google Business Profile write attempt before transport; a crash leaves outcome_unknown."""
+        if action_type not in {"gbp_post", "gbp_review_reply"}:
+            return None
+        uid = resolve_user_id(user_id, method_name="PendingActionRepository.claim_gbp_execution")
+        stmt = self._scope(
+            update(PendingActionRow).where(
+                PendingActionRow.id == action_id,
+                PendingActionRow.action_type == action_type,
+                PendingActionRow.status == "approved",
+                PendingActionRow.execution_result.is_(None),
+            ),
+            uid,
+        ).values(
+            execution_result={"provider": "gbp", "state": "outcome_unknown", "attempted": True},
+            error="outcome_unknown: Google Business Profile write attempt claimed; reconcile GBP before retrying",
+            updated_at=datetime.now(UTC),
+        )
+        async with self._sf() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            if result.rowcount != 1:
+                return None
+        return await self.get(action_id, user_id=uid)

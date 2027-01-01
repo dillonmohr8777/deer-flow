@@ -6,10 +6,12 @@ runs the same adapter path as the web Approve button (email/ad_change/other only
 mark the row ``ready_to_send``; nothing is emailed), Skip rejects the row, Edit
 just links to the item in the UI. Only Slack users in ``user_ids`` may act.
 
-Types in ``WEB_ONLY_TYPES`` (social posts) need the workspace context and the
-owner-or-admin check of the web inbox, which a DM button press does not carry:
-their DM has no Approve or Skip buttons, and a press on one is answered with a
-link to MomoBot without settling the row.
+Types in ``WEB_ONLY_TYPES`` (social posts, on Buffer or on the workspace's own
+MomoBot page, and the other publishing types) require the workspace
+context, owner-or-admin role check, and edit fact-recheck of the web inbox,
+which a Slack DM button press does not carry: their DM has no Approve or Skip
+buttons, and a press on an older message returns a link to MomoBot without
+settling the row.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -27,7 +30,24 @@ ACTION_PREFIX = "momo_approval_"
 VERBS = ("approve", "edit", "skip")
 SUMMARY_CHARS = 600
 DEFAULT_BASE_URL = "http://127.0.0.1:2026"
-WEB_ONLY_TYPES = frozenset({"social_post"})
+WEB_ONLY_TYPES = frozenset({"buffer_post", "gbp_post", "gbp_review_reply", "site_preview_deploy", "social_post", "wordpress_draft"})
+
+
+def is_web_only_action_type(action_type: str | None) -> bool:
+    """Return True if *action_type* must be approved in the MomoBot web Approvals inbox.
+
+    Live email dispatch (when Resend credentials + sender are configured) is also
+    web-only so Slack DM buttons can never dispatch external emails without web
+    workspace and owner/admin authorization.
+    """
+    if action_type in WEB_ONLY_TYPES:
+        return True
+    if action_type == "email":
+        has_cred = bool((os.environ.get("EMAIL_RESEND_API_KEY") or os.environ.get("RESEND_API_KEY") or "").strip())
+        has_sender = bool((os.environ.get("EMAIL_WORKSPACE_SENDERS") or os.environ.get("EMAIL_FROM_ADDRESS") or "").strip())
+        if has_cred and has_sender:
+            return True
+    return False
 
 _SECRET_RE = re.compile(r"(xox[abprs]-[\w-]+|xapp-[\w-]+|sk-[\w-]{8,}|Bearer\s+[\w.~+/=-]{8,}|(?i:(?:api[_-]?key|token|password|secret)\s*[:=]\s*)\S+)")
 
@@ -84,7 +104,7 @@ def build_message(row: dict[str, Any], cfg: ApprovalsDmConfig) -> tuple[str, lis
     title = str(row.get("title") or "").strip() or "Untitled"
     head = f"*{_esc(_client(row))}* | {_esc(str(row['action_type']))} | {_esc(title[:120])}"
     action_id = str(row["id"])
-    if row.get("action_type") in WEB_ONLY_TYPES:
+    if is_web_only_action_type(row.get("action_type")):
         blocks = [
             {"type": "section", "text": {"type": "mrkdwn", "text": head}},
             {"type": "section", "text": {"type": "mrkdwn", "text": _esc(snippet) or "_(empty)_"}},
@@ -161,7 +181,7 @@ async def route_action(action: ParsedAction, cfg: ApprovalsDmConfig, store: Appr
         return ActionResult("missing", "That approval no longer exists.")
     if action.verb == "edit":
         return ActionResult("edit", f"Edit it here: {item_url(cfg, action.item_id)}")
-    if row.get("action_type") in WEB_ONLY_TYPES:
+    if is_web_only_action_type(row.get("action_type")):
         return ActionResult("web_only", f"Approve this one in MomoBot: {item_url(cfg, action.item_id)}")
     approve = action.verb == "approve"
     decided = await store.decide(row, approve=approve, decided_by=f"slack:{action.user_id}")

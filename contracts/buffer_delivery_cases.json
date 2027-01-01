@@ -1,0 +1,53 @@
+{
+  "description": "Stored receipts of an executed buffer_post on channel ch_1, what the server says each one proves (buffer_delivery), and the inbox label. The backend tests check delivery in the inbox API, the calendar and chat. The frontend tests check that the inbox words that answer and nothing else. The first six are receipts from before MomoBot recorded where a status came from.",
+  "cases": [
+    { "name": "no-receipt", "receipt": null, "delivery": "unknown", "label": "Status unknown" },
+    { "name": "only-scheduled", "receipt": { "state": "scheduled", "post_id": "p" }, "delivery": "unknown", "label": "Status unknown" },
+    { "name": "only-published", "receipt": { "state": "published", "post_id": "p" }, "delivery": "unknown", "label": "Status unknown" },
+    { "name": "only-draft", "receipt": { "state": "draft_saved", "post_id": "p" }, "delivery": "unknown", "label": "Status unknown" },
+    { "name": "only-sending", "receipt": { "state": "sending", "post_id": "p" }, "delivery": "unknown", "label": "Status unknown" },
+    { "name": "only-waiting", "receipt": { "state": "needs_approval", "post_id": "p" }, "delivery": "unknown", "label": "Status unknown" },
+    {
+      "name": "published-but-buffer-said-error",
+      "receipt": { "state": "published", "post_status": "error", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "published-without-post-id",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "channel_id": "ch_1" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "guessed-queue",
+      "receipt": { "state": "created_in_buffer", "post_status": "scheduled", "post_id": "p", "channel_id": "ch_1" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "sent-on-another-network",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1", "service": "facebook" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "post-id-is-not-text",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": { "value": null }, "channel_id": "ch_1" },
+      "delivery": "unknown",
+      "label": "Status unknown"
+    },
+    {
+      "name": "confirmed-on-the-same-network",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1", "service": "LinkedIn" },
+      "delivery": "published",
+      "label": "Published"
+    },
+    {
+      "name": "confirmed-sent",
+      "receipt": { "state": "published", "post_status": "sent", "status_source": "buffer", "post_id": "p", "channel_id": "ch_1" },
+      "delivery": "published",
+      "label": "Published"
+    }
+  ]
+}

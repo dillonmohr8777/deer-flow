@@ -844,6 +844,8 @@ export interface Translations {
     modelLoadFailed: string;
     modelLoadRetry: string;
     modelLoadRetrying: string;
+    noPhiBanner: string;
+    noPhiBannerDetail: string;
   };
 
   // Conversation
@@ -1178,6 +1180,7 @@ export interface Translations {
       security: string;
       appearance: string;
       channels: string;
+      autonomy: string;
       memory: string;
       subagents: string;
       notification: string;
@@ -1185,6 +1188,65 @@ export interface Translations {
       about: string;
       audit: string;
       invite: string;
+      connectAi: string;
+    };
+    connectAi: {
+      title: string;
+      description: string;
+      warningTitle: string;
+      warnings: {
+        password: string;
+        readOnly: string;
+        revoke: string;
+        dataLeaves: string;
+      };
+      createTitle: string;
+      nameLabel: string;
+      namePlaceholder: string;
+      expiryLabel: string;
+      expiryOption: (days: number) => string;
+      submit: string;
+      submitting: string;
+      secretTitle: (name: string) => string;
+      secretLabel: string;
+      copySecret: string;
+      copied: string;
+      copyFailed: string;
+      secretShownOnce: string;
+      secretDone: string;
+      listTitle: string;
+      listEmpty: string;
+      listLoading: string;
+      listFailed: string;
+      retry: string;
+      createdOn: (when: string) => string;
+      lastUsed: (when: string) => string;
+      neverUsed: string;
+      expiresOn: (when: string) => string;
+      noExpiry: string;
+      revoke: string;
+      revokeConfirm: (name: string) => string;
+      revokeConfirmYes: string;
+      revokeCancel: string;
+      revoking: string;
+      setupTitle: string;
+      setupIntro: (url: string) => string;
+      snippetDesktopTitle: string;
+      snippetDesktopNote: string;
+      snippetGenericTitle: string;
+      snippetGenericNote: string;
+      snippetCurlTitle: string;
+      snippetCurlNote: string;
+      oauthNote: string;
+      untestedNote: string;
+      copySnippet: string;
+      errors: {
+        forbidden: string;
+        invalid: string;
+        unavailable: string;
+        network: string;
+        unknown: string;
+      };
     };
     audit: {
       title: string;

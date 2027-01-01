@@ -63,7 +63,9 @@ def momobot_max_available_to(user: Any, config: AppConfig, *, is_internal: bool 
     settings = config.momobot_max
     if not settings.enabled:
         return False
-    if tier != "max":
+    if tier == "pro":
+        model = settings.pro_model or settings.base_model
+    elif tier != "max":
         model = settings.base_model
     elif staff_runs_cheap(user, settings, fail_closed=config.authorization.fail_closed):
         model = settings.staff_model
@@ -73,9 +75,9 @@ def momobot_max_available_to(user: Any, config: AppConfig, *, is_internal: bool 
 
 
 async def client_tier(actor_user_id: str | None, config: AppConfig) -> str:
-    """``max`` when the client of the caller's workspace is unlocked for MomoBot Max, else ``base`` (no client counts as base)."""
+    """``max`` when unlocked for Max, ``pro`` when unlocked for Pro, else ``base``."""
     keys = await client_keys_for_user(actor_user_id, resolve_organization_id()) if actor_user_id else ()
-    return "max" if config.momobot_max.unlocked_for(keys) else "base"
+    return config.momobot_max.tier_for(keys)
 
 
 def client_side_model(user: Any, requested: str | None) -> str | None:

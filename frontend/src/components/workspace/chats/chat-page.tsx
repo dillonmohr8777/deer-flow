@@ -1,13 +1,14 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { Folder } from "lucide-react";
+import { Code2Icon, Folder } from "lucide-react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { type PromptInputMessage } from "@/components/ai-elements/prompt-input";
+import { Button } from "@/components/ui/button";
 import { ArtifactTrigger } from "@/components/workspace/artifacts";
 import { BrowserTrigger } from "@/components/workspace/browser-view";
 import { MomentumGlyph } from "@/components/workspace/command-center/momentum-glyph";
@@ -37,7 +38,14 @@ import { ThreadSubagentBatches } from "@/components/workspace/thread-subagent-ba
 import { ThreadTitle } from "@/components/workspace/thread-title";
 import { TodoList } from "@/components/workspace/todo-list";
 import { TokenUsageIndicator } from "@/components/workspace/token-usage-indicator";
+import { Tooltip } from "@/components/workspace/tooltip";
 import { useActiveGoal } from "@/components/workspace/use-active-goal";
+import {
+  useWorkspaceVoiceStatus,
+  type WorkspaceVoiceDisplayMode,
+  WorkspaceVoiceDrawer,
+  WorkspaceVoiceTrigger,
+} from "@/components/workspace/voice/workspace-voice-agent";
 import { Welcome } from "@/components/workspace/welcome";
 import { WorkspaceSidebarTrigger } from "@/components/workspace/workspace-sidebar-trigger";
 import { useAuth, useIsClient } from "@/core/auth/AuthProvider";
@@ -63,7 +71,11 @@ import { isHiddenFromUIMessage } from "@/core/messages/utils";
 import { useModels } from "@/core/models/hooks";
 import { useNotification } from "@/core/notification/hooks";
 import { useProject } from "@/core/projects";
-import { useLocalSettings, useThreadSettings } from "@/core/settings";
+import {
+  useCleanClientMode,
+  useLocalSettings,
+  useThreadSettings,
+} from "@/core/settings";
 import { resolveThreadContext } from "@/core/settings/store";
 import { createThread } from "@/core/threads/api";
 import {
@@ -82,6 +94,7 @@ import { env } from "@/env";
 import { cn } from "@/lib/utils";
 
 import { ChatBox } from "./chat-box";
+import { ClientStarterCards } from "./client-starter-cards";
 import { useSpecificChatMode } from "./use-chat-mode";
 import { useThreadChat } from "./use-thread-chat";
 
@@ -116,11 +129,17 @@ export default function ChatPage() {
   const queryClient = useQueryClient();
   const [settings, setSettings] = useThreadSettings(threadId);
   const [localSettings, setLocalSettings] = useLocalSettings();
+  const {
+    cleanClientMode,
+    canToggleDeveloperDetails,
+    showDeveloperDetails,
+    setShowDeveloperDetails,
+  } = useCleanClientMode();
   const { enabled: browserControlEnabled } = useBrowserControlEnabled();
   const { models, tokenUsageEnabled } = useModels();
   const threadTokenUsage = useThreadTokenUsage(
     isNewThread || isMock ? undefined : threadId,
-    { enabled: !isMock && !isClient },
+    { enabled: !isMock && !cleanClientMode },
   );
   const threadMetadata = useThreadMetadata(threadId, {
     enabled: !isNewThread && !isMock,
@@ -174,6 +193,27 @@ export default function ChatPage() {
         : null,
     [knowledgeScope, selectorVisible],
   );
+
+  const workspaceVoiceQuery = useWorkspaceVoiceStatus(
+    !isClient && !isMock && env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY !== "true",
+  );
+  const workspaceVoiceEnabled = workspaceVoiceQuery.data?.enabled === true;
+  const workspaceVoiceName =
+    workspaceVoiceQuery.data?.workspace_name ?? "Workspace";
+  const [voiceOpen, setVoiceOpen] = useState(true);
+  const [voiceMode, setVoiceMode] =
+    useState<WorkspaceVoiceDisplayMode>("center");
+  const [voiceLive, setVoiceLive] = useState(false);
+
+  useEffect(() => {
+    if (!isWelcomeMode) {
+      setVoiceMode("mini");
+    }
+  }, [isWelcomeMode]);
+
+  const centeredWelcome =
+    isWelcomeMode &&
+    !(workspaceVoiceEnabled && voiceOpen && voiceMode === "center");
 
   const {
     thread,
@@ -421,9 +461,10 @@ export default function ChatPage() {
     [branchThread, isMock, isNewThread, router, t, threadId],
   );
 
-  const tokenUsageInlineMode = tokenUsageEnabled
-    ? localSettings.tokenUsage.inlineMode
-    : "off";
+  const tokenUsageInlineMode =
+    !cleanClientMode && tokenUsageEnabled
+      ? localSettings.tokenUsage.inlineMode
+      : "off";
   const hasTodos = (thread.values.todos?.length ?? 0) > 0;
   const browserEnabled =
     !isNewThread && !isMock && browserControlEnabled && !isClient;
@@ -509,7 +550,7 @@ export default function ChatPage() {
                 {!isNewThread && !isMock && !isClient && (
                   <ThreadScheduledTasksLink threadId={threadId} />
                 )}
-                {isClient ? null : tokenUsageEnabled ? (
+                {cleanClientMode ? null : tokenUsageEnabled ? (
                   <TokenUsageIndicator
                     threadId={isNewThread ? undefined : threadId}
                     backendUsage={backendTokenUsage}
@@ -525,6 +566,45 @@ export default function ChatPage() {
                 ) : (
                   <ContextUsageBadge contextUsage={contextUsage} />
                 )}
+                {!isMock && canToggleDeveloperDetails && (
+                  <Tooltip
+                    content={
+                      showDeveloperDetails
+                        ? "Hide developer details (Clean Client Mode)"
+                        : "Show developer details (tokens & file diffs)"
+                    }
+                  >
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant={showDeveloperDetails ? "secondary" : "ghost"}
+                      aria-label={
+                        showDeveloperDetails
+                          ? "Hide developer details"
+                          : "Show developer details"
+                      }
+                      aria-pressed={showDeveloperDetails}
+                      data-testid="developer-details-toggle"
+                      onClick={() =>
+                        setShowDeveloperDetails(!showDeveloperDetails)
+                      }
+                    >
+                      <Code2Icon className="size-4" />
+                    </Button>
+                  </Tooltip>
+                )}
+                {workspaceVoiceEnabled && (
+                  <WorkspaceVoiceTrigger
+                    open={voiceOpen}
+                    live={voiceLive}
+                    onToggle={() =>
+                      setVoiceOpen((prev) => {
+                        if (prev) setVoiceLive(false);
+                        return !prev;
+                      })
+                    }
+                  />
+                )}
                 <SidecarTrigger />
                 {browserEnabled && <BrowserTrigger />}
                 <ExportTrigger threadId={threadId} />
@@ -533,12 +613,30 @@ export default function ChatPage() {
               </div>
             </header>
             <main className="flex min-h-0 max-w-full grow flex-col">
+              {workspaceVoiceEnabled && voiceOpen && (
+                <WorkspaceVoiceDrawer
+                  open={voiceOpen}
+                  mode={voiceMode}
+                  workspaceName={workspaceVoiceName}
+                  accountIntro={workspaceVoiceQuery.data?.account_intro}
+                  onModeChange={setVoiceMode}
+                  onClose={() => {
+                    setVoiceOpen(false);
+                    setVoiceLive(false);
+                  }}
+                  onLiveChange={setVoiceLive}
+                  chatBusy={thread.isLoading || isUploading}
+                  onSendToChat={(summary) => {
+                    void handleSubmit({ text: summary, files: [] });
+                  }}
+                />
+              )}
               <div className="flex min-h-0 flex-1 justify-center">
                 <MessageList
                   archiveDownloadsEnabled={
                     isNewThread || isMock || threadMetadata.data != null
                   }
-                  className={cn("size-full", !isWelcomeMode && "pt-10")}
+                  className={cn("size-full", !centeredWelcome && "pt-10")}
                   testId="main-message-list"
                   threadId={threadId}
                   thread={thread}
@@ -594,7 +692,7 @@ export default function ChatPage() {
                   "right-0 bottom-0 left-0 z-30 flex justify-center px-3 sm:px-4",
                   // The disclaimer hangs below the composer (top-full); the
                   // padding keeps it clear of the bottom edge and home bar.
-                  isWelcomeMode
+                  centeredWelcome
                     ? "absolute"
                     : "relative shrink-0 pb-[max(1.75rem,env(safe-area-inset-bottom))]",
                 )}
@@ -605,9 +703,9 @@ export default function ChatPage() {
                 <div
                   className={cn(
                     "relative w-full",
-                    isWelcomeMode &&
+                    centeredWelcome &&
                       "-translate-y-[min(calc(50vh_-_100px),calc(100vh_-_560px))] sm:-translate-y-[min(calc(50vh_-_96px),calc(100vh_-_430px))]",
-                    isWelcomeMode
+                    centeredWelcome
                       ? "max-w-(--container-width-sm)"
                       : "max-w-(--container-width-md)",
                   )}
@@ -616,13 +714,13 @@ export default function ChatPage() {
                     <div
                       className={cn(
                         "right-0 left-0 z-0",
-                        isWelcomeMode ? "absolute -top-4" : "relative",
+                        centeredWelcome ? "absolute -top-4" : "relative",
                       )}
                     >
                       <div
                         className={cn(
                           "right-0 bottom-0 left-0 flex flex-col",
-                          isWelcomeMode ? "absolute" : "relative",
+                          centeredWelcome ? "absolute" : "relative",
                         )}
                       >
                         {activeGoal && <GoalStatus goal={activeGoal} />}
@@ -639,9 +737,9 @@ export default function ChatPage() {
                     <InputBox
                       className={cn(
                         "w-full",
-                        isWelcomeMode && "-translate-y-2 sm:-translate-y-4",
+                        centeredWelcome && "-translate-y-2 sm:-translate-y-4",
                       )}
-                      isWelcomeMode={isWelcomeMode}
+                      isWelcomeMode={centeredWelcome}
                       threadId={threadId}
                       draftThreadId={isNewThread ? "new" : threadId}
                       knowledgeScopeControl={
@@ -664,7 +762,7 @@ export default function ChatPage() {
                       }
                       context={settings.context}
                       extraHeader={
-                        isWelcomeMode &&
+                        centeredWelcome &&
                         !hasGoal &&
                         !hasTodos && <Welcome mode={settings.context.mode} />
                       }
@@ -695,6 +793,21 @@ export default function ChatPage() {
                       )}
                     />
                   )}
+                  {mountedRef.current &&
+                    centeredWelcome &&
+                    !hasGoal &&
+                    !hasTodos &&
+                    settings.context.experience_mode === "easy" && (
+                      <div className="mt-3 w-full">
+                        <ClientStarterCards
+                          threadId={isNewThread ? null : threadId}
+                          showEscalate={!isClient}
+                          onSelectPrompt={(prompt) => {
+                            void handleSubmit({ text: prompt, files: [] });
+                          }}
+                        />
+                      </div>
+                    )}
                   {env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" && (
                     <div className="text-muted-foreground w-full translate-y-12 text-center text-xs">
                       {t.common.notAvailableInDemoMode}

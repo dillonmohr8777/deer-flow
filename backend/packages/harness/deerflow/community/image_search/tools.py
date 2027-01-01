@@ -7,6 +7,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.search_failure import search_failed_result
 from deerflow.config import get_app_config
 
 logger = logging.getLogger(__name__)
@@ -42,13 +43,8 @@ def _search_images(
     """
     try:
         from ddgs import DDGS
-    except ImportError:
-        logger.error("ddgs library not installed. Run: pip install ddgs")
-        return []
 
-    ddgs = DDGS(timeout=30)
-
-    try:
+        ddgs = DDGS(timeout=30)
         kwargs = {
             "region": region,
             "safesearch": safesearch,
@@ -122,8 +118,8 @@ def image_search_tool(
         license_image=license_image,
     )
 
-    if not results:
-        return json.dumps({"error": "No images found", "query": query}, ensure_ascii=False)
+    if not any(r.get("image") or r.get("thumbnail") for r in results):
+        return search_failed_result(query)
 
     normalized_results = [
         {

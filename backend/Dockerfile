@@ -125,6 +125,17 @@ WORKDIR /app
 # Copy backend with pre-built virtualenv from builder
 COPY --from=builder /app/backend ./backend
 
+# Optional live embedded browser support (`browser_navigate` + `/api/threads/{id}/browser/stream`).
+# Build with: docker build --build-arg UV_EXTRAS=browser --build-arg INSTALL_BROWSER=true ...
+# Note: when enabled, Playwright launches Chromium inside the gateway container using PLAYWRIGHT_BROWSERS_PATH.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ARG INSTALL_BROWSER=false
+RUN if [ "${INSTALL_BROWSER}" = "true" ]; then \
+      cd /app/backend && (.venv/bin/python -c "import playwright" || { echo "ERROR: INSTALL_BROWSER=true requires --build-arg UV_EXTRAS=browser" >&2; exit 1; }) \
+      && .venv/bin/python -m playwright install --with-deps chromium \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 # Expose Gateway API port.
 EXPOSE 8001
 

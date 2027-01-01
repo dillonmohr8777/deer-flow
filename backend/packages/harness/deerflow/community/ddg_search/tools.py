@@ -7,6 +7,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.search_failure import search_failed_result
 from deerflow.community.search_time_range import DDGS_TIMELIMIT_BY_TIME_RANGE, SearchTimeRange
 from deerflow.config import get_app_config
 
@@ -127,13 +128,8 @@ def _search_text(
     """
     try:
         from ddgs import DDGS
-    except ImportError:
-        logger.error("ddgs library not installed. Run: pip install ddgs")
-        return []
 
-    ddgs = DDGS(timeout=30)
-
-    try:
+        ddgs = DDGS(timeout=30)
         backend = _resolve_time_range_backend(backend) if time_range is not None else _normalize_backend(backend)
         safesearch = _normalize_setting(safesearch, DEFAULT_SAFESEARCH)
         effective_region = _resolve_ddgs_region(query, region, backend)
@@ -187,8 +183,8 @@ def web_search_tool(
         time_range=time_range,
     )
 
-    if not results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+    if not any(r.get("href") or r.get("link") for r in results):
+        return search_failed_result(query)
 
     normalized_results = [
         {

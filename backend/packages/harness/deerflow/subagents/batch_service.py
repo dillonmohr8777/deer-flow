@@ -63,7 +63,9 @@ class SubagentBatchService:
         self._poller: asyncio.Task[None] | None = None
         self._executions: dict[str, asyncio.Task[None]] = {}
         self._execution_ids: dict[str, str] = {}
+        self._execution_contexts: dict[str, Any] = {}
         self._item_batches: dict[str, str] = {}
+        self._batch_orgs: dict[str, str | None] = {}
 
     async def start(self) -> None:
         if self._poller is not None:
@@ -72,6 +74,9 @@ class SubagentBatchService:
         self._poller = asyncio.create_task(self._run(), name="subagent-batch-poller")
 
     async def stop(self) -> None:
+        from deerflow.runtime.user_context import reset_storage_context, set_storage_context
+        from deerflow.subagents.executor import _cancel_owned_execution
+
         self._stop.set()
         poller = self._poller
         self._poller = None
@@ -80,7 +85,15 @@ class SubagentBatchService:
             await asyncio.gather(poller, return_exceptions=True)
         execution_ids = list(self._execution_ids.values())
         for execution_id in execution_ids:
-            request_cancel_background_task(execution_id)
+            ctx = self._execution_contexts.get(execution_id)
+            if ctx is not None:
+                tok = set_storage_context(ctx)
+                try:
+                    request_cancel_background_task(execution_id)
+                finally:
+                    reset_storage_context(tok)
+            else:
+                _cancel_owned_execution(execution_id)
         tasks = list(self._executions.values())
         for task in tasks:
             task.cancel()
@@ -88,7 +101,9 @@ class SubagentBatchService:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._executions.clear()
         self._execution_ids.clear()
+        self._execution_contexts.clear()
         self._item_batches.clear()
+        self._batch_orgs.clear()
 
     async def _run(self) -> None:
         while not self._stop.is_set():
@@ -192,9 +207,26 @@ class SubagentBatchService:
         batch = await self._repository.cancel_batch(batch_id, user_id=user_id)
         if batch is None:
             return None
-        for item_id, execution_id in list(self._execution_ids.items()):
-            if self._item_batches.get(item_id) == batch_id:
-                request_cancel_background_task(execution_id)
+        from deerflow.runtime.user_context import WorkspaceStorageContext, reset_storage_context, resolve_organization_id, set_storage_context
+
+        batch_org = batch.get("organization_id")
+        if batch_org is None:
+            batch_org = self._batch_orgs.get(batch_id)
+        if batch_org is None:
+            batch_org = resolve_organization_id()
+        ctx_tok = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=user_id,
+                storage_user_id=user_id,
+                organization_id=batch_org,
+            )
+        )
+        try:
+            for item_id, execution_id in list(self._execution_ids.items()):
+                if self._item_batches.get(item_id) == batch_id:
+                    request_cancel_background_task(execution_id)
+        finally:
+            reset_storage_context(ctx_tok)
         # Normal ids are not prefixed; the renew loop observes the durable
         # cancellation within lease_seconds/3. Keeping cancellation durable is
         # what lets another worker own the HTTP control request safely.
@@ -203,18 +235,37 @@ class SubagentBatchService:
     async def _execute_item(self, item: dict[str, Any]) -> None:
         item_id = item["id"]
         execution_id: str | None = None
+        from deerflow.runtime.user_context import WorkspaceStorageContext, reset_storage_context, set_storage_context
+
+        batch = item["batch"]
+        batch_uid = batch.get("user_id")
+        batch_org_id = batch.get("organization_id")
+        item_storage_ctx = (
+            WorkspaceStorageContext(
+                actor_user_id=batch_uid,
+                storage_user_id=batch_uid,
+                organization_id=batch_org_id,
+            )
+            if batch_uid
+            else None
+        )
+        ctx_tok = set_storage_context(item_storage_ctx) if item_storage_ctx is not None else None
         try:
-            batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
+            self._batch_orgs[batch["id"]] = batch_org_id
             spec = batch["execution_spec"]
             config = SubagentConfig(**spec["subagent_config"])
             app_config = self._app_config or get_app_config()
             from deerflow.tools import get_available_tools
 
+            # Old durable specs may lack the actor; their workspace storage ID is never a human principal.
+            model_authz_context = {key: spec.get(key) for key in ("user_role", "oauth_provider", "oauth_id", "channel_user_id", "is_internal", "authz_attributes")}
+            model_authz_context["user_id"] = spec.get("actor_user_id")
             effective_model = resolve_subagent_model_name(
                 config,
                 spec.get("parent_model"),
                 app_config=app_config,
+                authz_context=model_authz_context,
             )
             # Assemble off-loop: tool assembly may block on MCP cache
             # initialization, which must not stall the calling event loop (issue #5172).
@@ -264,14 +315,18 @@ class SubagentBatchService:
                 tools=tools,
                 app_config=app_config,
                 parent_model=spec.get("parent_model"),
+                model_authz_context=model_authz_context,
+                expected_model_name=effective_model,
                 thread_id=batch["thread_id"],
                 user_id=batch["user_id"],
+                organization_id=batch_org_id,
                 user_role=spec.get("user_role"),
                 oauth_provider=spec.get("oauth_provider"),
                 oauth_id=spec.get("oauth_id"),
                 run_id=batch.get("run_id"),
                 channel_user_id=spec.get("channel_user_id"),
                 channel_name=channel_name,
+                no_phi=spec.get("no_phi") is True,
                 is_internal=spec.get("is_internal") is True,
                 authz_attributes=spec.get("authz_attributes"),
                 knowledge_scope=spec.get("knowledge_scope"),
@@ -282,6 +337,8 @@ class SubagentBatchService:
             prompt = f"Durable batch item key: {item['item_key']}\nThis item may be retried after a worker crash. Keep side effects idempotent and use the item key as the idempotency identity.\n\n{item['prompt']}"
             execution_id = executor.execute_async(prompt, task_id=item_id)
             self._execution_ids[item_id] = execution_id
+            if item_storage_ctx is not None:
+                self._execution_contexts[execution_id] = item_storage_ctx
             marked_running = False
             renew_every = max(1.0, self._config.lease_seconds / 3)
             status_poll_every = min(
@@ -390,7 +447,10 @@ class SubagentBatchService:
             self._execution_ids.pop(item_id, None)
             self._item_batches.pop(item_id, None)
             if execution_id is not None:
+                self._execution_contexts.pop(execution_id, None)
                 cleanup_background_task(execution_id)
+            if ctx_tok is not None:
+                reset_storage_context(ctx_tok)
 
     async def _check_acceptance_with_lease(self, item, result, app_config):
         """Keep a completed execution leased until its advisory check drains."""

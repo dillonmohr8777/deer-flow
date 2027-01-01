@@ -224,6 +224,9 @@ def _append_client_work_plan_tools_if_bound(tools: list, cfg: dict) -> None:
         from deerflow.tools.builtins.client_work_plan import read_client_work_plan, update_client_work_plan
 
         _append_named_tools_without_conflicts(tools, [read_client_work_plan, update_client_work_plan], kind="Client work plan")
+        from deerflow.tools.builtins.engagement_tools import check_plan_against_contract, propose_kickoff_questions, read_engagement_snapshot, record_kickoff_notes
+
+        _append_named_tools_without_conflicts(tools, [read_engagement_snapshot, propose_kickoff_questions, record_kickoff_notes, check_plan_against_contract], kind="Client engagement")
 
 
 def _get_runtime_config(config: RunnableConfig) -> dict:
@@ -1023,15 +1026,28 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
         tool_names = [*tool_names, *MOMOBOT_MAX_ADMIN_DIAGNOSTIC_TOOL_NAMES]
 
     from deerflow.projects.access import matching_client_project_access
+    from deerflow.tools.builtins.publishing_tools import PUBLISHING_READ_TOOL_NAMES, publishing_integrations_configured
 
     if agent_name == MOMOBOT_MAX_NAME and tool_names is not None and cfg.get("user_role") in {"user", "exec", "admin"} and not cfg.get("is_subagent") and not cfg.get("channel_name"):
         tool_names = [*tool_names, "propose_action"]
+        if publishing_integrations_configured():
+            tool_names = [*tool_names, *PUBLISHING_READ_TOOL_NAMES]
         if matching_client_project_access(cfg) is not None:
             tool_names = [*tool_names, "list_project_documents", "read_project_document", "verify_quote"]
     from deerflow.tools.client_work_plan_access import CLIENT_WORK_PLAN_TOOL_NAMES, matching_client_work_plan_access
 
     if tool_names is not None and matching_client_work_plan_access(cfg) is not None:
-        tool_names = [*tool_names, *CLIENT_WORK_PLAN_TOOL_NAMES]
+        from deerflow.tools.engagement_access import ENGAGEMENT_TOOL_NAMES
+
+        tool_names = [*tool_names, *CLIENT_WORK_PLAN_TOOL_NAMES, *ENGAGEMENT_TOOL_NAMES]
+    if tool_names is not None and not is_bootstrap and not cfg.get("is_subagent") and not cfg.get("channel_name"):
+        # A workspace-scoped plugin (see PluginContribution.authorize) accepted this exact organization
+        # and person and names this agent, so its tools pass the agent's allowlist. Every other agent's
+        # ceiling stands, and channel, subagent and bootstrap runs get none.
+        from deerflow.extensions import get_agent_build_extensions, resolve_run_extensions
+        from deerflow.extensions.plugin_tools import scoped_plugin_tool_names
+
+        tool_names = [*tool_names, *scoped_plugin_tool_names(resolve_run_extensions(cfg) or get_agent_build_extensions(), cfg, agent_name)]
     public_news_channel = cfg.get("public_news_channel") is True
     if public_news_channel:
         if is_bootstrap or agent_name != "ai-tech-news" or agent_config is None:
@@ -1042,7 +1058,8 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
             raise ValueError("Public news agent must disable private knowledge and integrations")
         requested_subagent_enabled = False
         is_plan_mode = False
-    memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
+    # A no-PHI workspace keeps nothing: no memory middleware, tools or injection (see app/gateway/no_phi.py).
+    memory_enabled = getattr(agent_config, "memory_enabled", True) is not False and cfg.get("no_phi") is not True
     # Keep compatibility with lightweight AgentConfig-shaped objects used by
     # integrations that predate caller-level subagent restrictions.
     allowed_subagents = getattr(agent_config, "allowed_subagents", None) if agent_config is not None else None
@@ -1122,7 +1139,13 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
             # Server-owned tool ceiling for delegated children (task/batch_task).
             # Always written, so a caller-supplied value never survives.
             # Max proposal filing belongs to the authenticated staff lead.
-            "tool_names": [name for name in tool_names if agent_name != MOMOBOT_MAX_NAME or name != "propose_action"] if tool_names is not None else None,
+            "tool_names": [
+                name
+                for name in tool_names
+                if agent_name != MOMOBOT_MAX_NAME or name not in {"propose_action", *PUBLISHING_READ_TOOL_NAMES}
+            ]
+            if tool_names is not None
+            else None,
             "mcp_plugins": getattr(agent_config, "mcp_plugins", None),
             "available_skills": sorted(available_skills) if available_skills is not None else None,
             "allowed_subagents": list(allowed_subagents) if allowed_subagents is not None else None,
@@ -1227,6 +1250,7 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
             memory_enabled=memory_enabled,
             experience_mode=cfg.get("experience_mode"),
             momobot_tier=cfg.get("momobot_tier"),
+            no_phi=cfg.get("no_phi"),
         )
         graph = create_agent(
             model=chat_model,
@@ -1398,6 +1422,7 @@ def _assemble_lead_agent(config: RunnableConfig, *, app_config: AppConfig) -> Le
         memory_enabled=memory_enabled,
         experience_mode=cfg.get("experience_mode"),
         momobot_tier=cfg.get("momobot_tier"),
+        no_phi=cfg.get("no_phi"),
     )
     from deerflow.extensions import get_agent_build_extensions
     from deerflow.sandbox.native_startup import configure_native_lazy_startup

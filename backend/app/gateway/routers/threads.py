@@ -25,7 +25,7 @@ from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
-from app.gateway.authz import require_permission
+from app.gateway.authz import request_model_use_check, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointParentMissingError,
@@ -33,7 +33,7 @@ from app.gateway.checkpoint_lineage import (
     find_checkpoint_before_message_chronologically,
     is_duration_only_checkpoint,
 )
-from app.gateway.deps import get_checkpointer, get_run_event_store, get_run_manager, get_run_store
+from app.gateway.deps import get_checkpointer, get_config, get_run_event_store, get_run_manager, get_run_store
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
 from app.gateway.momobot_max import client_side_model
 from app.gateway.services import (
@@ -46,6 +46,7 @@ from app.gateway.services import (
 )
 from app.gateway.utils import sanitize_log_param
 from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
+from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadOwnershipConflictError
@@ -1396,6 +1397,23 @@ def _thread_compact_response(result: ThreadCompactionResult) -> ThreadCompactRes
     )
 
 
+async def _compaction_config(request: Request, requested_model: str | None) -> AppConfig:
+    config = get_config()
+    if not config.authorization.enabled:
+        return config
+    may_use = await request_model_use_check(request, config)
+    allowed_models = [model for model in config.models if may_use(model.name)]
+    allowed_names = {model.name for model in allowed_models}
+    if not allowed_names or (requested_model is not None and requested_model not in allowed_names):
+        raise HTTPException(status_code=403, detail="No authorized model for context compaction")
+    summary = config.summarization
+    if summary.model_name is not None and summary.model_name not in allowed_names:
+        summary = summary.model_copy(update={"model_name": None})
+    # The runtime resolves explicit, agent, summary, and default model names
+    # against this request-local view, including all of its fallbacks.
+    return config.model_copy(update={"models": allowed_models, "summarization": summary})._build_name_indexes()
+
+
 @router.post("/{thread_id}/compact", response_model=ThreadCompactResponse)
 @require_permission("threads", "write", owner_check=True, require_existing=True)
 async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, request: Request) -> ThreadCompactResponse:
@@ -1415,6 +1433,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
     keep = body.keep.to_tuple() if body.keep is not None else None
     try:
         async with reserve_checkpoint_write(request, thread_id, user_id=get_effective_user_id()):
+            model_name = client_side_model(get_current_user(), body.model_name)
             result = await compact_thread_context(
                 accessor,
                 thread_id,
@@ -1422,7 +1441,8 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
                 force=body.force,
                 user_id=get_effective_user_id(),
                 agent_name=body.agent_name,
-                model_name=client_side_model(get_current_user(), body.model_name),
+                model_name=model_name,
+                app_config=await _compaction_config(request, model_name),
             )
     except ConflictError:
         raise HTTPException(status_code=409, detail="Thread has a run in flight. Compact after the run finishes.") from None

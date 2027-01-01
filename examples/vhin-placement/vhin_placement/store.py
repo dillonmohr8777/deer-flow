@@ -46,13 +46,14 @@ class Store:
         finally:
             connection.close()
 
-    def mutate(self, key, action, payload, operation):
+    def mutate(self, key, action, payload, operation, *, legacy_payloads=()):
         digest = hashlib.sha256(encode([action, payload]).encode()).hexdigest()
+        accepted = {digest} | {hashlib.sha256(encode([action, alt]).encode()).hexdigest() for alt in legacy_payloads}
         key = encode([self.user_id, key])
         with self.transaction() as connection:
             prior = connection.execute("SELECT digest,response FROM retries WHERE key=?", (key,)).fetchone()
             if prior:
-                if prior["digest"] != digest:
+                if prior["digest"] not in accepted:
                     raise HTTPException(409, "Idempotency-Key was already used for different input")
                 return json.loads(prior["response"])
             result = operation(connection)

@@ -927,6 +927,30 @@ class TestAgentConstruction:
         assert system_content.index(base_config.system_prompt) < system_content.index("<report_contract>")
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("no_phi", "present"), [(True, True), (False, False), ("true", False)])
+    async def test_build_initial_state_carries_the_no_phi_guard_only_for_a_flagged_workspace(
+        self,
+        classes,
+        base_config,
+        monkeypatch: pytest.MonkeyPatch,
+        no_phi,
+        present,
+    ):
+        SubagentExecutor = classes["SubagentExecutor"]
+
+        monkeypatch.setattr(
+            sys.modules["deerflow.skills.storage"],
+            "get_or_new_user_skill_storage",
+            lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
+        )
+
+        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread", no_phi=no_phi)
+
+        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
+
+        assert ("<no_phi_guard>" in state["messages"][0].content) is present
+
+    @pytest.mark.anyio
     async def test_build_initial_state_injects_report_contract_without_system_prompt(
         self,
         classes,
@@ -6027,3 +6051,28 @@ async def test_owned_child_cancel_before_entry_fences_late_coroutine(classes, ba
         actual_execution.assert_not_awaited()
     finally:
         module.cleanup_background_task(execution_id)
+
+
+@pytest.mark.parametrize("allowed", [["parent"], []])
+def test_named_worker_respects_inherited_actor_model_policy(classes, allowed):
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    config = classes["SubagentConfig"](name="named", description="Synthetic", model="restricted")
+    app_config = SimpleNamespace(
+        models=[SimpleNamespace(name=name) for name in ("restricted", "parent")],
+        authorization=AuthorizationConfig(
+            enabled=True,
+            provider=AuthorizationProviderConfig(
+                use="deerflow.authz.rbac:RbacAuthorizationProvider",
+                config={"roles": {"user": {"models": {"allow": allowed}}}},
+            ),
+        ),
+    )
+    kwargs = dict(config=config, tools=[], app_config=app_config, parent_model="parent", user_role="user", user_id="actor")
+    if allowed:
+        assert classes["SubagentExecutor"](**kwargs, expected_model_name="parent").model_name == "parent"
+        with pytest.raises(ValueError, match="permission changed"):
+            classes["SubagentExecutor"](**kwargs, expected_model_name="restricted")
+    else:
+        with pytest.raises(ValueError, match="No models are authorized"):
+            classes["SubagentExecutor"](**kwargs)

@@ -5,7 +5,9 @@ import { isStaticWebsiteOnly } from "../static-mode";
 import {
   APPROVALS_QUERY_KEY,
   approveApproval,
+  checkBufferPost,
   editApproval,
+  getApproval,
   listApprovals,
   rejectApproval,
 } from "./api";
@@ -19,12 +21,24 @@ export function useApprovals(status?: ApprovalStatus) {
   });
 }
 
-function useApprovalMutation<V>(run: (variables: V) => Promise<Approval>) {
+function useApprovalMutation<V extends { id: string }>(
+  run: (variables: V) => Promise<Approval>,
+) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: run,
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: APPROVALS_QUERY_KEY }),
+    // A refusal usually means the action is not what the screen shows. Update it in place, so it
+    // stays open with the reason even when it no longer belongs in the current tab.
+    onError: async (_error, { id }) => {
+      const now = await getApproval(id).catch(() => null);
+      if (!now) return;
+      queryClient.setQueriesData<Approval[]>(
+        { queryKey: APPROVALS_QUERY_KEY },
+        (rows) => rows?.map((row) => (row.id === id ? now : row)),
+      );
+    },
   });
 }
 
@@ -36,7 +50,14 @@ export function useEditApproval() {
 }
 
 export function useApproveApproval() {
-  return useApprovalMutation(({ id }: { id: string }) => approveApproval(id));
+  return useApprovalMutation(
+    ({ id, version }: { id: string; version: string | undefined }) =>
+      approveApproval(id, version),
+  );
+}
+
+export function useCheckBufferPost() {
+  return useApprovalMutation(({ id }: { id: string }) => checkBufferPost(id));
 }
 
 export function useRejectApproval() {
