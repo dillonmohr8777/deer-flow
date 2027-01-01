@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 import deerflow.utils.llm_text as llm_text
-from app.gateway.authz import require_permission
+from app.gateway.authz import authorize_side_model, require_permission
 from app.gateway.deps import get_config
 from app.gateway.momobot_max import client_side_model
 from deerflow.config.app_config import AppConfig
@@ -131,6 +131,7 @@ async def generate_suggestions(
         "- Output MUST be a JSON array of strings only.\n"
     )
     user_content = f"Conversation Context:\n{conversation}\n\nGenerate {n} follow-up questions"
+    model_name = await authorize_side_model(request, config, client_side_model(get_current_user(), body.model_name))
 
     try:
         raw = await run_oneshot_llm(
@@ -138,7 +139,7 @@ async def generate_suggestions(
             user_content=user_content,
             run_name="suggest_agent",
             app_config=config,
-            model_name=client_side_model(get_current_user(), body.model_name),
+            model_name=model_name,
             thread_id=thread_id,
         )
         suggestions = _parse_json_string_list(raw) or []

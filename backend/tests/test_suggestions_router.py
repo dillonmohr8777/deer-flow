@@ -5,8 +5,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.gateway.routers import suggestions
+from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.trace_context import request_trace_context
 from deerflow.utils import oneshot_llm
+
+
+def _config(**suggestion_settings):
+    return SimpleNamespace(
+        authorization=AuthorizationConfig(),
+        suggestions=SimpleNamespace(**suggestion_settings),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +97,7 @@ def test_generate_suggestions_strips_inline_think_block(monkeypatch):
     fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=content))
     monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: fake_model)
 
-    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=_config(enabled=True)))
 
     assert result.suggestions == ["深度学习和机器学习的区别？", "常用框架有哪些？", "需要什么数学基础？"]
 
@@ -118,7 +126,7 @@ def test_generate_suggestions_parses_and_limits(monkeypatch):
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
-    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=_config(enabled=True)))
 
     assert result.suggestions == ["Q1", "Q2", "Q3"]
     fake_model.ainvoke.assert_awaited_once()
@@ -143,7 +151,7 @@ def test_generate_suggestions_respects_configured_max(monkeypatch):
             "t1",
             req,
             request=None,
-            config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True, max_suggestions=2)),
+            config=_config(enabled=True, max_suggestions=2),
         )
     )
 
@@ -171,7 +179,7 @@ def test_generate_suggestions_injects_deerflow_trace_metadata_when_langfuse_enab
 
     try:
         with request_trace_context("suggest-trace-1"):
-            result = asyncio.run(suggestions.generate_suggestions.__wrapped__("thread-suggest", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+            result = asyncio.run(suggestions.generate_suggestions.__wrapped__("thread-suggest", req, request=None, config=_config(enabled=True)))
     finally:
         reset_tracing_config()
 
@@ -197,7 +205,7 @@ def test_generate_suggestions_parses_list_block_content(monkeypatch):
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
-    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=_config(enabled=True)))
 
     assert result.suggestions == ["Q1", "Q2"]
     fake_model.ainvoke.assert_awaited_once()
@@ -219,7 +227,7 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
-    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=_config(enabled=True)))
 
     assert result.suggestions == ["Q1", "Q2"]
     fake_model.ainvoke.assert_awaited_once()
@@ -238,7 +246,7 @@ def test_generate_suggestions_returns_empty_on_model_error(monkeypatch):
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
-    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace(suggestions=SimpleNamespace(enabled=True))))
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=_config(enabled=True)))
 
     assert result.suggestions == []
 
@@ -254,7 +262,7 @@ def test_generate_suggestions_returns_empty_when_disabled(monkeypatch):
         model_name=None,
     )
 
-    mock_config = SimpleNamespace(suggestions=SimpleNamespace(enabled=False))
+    mock_config = _config(enabled=False)
 
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(side_effect=RuntimeError("Model should not be called."))
@@ -270,13 +278,13 @@ def test_get_suggestions_config():
     """Ensure the GET /config endpoint correctly returns the boolean state."""
 
     # Test when enabled
-    mock_config_true = SimpleNamespace(suggestions=SimpleNamespace(enabled=True))
+    mock_config_true = _config(enabled=True)
     result_true = asyncio.run(suggestions.get_suggestions_config(config=mock_config_true))
     assert result_true.enabled is True
     assert result_true.max_suggestions == 3
 
     # Test when disabled
-    mock_config_false = SimpleNamespace(suggestions=SimpleNamespace(enabled=False, max_suggestions=4))
+    mock_config_false = _config(enabled=False, max_suggestions=4)
     result_false = asyncio.run(suggestions.get_suggestions_config(config=mock_config_false))
     assert result_false.enabled is False
     assert result_false.max_suggestions == 4
@@ -296,6 +304,6 @@ def test_a_client_never_picks_the_suggestions_model(monkeypatch):
     monkeypatch.setattr(oneshot_llm, "create_chat_model", create_chat_model)
     monkeypatch.setattr(suggestions, "get_current_user", lambda: SimpleNamespace(id="c-user", system_role="client"))
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: SimpleNamespace(momobot_max=SimpleNamespace(base_model="claude-haiku-5-5")))
-    config = SimpleNamespace(suggestions=SimpleNamespace(enabled=True))
+    config = _config(enabled=True)
     asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=config))
     assert seen["name"] == "claude-haiku-5-5"

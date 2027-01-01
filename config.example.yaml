@@ -691,6 +691,40 @@ models:
   #   max_tokens: 8192
   #   temperature: 0.7
 
+  # Example: Codex subscription model with an automatic paid fallback
+  # CodexWithFallback runs the Codex subscription model first. On a usage limit,
+  # rate limit (429), auth failure or outage it replays the same turn, tools
+  # included, on `fallback_model` (a model `name` defined below, built through the
+  # normal factory so admission caps still apply). Any other error is raised unchanged.
+  # - name: codex-terra-subscription
+  #   display_name: Terra 6.1 (high)
+  #   use: deerflow.models.momo_fallback:CodexWithFallback
+  #   model: gpt-6.1-terra
+  #   fallback_model: openrouter-haiku-5-5-max
+  #   supports_thinking: true
+  #   supports_reasoning_effort: true
+  #   reasoning_effort: high  # codex-terra-xhigh is the same entry with xhigh
+  #   retry_max_attempts: 2
+  #   admission_route: local
+  # - name: openrouter-haiku-5-5-max
+  #   display_name: Haiku 5.5 max (OpenRouter fallback)
+  #   use: langchain_openai:ChatOpenAI
+  #   model: anthropic/claude-haiku-5.5
+  #   api_key: $OPENROUTER_API_KEY
+  #   base_url: https://openrouter.ai/api/v1
+  #   admission_route: openrouter
+  #   pricing:
+  #     currency: USD
+  #     input_per_million: 1.0   # adjust to the current OpenRouter price for this model
+  #     output_per_million: 5.0  # adjust to the current OpenRouter price for this model
+  #   max_tokens: 16000
+  #   timeout: 600.0
+  #   max_retries: 2
+  #   supports_vision: true
+  #   extra_body:
+  #     reasoning:
+  #       effort: max
+
   # Example: Atlas Cloud (OpenAI-compatible)
   # Atlas Cloud exposes a single OpenAI-compatible endpoint in front of many open
   # models (DeepSeek, Qwen, Kimi, GLM, MiniMax, Llama, ...), so it uses the same
@@ -2418,6 +2452,36 @@ momentum_internal:
   enabled: false
   organization_slugs: []
 
+# Health-sector workspaces (no business associate agreement exists for this
+# stack, so patient information must never enter it). Every workspace listed by
+# slug here, plus any an admin flags through PUT /api/admin/organizations/{id}/no-phi,
+# gets a marketing-only guard in every agent run, a persistent portal banner and
+# blocked file uploads. Entries here can't be cleared through the API.
+no_phi:
+  organization_slugs: []
+
+# Talk to Momo: the real-time voice panel in the client inbox. Off by default;
+# while off, POST /api/voice/session answers 404, the panel stays hidden for
+# clients and staff see one line saying voice is off. When on, the Gateway mints short-lived LiveKit join tokens
+# (one room per conversation) that dispatch the separate `voice/` worker
+# (voice/README.md). The LiveKit key and secret are read from the environment
+# variables named below, never from this file. The worker's model provider
+# (Gemini Live or OpenAI Realtime) is configured on the worker, not here.
+voice:
+  enabled: false
+  livekit_url: ""                 # e.g. wss://livekit.internal.example:7880 or a LiveKit Cloud project URL
+  agent_name: momo-voice          # must match the worker's VOICE_AGENT_NAME
+  token_ttl_seconds: 600          # 60..3600; the join token only, not the call length
+  api_key_env: LIVEKIT_API_KEY
+  api_secret_env: LIVEKIT_API_SECRET
+  session_limit: 6                # join tokens one person may mint per window (429 + Retry-After beyond that)
+  session_limit_window_seconds: 600
+  # Client audiences must stay on the zero-retention path (Gemini on Vertex AI,
+  # session resumption off). The worker refuses VOICE_PROVIDER=openai for client
+  # conversations unless this is true. Leave false unless you have reviewed
+  # OpenAI's data retention for client data. Staff conversations are unaffected.
+  allow_openai_for_clients: false
+
 # The client chat. MomoBot Max is the base subscription plus the all-in-one
 # agent: every client account chats with this one built-in agent (one memory),
 # a client listed in `clients` gets it as MomoBot Max (`model`, effort, subagent
@@ -3028,6 +3092,8 @@ run_ownership:
 # --- Option 1: Built-in AllowlistProvider (zero external deps) ---
 # guardrails:
 #   enabled: true
+#   fail_closed: true            # block tool calls if the provider errors
+#   audit_only: false            # true: evaluate and record would-be denials, block nothing (observe a policy before enforcing it)
 #   provider:
 #     use: deerflow.guardrails.builtin:AllowlistProvider
 #     config:

@@ -9,18 +9,21 @@ Covers two enforcement layers:
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from app.gateway.routers import input_polish, suggestions, threads
 from app.gateway.routers import models as models_router
 from deerflow.authz.provider import AuthzDecision, AuthzReason
 from deerflow.authz.rbac import RbacAuthorizationProvider
 from deerflow.config.app_config import AppConfig
 from deerflow.config.authorization_config import AuthorizationConfig
+from deerflow.config.input_polish_config import InputPolishConfig
 from deerflow.config.model_config import ModelConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.token_usage_config import TokenUsageConfig
@@ -66,6 +69,62 @@ def _make_models_app(app_config: AppConfig) -> FastAPI:
     # Pin the config dependency so routes use our test AppConfig.
     app.dependency_overrides[models_router.get_config] = lambda: app_config
     return app
+
+
+def test_input_polish_uses_an_authorized_model_when_its_preference_is_denied(monkeypatch):
+    provider = RbacAuthorizationProvider(roles={"user": {"models": {"allow": ["allowed-model"]}}})
+    _enable_authorization(monkeypatch, provider)
+    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", AsyncMock(return_value=_user()))
+    invoke = AsyncMock(return_value="Polished.")
+    monkeypatch.setattr(input_polish, "run_oneshot_llm", invoke)
+    config = _make_app_config(["restricted-model", "allowed-model"])
+    config.authorization = AuthorizationConfig(enabled=True)
+    config.input_polish = InputPolishConfig(model_name="restricted-model")
+
+    result = asyncio.run(input_polish.polish_input.__wrapped__(input_polish.InputPolishRequest(text="draft"), None, config))
+
+    assert result.rewritten_text == "Polished."
+    assert invoke.await_args.kwargs["model_name"] == "allowed-model"
+
+
+@pytest.mark.parametrize("requested", ["restricted-model", "unknown-model"])
+def test_suggestions_refuse_an_unauthorized_model_before_inference(monkeypatch, requested):
+    provider = RbacAuthorizationProvider(roles={"user": {"models": {"allow": ["allowed-model"]}}})
+    _enable_authorization(monkeypatch, provider)
+    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", AsyncMock(return_value=_user()))
+    invoke = AsyncMock()
+    monkeypatch.setattr(suggestions, "run_oneshot_llm", invoke)
+    config = _make_app_config(["restricted-model", "allowed-model"])
+    config.authorization = AuthorizationConfig(enabled=True)
+    body = suggestions.SuggestionsRequest(messages=[suggestions.SuggestionMessage(role="user", content="hello")], model_name=requested)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(suggestions.generate_suggestions.__wrapped__("thread-1", body, None, config))
+
+    assert error.value.status_code == 403
+    invoke.assert_not_awaited()
+
+
+def test_compaction_model_scope_removes_unauthorized_explicit_and_fallback_models(monkeypatch):
+    provider = RbacAuthorizationProvider(roles={"user": {"models": {"allow": ["allowed-model"]}}})
+    _enable_authorization(monkeypatch, provider)
+    monkeypatch.setattr("app.gateway.deps.get_current_user_from_request", AsyncMock(return_value=_user()))
+    config = _make_app_config(["restricted-model", "allowed-model"])
+    config.authorization = AuthorizationConfig(enabled=True)
+    config.summarization = config.summarization.model_copy(update={"model_name": "restricted-model"})
+    monkeypatch.setattr(threads, "get_config", lambda: config)
+
+    scoped = asyncio.run(threads._compaction_config(None, None))
+
+    assert [model.name for model in scoped.models] == ["allowed-model"]
+    assert scoped.get_model_config("restricted-model") is None
+    assert scoped.summarization.model_name is None
+    assert config.get_model_config("restricted-model") is not None
+    assert config.summarization.model_name == "restricted-model"
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(threads._compaction_config(None, "restricted-model"))
+    assert error.value.status_code == 403
 
 
 class _RecordingProvider:

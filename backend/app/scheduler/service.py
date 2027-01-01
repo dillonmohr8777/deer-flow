@@ -109,6 +109,19 @@ class ScheduledTaskService:
             return "paused"
         return "enabled"
 
+    async def pause_all_for_organization(self, organization_id: str) -> int:
+        """Pause every enabled scheduled task for *organization_id* (used by emergency kill switch)."""
+        if not hasattr(self._task_repo, "pause_all_for_organization"):
+            return 0
+        return int(
+            await self._task_repo.pause_all_for_organization(
+                organization_id,
+                error="Paused by workspace emergency kill switch",
+                now=datetime.now(UTC),
+            )
+            or 0
+        )
+
     async def dispatch_task(
         self,
         task: dict[str, Any],
@@ -116,6 +129,19 @@ class ScheduledTaskService:
         now: datetime,
         trigger: str,
     ) -> dict[str, Any]:
+        from deerflow.approvals.autonomy import is_kill_switch_active
+
+        task_org_id = str(task.get("organization_id") or "").strip()
+        if task_org_id and is_kill_switch_active(task_org_id):
+            if trigger == "scheduled":
+                await self._release_admission_lease(task, trigger=trigger)
+            return {
+                "outcome": "halted_by_kill_switch",
+                "task_run_id": None,
+                "run_id": None,
+                "thread_id": task.get("thread_id"),
+                "error": "Workspace emergency kill switch is active; scheduled task execution halted.",
+            }
         expected_lease_owner = self._lease_owner if trigger == "scheduled" else None
         execution_thread_id = task.get("thread_id")
         if task.get("context_mode") == "fresh_thread_per_run" or execution_thread_id is None:

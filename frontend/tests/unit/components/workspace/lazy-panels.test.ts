@@ -23,8 +23,9 @@ describe("interaction-only bundle boundaries", () => {
     const dialog = read(
       "src/components/workspace/settings/settings-dialog.tsx",
     );
-    // One per section: Security, Audit and Invite brought the count to twelve.
-    expect(dialog.match(/dynamic\(/g)).toHaveLength(12);
+    // One per section: Security, Audit, Invite, Connect your AI, and Autonomy
+    // & Tiers brought the count to fourteen.
+    expect(dialog.match(/dynamic\(/g)).toHaveLength(14);
     expect(dialog).not.toMatch(
       /import \{ \w+SettingsPage \} from "@\/components\/workspace\/settings\//,
     );

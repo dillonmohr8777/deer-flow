@@ -46,6 +46,7 @@ from app.gateway.routers import (
     knowledge,
     mcp,
     mcp_tasks,
+    meetings,
     memory,
     models,
     momobot_brand,
@@ -55,6 +56,8 @@ from app.gateway.routers import (
     project_documents,
     project_thread_files,
     projects,
+    publishing,
+    reports,
     runs,
     scheduled_tasks,
     skills,
@@ -64,6 +67,7 @@ from app.gateway.routers import (
     team_board,
     thread_runs,
     threads,
+    tools,
     trash,
     uploads,
     user_preferences,
@@ -1394,6 +1398,9 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     app.include_router(integrations.router)
     app.include_router(composio_connect.router)
 
+    # MomoBot Tools Hub API (LinkedIn Dev, GHL APIs, RFP Builder, Upwork MRR)
+    app.include_router(tools.router)
+
     # Read-only RAGFlow catalog for chat knowledge-scope selection.
     app.include_router(knowledge.router)
 
@@ -1429,11 +1436,39 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     # Client roster API (+ admin registry import) is mounted at /api/clients
     app.include_router(clients.router)
     app.include_router(client_portal.router)
+    # Weekly client update drafts (staff and assigned account managers; never sends) at /api/weekly-updates
+    from app.gateway.routers import weekly_updates
+
+    app.include_router(weekly_updates.router)
     # Momo Board API (client posts/tickets/concerns/DMs) is mounted at /api/board
     app.include_router(board.router)
+    # Talk to Momo voice join tokens at /api/voice (404 unless voice.enabled)
+    from app.gateway.routers import voice, voice_live
+
+    app.include_router(voice.router)
+    app.include_router(voice_live.router)
 
     # Approvals inbox (agent-proposed outbound actions) is mounted at /api/approvals
     app.include_router(approvals.router)
+    # Workspace autonomy governance, kill switch, 1-prompt connect & manager escalation
+    from app.gateway.approval_adapters import execute_approved
+    from app.gateway.routers import autonomy
+    from deerflow.approvals.autonomy import set_autopilot_executor
+
+    set_autopilot_executor(execute_approved)
+    app.include_router(autonomy.router)
+    app.include_router(publishing.router)
+    app.include_router(meetings.router)
+    # Client engagement record (staff only) is mounted at /api/engagements
+    from app.gateway.routers import engagements
+
+    app.include_router(engagements.router)
+    # Workspace-scoped Reports & Leads API is mounted at /api/reports
+    app.include_router(reports.router)
+    # One client's read-only report summary (its own client contacts, staff, assigned account managers) at /api/client-reports
+    from app.gateway.routers import client_reports
+
+    app.include_router(client_reports.router)
     # Momentum-internal, staff only (private instance + staff role, else 404):
     # team channels at /api/team and the AI Academy at /api/academy
     app.include_router(team_board.router)
@@ -1449,6 +1484,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Input polishing API is mounted at /api/input-polish
     app.include_router(input_polish.router)
+
+    # Read-only A2A Agent Card discovery at /.well-known/agent.json (404 unless a2a.enabled)
+    from app.gateway.routers import a2a
+
+    app.include_router(a2a.router)
 
     # User-facing IM channel connection API is mounted at /api/channels
     app.include_router(channel_connections.router)
@@ -1500,6 +1540,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
         logger.info("GitHub webhooks route mounted at /api/webhooks/github")
     else:
         logger.warning("GitHub webhooks route NOT mounted: GITHUB_WEBHOOK_SECRET unset and DEER_FLOW_ALLOW_UNVERIFIED_GITHUB_WEBHOOKS not set. /api/webhooks/github will respond 404. Configure either env var to enable the route.")
+
+    # Momo as a read-only MCP server at /api/momo-mcp (PAT auth, scoped to the caller's clients).
+    from app.mcp_server import mount_momo_mcp
+
+    mount_momo_mcp(app)
 
     @app.get("/health", tags=["health"])
     async def health_check() -> dict[str, str]:

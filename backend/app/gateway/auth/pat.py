@@ -132,6 +132,10 @@ _PAT_ROUTE_RULES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
     # endpoint is read-only, requires runs:read, and filters rows to the PAT
     # owner's runs; the rest of /api/console remains default-denied.
     (frozenset({"GET"}), re.compile(r"^/api/console/usage-ledger$")),
+    # Momo as a read-only MCP server (app/mcp_server). The endpoint itself
+    # requires a PAT with clients:read and scopes every tool to the caller's
+    # visible clients; the client role is already refused by the client boundary.
+    (frozenset({"GET", "POST", "DELETE"}), re.compile(r"^/api/momo-mcp$")),
 )
 
 # Fleet template catalog, custom-agent create/list, and scheduled-task

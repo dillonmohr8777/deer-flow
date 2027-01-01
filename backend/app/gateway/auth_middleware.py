@@ -108,6 +108,8 @@ _PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
         # normal middleware and invitation router permissions.
         "/api/v1/auth/invitations/inspect",
         "/api/v1/auth/invitations/accept",
+        # Read-only A2A discovery card (returns 404 unless a2a.enabled is true).
+        "/.well-known/agent.json",
     }
 )
 

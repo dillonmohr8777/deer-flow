@@ -232,11 +232,13 @@ async def submit_native_batch(
         "tool_groups": metadata.get("tool_groups"),
         "mcp_plugins": metadata.get("mcp_plugins"),
         "tool_names": metadata.get("tool_names"),
+        "actor_user_id": context.get("actor_user_id") or context.get("user_id"),
         "user_role": context.get("user_role"),
         "oauth_provider": context.get("oauth_provider"),
         "oauth_id": context.get("oauth_id"),
         "channel_user_id": context.get("channel_user_id"),
         "channel_name": context.get("channel_name"),
+        "no_phi": context.get("no_phi") is True,
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }

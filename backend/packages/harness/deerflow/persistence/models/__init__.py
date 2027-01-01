@@ -27,6 +27,7 @@ from deerflow.persistence.channel_connections.model import (
     ChannelOAuthStateRow,
 )
 from deerflow.persistence.clients.model import ClientAssignmentRow, ClientRow
+from deerflow.persistence.engagements.model import EngagementRow
 from deerflow.persistence.entitlements.model import OrganizationEntitlementRow
 from deerflow.persistence.exec_seats.model import AgentSeatRow
 from deerflow.persistence.feedback.model import FeedbackRow
@@ -66,6 +67,7 @@ __all__ = [
     "ChannelOAuthStateRow",
     "ClientAssignmentRow",
     "ClientRow",
+    "EngagementRow",
     "FeedbackRow",
     "FleetAgentBindingRow",
     "HiredAgentRow",

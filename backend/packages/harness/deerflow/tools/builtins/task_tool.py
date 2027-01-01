@@ -367,14 +367,15 @@ async def _deferred_cleanup_subagent_task(
     max_polls: int,
     *,
     report_loop: asyncio.AbstractEventLoop | None = None,
+    storage_context: Any | None = None,
 ) -> None:
     """Keep polling an interrupted subagent until it can be safely removed.
 
-    Only the resolved usage recorder is retained (plus ids and the captured
-    report loop) — never the whole ``runtime``: the strongly-referenced
-    cleanup task lives for up to the full poll budget, and through
-    ``runtime`` it would pin the parent run's journal and event store for
-    that entire window.
+    Only the resolved usage recorder is retained (plus ids, the captured
+    storage context, and the captured report loop) — never the whole
+    ``runtime``: the strongly-referenced cleanup task lives for up to the full
+    poll budget, and through ``runtime`` it would pin the parent run's journal
+    and event store for that entire window.
 
     On a terminal result, schedule the subagent's FINAL usage report (deltas
     since the unwind snapshot included) onto the parent run's loop BEFORE
@@ -385,27 +386,34 @@ async def _deferred_cleanup_subagent_task(
     cooperative cancellation was already requested, and a broken status
     object must not leak the entry forever.
     """
+    from deerflow.runtime.user_context import reset_storage_context, set_storage_context
+
+    storage_token = set_storage_context(storage_context) if storage_context is not None else None
     cleanup_poll_count = 0
-    while True:
-        result = _peek_subagent_result(execution_id, trace_id=trace_id)
-        if result is None:
-            return
-        if result is _STATUS_UNREADABLE:
-            if cleanup_poll_count >= max_polls:
-                logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id}: status stayed unreadable after {cleanup_poll_count} polls, force-removing")
-                force_cleanup_background_task(execution_id)
+    try:
+        while True:
+            result = _peek_subagent_result(execution_id, trace_id=trace_id)
+            if result is None:
                 return
-        elif _is_subagent_terminal(result):
-            # Never-raise by contract: delivery problems (closed parent loop)
-            # are logged inside and must not block the registry removal.
-            _deliver_final_usage_report(usage_recorder, result, report_loop, execution_id=execution_id)
-            cleanup_background_task(execution_id)
-            return
-        if cleanup_poll_count >= max_polls:
-            logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id} timed out after {cleanup_poll_count} polls")
-            return
-        await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
-        cleanup_poll_count += 1
+            if result is _STATUS_UNREADABLE:
+                if cleanup_poll_count >= max_polls:
+                    logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id}: status stayed unreadable after {cleanup_poll_count} polls, force-removing")
+                    force_cleanup_background_task(execution_id)
+                    return
+            elif _is_subagent_terminal(result):
+                # Never-raise by contract: delivery problems (closed parent loop)
+                # are logged inside and must not block the registry removal.
+                _deliver_final_usage_report(usage_recorder, result, report_loop, execution_id=execution_id)
+                cleanup_background_task(execution_id)
+                return
+            if cleanup_poll_count >= max_polls:
+                logger.warning(f"[trace={trace_id}] Deferred cleanup for execution {execution_id} timed out after {cleanup_poll_count} polls")
+                return
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
+            cleanup_poll_count += 1
+    finally:
+        if storage_token is not None:
+            reset_storage_context(storage_token)
 
 
 def _log_cleanup_failure(cleanup_task: asyncio.Task[None] | concurrent.futures.Future, *, trace_id: str, execution_id: str) -> None:
@@ -479,8 +487,18 @@ def _schedule_deferred_subagent_cleanup(
         report_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
         report_loop = None
+    from deerflow.runtime.user_context import get_storage_context
+
     usage_recorder = _find_usage_recorder(runtime)
-    coro = _deferred_cleanup_subagent_task(usage_recorder, execution_id, trace_id, max_polls, report_loop=report_loop)
+    storage_context = get_storage_context()
+    coro = _deferred_cleanup_subagent_task(
+        usage_recorder,
+        execution_id,
+        trace_id,
+        max_polls,
+        report_loop=report_loop,
+        storage_context=storage_context,
+    )
     try:
         cleanup_handle = run_on_isolated_subagent_loop(coro)
     except Exception:
@@ -858,6 +876,8 @@ async def task_tool(
     # IM-channel sender identity: group chats share one thread across senders,
     # so delegated bash commands need the dispatching turn's channel_user_id.
     channel_user_id = parent_context.get("channel_user_id")
+    # Health-client workspace flag, stamped by the Gateway; the subagent prompt carries the same guard.
+    no_phi = parent_context.get("no_phi") is True
     # Propagate authorization identity: is_internal (strict bool) and
     # authz_attributes (validated Mapping, copied). These follow the same
     # server-side provenance as user_role/oauth — see inject_authenticated_user_context.
@@ -890,9 +910,21 @@ async def task_tool(
     # Inherit parent agent's tool_groups so subagents respect the same restrictions
     parent_tool_groups = metadata.get("tool_groups")
     resolved_app_config = runtime_app_config
-    if config.model == "inherit" and parent_model is None and resolved_app_config is None:
+    if resolved_app_config is None:
         resolved_app_config = get_app_config()
-    effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config)
+    model_authz_context = {
+        "user_id": parent_context.get("actor_user_id") or parent_context.get("user_id"),
+        "user_role": user_role,
+        "oauth_provider": oauth_provider,
+        "oauth_id": oauth_id,
+        "channel_user_id": channel_user_id,
+        "is_internal": is_internal,
+        "authz_attributes": authz_attributes,
+    }
+    try:
+        effective_model = resolve_subagent_model_name(config, parent_model, app_config=resolved_app_config, authz_context=model_authz_context)
+    except ValueError:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error="No authorized model is available for this subagent.")
 
     # Subagents should not have subagent tools enabled (prevent recursive
     # nesting). Ordinary task subagents receive a snapshot of the parent's
@@ -939,6 +971,8 @@ async def task_tool(
         "config": config,
         "tools": tools,
         "parent_model": parent_model,
+        "model_authz_context": model_authz_context,
+        "expected_model_name": effective_model,
         "sandbox_state": sandbox_state,
         "thread_data": thread_data,
         "uploaded_files": uploaded_files,
@@ -951,6 +985,7 @@ async def task_tool(
         "run_id": run_id,
         "channel_user_id": channel_user_id,
         "channel_name": channel_name,
+        "no_phi": no_phi,
         "is_internal": is_internal,
         "authz_attributes": authz_attributes,
         "deerflow_trace_id": deerflow_trace_id,
@@ -985,15 +1020,37 @@ async def task_tool(
     explicit_capacity = _explicit_execution_capacity.get()
     if explicit_capacity is not None:
         executor_kwargs["execution_capacity"] = explicit_capacity
-    executor = SubagentExecutor(**executor_kwargs)
+    try:
+        executor = SubagentExecutor(**executor_kwargs)
+    except ValueError:
+        return _task_result_command(tool_call_id=tool_call_id, status="failed", error="Subagent configuration or model permission changed before dispatch.")
+
+    from deerflow.runtime.user_context import WorkspaceStorageContext, get_storage_context, reset_storage_context, resolve_organization_id, set_storage_context
 
     # Keep the provider tool-call ID for stream/message correlation, but use a
     # server-generated execution ID for process-wide background task control.
+    # Bind storage context when running outside gateway middleware (SDK / scheduled runs)
+    # so polling, cleanup, and deferred cleanup see the same owner principal as execute_async.
+    local_storage_token = None
+    if get_storage_context() is None and isinstance(user_id, str) and user_id.strip():
+        cleaned_uid = user_id.strip()
+        local_storage_token = set_storage_context(
+            WorkspaceStorageContext(
+                actor_user_id=cleaned_uid,
+                storage_user_id=cleaned_uid,
+                organization_id=resolve_organization_id(),
+            )
+        )
     owned_children = parent_context.get(OWNED_CHILDREN_CONTEXT_KEY) if isinstance(parent_context, dict) else None
-    if isinstance(owned_children, OwnedRunChildren):
-        execution_id = executor.execute_async(prompt, task_id=tool_call_id, owned_children=owned_children)
-    else:
-        execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    try:
+        if isinstance(owned_children, OwnedRunChildren):
+            execution_id = executor.execute_async(prompt, task_id=tool_call_id, owned_children=owned_children)
+        else:
+            execution_id = executor.execute_async(prompt, task_id=tool_call_id)
+    except Exception:
+        if local_storage_token is not None:
+            reset_storage_context(local_storage_token)
+        raise
 
     # Poll for task completion in backend (removes need for LLM to poll)
     poll_count = 0
@@ -1280,3 +1337,5 @@ async def task_tool(
     finally:
         if middleware_recorder is not None:
             await middleware_recorder.aclose()
+        if local_storage_token is not None:
+            reset_storage_context(local_storage_token)

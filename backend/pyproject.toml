@@ -41,6 +41,9 @@ dependencies = [
     "pyjwt>=2.14.0",
     "email-validator>=2.0.0",
     "e2b-code-interpreter>=2.8.1",
+    # Direct dependency on purpose: app/mcp_server/server.py and app/mcp_server/__main__.py
+    # import mcp directly for the /api/momo-mcp streamable-HTTP surface.
+    "mcp>=1.30.0,<2",
 ]
 
 [project.optional-dependencies]

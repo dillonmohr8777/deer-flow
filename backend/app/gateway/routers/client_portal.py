@@ -35,6 +35,14 @@ from deerflow.utils.thread_id import ThreadId
 
 router = APIRouter(prefix="/api/client-portal", tags=["client-portal"])
 MAX_CHAT = "/workspace/agents/momobot-max/chats/new"
+# Agency-started threads (weekly updates) use this reserved submission_key prefix;
+# compose() cannot create it because ':' is outside its pattern.
+AGENCY_UPDATE_KEY_PREFIX = "wu:"
+
+
+def _client_visible():
+    """Client accounts never see an agency-started thread before an approved publish."""
+    return or_(BoardPortalRow.published_id.is_not(None), ~BoardPortalRow.submission_key.startswith(AGENCY_UPDATE_KEY_PREFIX, autoescape=True))
 
 
 def _sf():
@@ -161,17 +169,18 @@ async def _client_ids(actor, org, admin, external=True):
 async def _load(request, thread_id):
     actor, org, admin, external = await _identity(request)
     ids = await _client_ids(actor, org, admin, external)
+    stmt = (
+        select(BoardThreadRow, BoardPortalRow)
+        .join(
+            BoardPortalRow,
+            BoardPortalRow.thread_id == BoardThreadRow.id,
+        )
+        .where(BoardPortalRow.thread_id == thread_id, BoardPortalRow.organization_id == org, BoardThreadRow.organization_id == org, BoardThreadRow.client_id.in_(ids))
+    )
+    if external:
+        stmt = stmt.where(_client_visible())
     async with _sf()() as session:
-        row = (
-            await session.execute(
-                select(BoardThreadRow, BoardPortalRow)
-                .join(
-                    BoardPortalRow,
-                    BoardPortalRow.thread_id == BoardThreadRow.id,
-                )
-                .where(BoardPortalRow.thread_id == thread_id, BoardPortalRow.organization_id == org, BoardThreadRow.organization_id == org, BoardThreadRow.client_id.in_(ids))
-            )
-        ).first()
+        row = (await session.execute(stmt)).first()
     if row is None:
         raise _missing()
     return row[0], row[1], admin, external
@@ -383,6 +392,8 @@ async def list_threads(
     actor, org, admin, external = await _identity(request)
     ids = await _client_ids(actor, org, admin, external)
     stmt = select(BoardThreadRow, BoardPortalRow).join(BoardPortalRow, BoardPortalRow.thread_id == BoardThreadRow.id).where(BoardThreadRow.organization_id == org, BoardPortalRow.organization_id == org, BoardThreadRow.client_id.in_(ids))
+    if external:
+        stmt = stmt.where(_client_visible())
     if q.strip():
         # Literal substring, not caller-controlled SQL wildcard syntax.
         stmt = stmt.where(BoardThreadRow.subject.contains(q.strip(), autoescape=True))

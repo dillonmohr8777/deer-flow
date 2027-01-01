@@ -20,8 +20,15 @@ from deerflow.tools.builtins import (
     ask_clarification_tool,
     batch_status,
     batch_task,
+    buffer_list_channels,
     cancel_background_task,
     cancel_batch,
+    fireflies_list_meetings,
+    gbp_get_performance,
+    gbp_list_locations,
+    gbp_list_posts,
+    gbp_list_reviews,
+    generate_image,
     list_background_tasks,
     list_uploaded_files,
     present_file_tool,
@@ -42,6 +49,13 @@ BUILTIN_TOOLS = [
     review_skill_package,
     propose_action,
     verify_claims_tool,
+    buffer_list_channels,
+    fireflies_list_meetings,
+    gbp_list_locations,
+    gbp_list_posts,
+    gbp_list_reviews,
+    gbp_get_performance,
+    generate_image,
 ]
 
 SUBAGENT_TOOLS = [
@@ -340,7 +354,7 @@ def get_available_tools(
     ordinary_tools = loaded_tools + builtin_tools + mcp_tools + acp_tools
     # Keep plugin-vs-plugin validation strict. Host/plugin collisions use the
     # ordinary-first deduplication below, without dropping unrelated tools.
-    plugin_tools = build_plugin_tools(extensions if extensions is not None else get_agent_build_extensions(), groups=groups)
+    plugin_tools = build_plugin_tools(extensions if extensions is not None else get_agent_build_extensions(), groups=groups, run_context=run_context)
     all_tools = [_ensure_sync_invocable_tool(t) for t in ordinary_tools + plugin_tools]
     seen_names: set[str] = set()
     unique_tools: list[BaseTool] = []

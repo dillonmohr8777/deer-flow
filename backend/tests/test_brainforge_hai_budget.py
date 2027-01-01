@@ -35,6 +35,7 @@ def sha(raw):
 def write_json(path, data):
     raw = (json.dumps(data, allow_nan=False) + "\n").encode()
     path.write_bytes(raw)
+    path.chmod(0o600)  # the bridge rejects group/world-writable evidence; don't depend on the runner's umask
     return {"path": str(path), "sha256": sha(raw)}
 
 
@@ -44,6 +45,7 @@ def synthetic_config(tmp_path, *, purpose="real_work_comparison", initial=5):
     ledger = tmp_path / ("hai-real-work-reservations.jsonl" if cap == 300 else "hai-test-reservations.jsonl")
     prefix = (json.dumps({"check": "original-uncertain-hold", "reserved_jpy": initial, "cap_jpy": cap}) + "\n").encode()
     ledger.write_bytes(prefix)
+    ledger.chmod(0o600)
     info = ledger.stat()
     cfg = {"enabled": True, "purpose": purpose, "ledger": {"path": str(ledger), "prefix_bytes": len(prefix), "prefix_sha256": sha(prefix), "device": info.st_dev, "inode": info.st_ino}}
     cfg["approved_budget"] = write_json(

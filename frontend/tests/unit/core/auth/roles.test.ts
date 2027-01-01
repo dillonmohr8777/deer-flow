@@ -43,8 +43,11 @@ describe("system roles", () => {
 });
 
 describe("client pages", () => {
-  it("opens chats, a chat with MomoBot Max, the lineup and About", () => {
+  it("opens Control Panel, Start Here, inbox, chats, a chat with MomoBot Max, the lineup and About", () => {
     for (const path of [
+      "/workspace/control-panel",
+      "/workspace/start-here",
+      "/workspace/inbox",
       "/workspace/chats",
       "/workspace/chats/",
       "/workspace/chats/abc-123",
@@ -52,6 +55,8 @@ describe("client pages", () => {
       `/workspace/agents/${CLIENT_AGENT_NAME}/chats/abc-123`,
       "/workspace/lineup",
       "/workspace/about",
+      "/workspace/my-report",
+      "/workspace/tools",
     ]) {
       expect(isClientPath(path), path).toBe(true);
     }
@@ -68,6 +73,8 @@ describe("client pages", () => {
       "/workspace/desk/agent-room",
       "/workspace/team",
       "/workspace/academy",
+      "/workspace/accounts",
+      "/workspace/my-report/other",
       "/workspace/openai",
       "/workspace/workflows",
       "/workspace/browser-research",

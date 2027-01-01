@@ -21,5 +21,5 @@ The collage background behind sign in and the landing hero. Codex rendered it on
 - **Source:** `Documents/Codex/2026-09-23/we-ll-see-how-good-you/work/momo-collage/momo-collage-final.mp4`, SHA256 `8F257BD5...DEB36`.
 - **Recipe:** `render_momo_collage.py` in the same folder.
 - **Trim for the web:** only the collage part (0 to 7s), with a 0.6s crossfade at the seam, so the background never shows a second Momo. Encoded at 960x540 (about 2 MB) with a still poster.
-- **Where it plays:** through `ScrapbookBackdrop`, only after the page settles, and never under reduced motion.
+- **Where it renders:** `ScrapbookBackdrop` renders the still poster (`momo-collage.webp`) so the login and landing backgrounds stay calm and stationary (the video clips are retained on disk unused).
 - **Flashes:** its biggest luminance jumps come about once a second, under the three-per-second limit.

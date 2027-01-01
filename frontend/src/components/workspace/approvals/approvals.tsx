@@ -22,6 +22,7 @@ import {
 import {
   useApproveApproval,
   useApprovals,
+  useCheckBufferPost,
   useEditApproval,
   useRejectApproval,
   type Approval,
@@ -33,12 +34,14 @@ import boardStyles from "../board/board.module.css";
 
 import {
   STATUS_FILTERS,
-  STATUS_LABEL,
   TYPE_LABEL,
+  approvalStatusLabel,
+  canCheckBuffer,
   fieldsFor,
-  isReadyToSend,
-  statusTone,
+  hasUnmappedPublishablePayloadKeys,
+  approvalTone,
   targetLabel,
+  type PayloadField,
 } from "./approvals-data";
 
 import styles from "./approvals.module.css";
@@ -194,13 +197,8 @@ export function ApprovalsBody() {
                       <span>{TYPE_LABEL[row.action_type]}</span>
                       <span>{row.agent_name ?? "Agent"}</span>
                     </span>
-                    <StatusTag tone={statusTone(row.status)}>
-                      {isReadyToSend(row)
-                        ? "Ready to send"
-                        : row.action_type === "portal_publish" &&
-                            row.status === "executed"
-                          ? "Published in portal"
-                          : STATUS_LABEL[row.status]}
+                    <StatusTag tone={approvalTone(row)}>
+                      {approvalStatusLabel(row)}
                     </StatusTag>
                   </button>
                 </li>
@@ -242,28 +240,86 @@ function asText(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function formValues(
+  fields: PayloadField[] | null,
+  payload: Record<string, unknown>,
+): Record<string, string> {
+  return Object.fromEntries(
+    (fields ?? []).map((f) => {
+      const key = [f.key, ...(f.aliases ?? [])].find((k) => k in payload);
+      return [f.key, key ? asText(payload[key]) : ""];
+    }),
+  );
+}
+
 function ApprovalDetail({ approval }: { approval: Approval }) {
   const fields = fieldsFor(approval.action_type);
+  const isPublishingAction =
+    approval.action_type === "buffer_post" ||
+    approval.action_type === "gbp_post" ||
+    approval.action_type === "gbp_review_reply";
+  const requiresFullJson = hasUnmappedPublishablePayloadKeys(
+    approval.action_type,
+    approval.payload,
+    fields,
+  );
   const editMutation = useEditApproval();
   const approveMutation = useApproveApproval();
   const rejectMutation = useRejectApproval();
+  const checkMutation = useCheckBufferPost();
 
+  // The version the form below was filled from. Approve sends this one, so it may only change with the form.
+  const [shown, setShown] = useState(approval);
+  const [changed, setChanged] = useState(false);
+  const [rawJsonMode, setRawJsonMode] = useState(requiresFullJson);
+  const [formBasePayload, setFormBasePayload] = useState<
+    Record<string, unknown>
+  >(() => approval.payload);
   const [target, setTarget] = useState(approval.target);
-  const [values, setValues] = useState<Record<string, string>>(() =>
-    Object.fromEntries(
-      (fields ?? []).map((f) => [f.key, asText(approval.payload[f.key])]),
-    ),
+  const [values, setValues] = useState(() =>
+    formValues(fields, approval.payload),
   );
   const [json, setJson] = useState(() =>
     JSON.stringify(approval.payload, null, 2),
   );
 
   const pending = approval.status === "pending";
+  const useStructuredForm = Boolean(fields) && !rawJsonMode;
   let parsed: Record<string, unknown> | null = null;
   let parseError: string | null = null;
-  if (fields) {
-    // Keep keys the form doesn't show (e.g. thread_ts) so an edit never drops them.
-    parsed = { ...approval.payload, ...values };
+  if (useStructuredForm && fields) {
+    // Keep keys the form doesn't show (e.g. thread_ts, loop) so an edit never drops them,
+    // preserve edits made in JSON mode via formBasePayload,
+    // resolve accepted alias keys cleanly when saving so validators never see conflicting aliases,
+    // and avoid injecting empty optional keys that weren't present on the base payload.
+    const nextPayload: Record<string, unknown> = { ...formBasePayload };
+    for (const field of fields) {
+      const val = values[field.key] ?? "";
+      const allKeys = [field.key, ...(field.aliases ?? [])];
+      const presentKey = allKeys.find((k) => k in formBasePayload);
+      if (presentKey) {
+        if (
+          val === "" &&
+          (approval.action_type === "buffer_post" ||
+            approval.action_type === "gbp_post")
+        ) {
+          for (const k of allKeys) {
+            delete nextPayload[k];
+          }
+        } else if (val !== asText(formBasePayload[presentKey])) {
+          for (const alias of field.aliases ?? []) {
+            delete nextPayload[alias];
+          }
+          nextPayload[field.key] = val;
+        }
+      } else if (val.trim() !== "") {
+        for (const alias of field.aliases ?? []) {
+          delete nextPayload[alias];
+        }
+        nextPayload[field.key] = val;
+      }
+    }
+    parsed = nextPayload;
   } else {
     try {
       const value: unknown = JSON.parse(json);
@@ -276,15 +332,39 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
       parseError = "Payload is not valid JSON.";
     }
   }
-  const dirty =
-    target !== approval.target ||
-    JSON.stringify(parsed) !== JSON.stringify(approval.payload);
+  const differsFrom = (row: Approval) =>
+    target !== row.target ||
+    JSON.stringify(parsed) !== JSON.stringify(row.payload);
+  const dirty = differsFrom(approval);
+  if (approval.version !== shown.version) {
+    if (!dirty && approval.title === shown.title) {
+      setShown(approval); // our own save: the form already shows exactly this
+    } else if (!differsFrom(shown)) {
+      // Someone else changed it. Show theirs, and keep Approve off until the reviewer says they read it.
+      setShown(approval);
+      setChanged(true);
+      setTarget(approval.target);
+      setFormBasePayload(approval.payload);
+      setValues(formValues(fields, approval.payload));
+      setJson(JSON.stringify(approval.payload, null, 2));
+      setRawJsonMode(requiresFullJson);
+    }
+  }
+  const unread = pending && changed;
+  const noticeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // Approve sits under the text, so on a long post the notice could be off screen.
+    if (unread) noticeRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [unread]);
   const busy =
     editMutation.isPending ||
     approveMutation.isPending ||
     rejectMutation.isPending;
   const error =
-    editMutation.error ?? approveMutation.error ?? rejectMutation.error;
+    editMutation.error ??
+    approveMutation.error ??
+    rejectMutation.error ??
+    checkMutation.error;
   // Older servers omit capabilities; keep their previous all-allowed behavior.
   const can = approval.capabilities ?? {
     approve: true,
@@ -316,15 +396,29 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
             </Link>
           ) : null}
         </div>
-        <StatusTag tone={statusTone(approval.status)}>
-          {isReadyToSend(approval)
-            ? "Ready to send"
-            : approval.action_type === "portal_publish" &&
-                approval.status === "executed"
-              ? "Published in portal"
-              : STATUS_LABEL[approval.status]}
+        <StatusTag tone={approvalTone(approval)}>
+          {approvalStatusLabel(approval)}
         </StatusTag>
       </header>
+
+      {unread ? (
+        <div role="alert" className={styles.changed} ref={noticeRef}>
+          <p>
+            <strong>This was changed after you opened it.</strong> Nothing has
+            been sent. The new version is below. Read it before you approve.
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setChanged(false);
+              approveMutation.reset();
+            }}
+          >
+            I have read the new version
+          </Button>
+        </div>
+      ) : null}
 
       <div className={styles.field}>
         <label htmlFor="approval-target" className={pageStyles.eyebrow}>
@@ -338,7 +432,54 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         />
       </div>
 
-      {fields ? (
+      {isPublishingAction && fields ? (
+        <div className={styles.field}>
+          {requiresFullJson && rawJsonMode ? (
+            <p className={boardStyles.muted}>
+              Showing the full outbound JSON payload so every field (such as
+              media assets, metadata, or dry-run flags) can be reviewed and
+              edited before approving.
+            </p>
+          ) : null}
+          <div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (useStructuredForm) {
+                  setJson(JSON.stringify(parsed ?? approval.payload, null, 2));
+                  setRawJsonMode(true);
+                } else if (
+                  parsed &&
+                  !hasUnmappedPublishablePayloadKeys(
+                    approval.action_type,
+                    parsed,
+                    fields,
+                  )
+                ) {
+                  setFormBasePayload(parsed);
+                  setValues(formValues(fields, parsed));
+                  setRawJsonMode(false);
+                }
+              }}
+              disabled={
+                !useStructuredForm &&
+                (!parsed ||
+                  hasUnmappedPublishablePayloadKeys(
+                    approval.action_type,
+                    parsed,
+                    fields,
+                  ))
+              }
+            >
+              {useStructuredForm ? "Edit full JSON" : "Switch to form fields"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {useStructuredForm && fields ? (
         fields.map((field) => (
           <div className={styles.field} key={field.key}>
             <label
@@ -432,7 +573,9 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
       {approval.error ? (
         <p className={boardStyles.errorText}>{approval.error}</p>
       ) : null}
-      {error ? <p className={boardStyles.errorText}>{error.message}</p> : null}
+      {error && !unread ? (
+        <p className={boardStyles.errorText}>{error.message}</p>
+      ) : null}
 
       {pending ? (
         <div className={styles.actions} aria-label="Review actions">
@@ -450,9 +593,14 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
             {editMutation.isPending ? "Saving..." : "Save edits"}
           </Button>
           <Button
-            disabled={!can.approve || dirty || busy}
+            disabled={!can.approve || dirty || unread || busy}
             title={dirty ? "Save your edits first" : undefined}
-            onClick={() => approveMutation.mutate({ id: approval.id })}
+            onClick={() =>
+              approveMutation.mutate({
+                id: approval.id,
+                version: shown.version,
+              })
+            }
           >
             {approveMutation.isPending ? "Approving..." : "Approve and send"}
           </Button>
@@ -467,6 +615,10 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
             <p className={boardStyles.muted} role="note">
               {can.reason}
             </p>
+          ) : unread ? (
+            <p className={boardStyles.muted}>
+              This was changed. Read the new version above first.
+            </p>
           ) : dirty ? (
             <p className={boardStyles.muted}>
               Save your edits before approving.
@@ -475,12 +627,24 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         </div>
       ) : approval.decided_at ? (
         <p className={boardStyles.muted}>
-          {approval.action_type === "portal_publish" &&
-          approval.status === "executed"
-            ? "Published in portal"
-            : STATUS_LABEL[approval.status]}{" "}
+          {approval.action_type === "buffer_post" &&
+          approval.status !== "rejected"
+            ? "Approved" // this is the time of the decision, not of anything Buffer did
+            : approvalStatusLabel(approval)}{" "}
           {new Date(approval.decided_at).toLocaleString()}
         </p>
+      ) : null}
+
+      {canCheckBuffer(approval) ? (
+        <div className={styles.actions}>
+          <Button
+            variant="outline"
+            disabled={checkMutation.isPending}
+            onClick={() => checkMutation.mutate({ id: approval.id })}
+          >
+            {checkMutation.isPending ? "Checking..." : "Check Buffer"}
+          </Button>
+        </div>
       ) : null}
     </div>
   );

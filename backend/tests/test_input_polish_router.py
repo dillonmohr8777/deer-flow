@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.gateway.routers import input_polish
+from deerflow.config.authorization_config import AuthorizationConfig
 from deerflow.utils import oneshot_llm
 
 
@@ -16,6 +17,7 @@ def _config(
     model_name: str | None = None,
 ):
     return SimpleNamespace(
+        authorization=AuthorizationConfig(),
         input_polish=SimpleNamespace(
             enabled=enabled,
             max_chars=max_chars,

@@ -1,9 +1,12 @@
 "use client";
 
 import {
+  BarChart3,
   BotIcon,
+  Briefcase,
   GraduationCap,
   Info,
+  LayoutDashboard,
   UsersRound,
   Hash,
   CalendarClock,
@@ -15,6 +18,7 @@ import {
   Newspaper,
   Sparkles,
   TrendingUp,
+  Wrench,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -59,10 +63,37 @@ function ClientNavList({ showBrandKit }: { showBrandKit: boolean }) {
       <WorkspaceSelector />
       <SidebarMenu>
         <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={pathname === "/workspace/control-panel"}
+            asChild
+          >
+            <Link
+              className="text-muted-foreground"
+              href="/workspace/control-panel"
+            >
+              <LayoutDashboard />
+              <span>Control Panel</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
+        <SidebarMenuItem>
           <SidebarMenuButton isActive={pathname === "/workspace/inbox"} asChild>
             <Link className="text-muted-foreground" href="/workspace/inbox">
               <Inbox />
               <span>Client inbox</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={pathname === "/workspace/my-report"}
+            asChild
+          >
+            <Link className="text-muted-foreground" href="/workspace/my-report">
+              <BarChart3 />
+              <span>My report</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>
@@ -75,6 +106,37 @@ function ClientNavList({ showBrandKit }: { showBrandKit: boolean }) {
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>
+
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={
+              pathname === "/workspace/tools" ||
+              pathname.startsWith("/workspace/tools/")
+            }
+            asChild
+          >
+            <Link className="text-muted-foreground" href="/workspace/tools">
+              <Wrench />
+              <span>Tools</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={pathname === "/workspace/start-here"}
+            asChild
+          >
+            <Link
+              className="text-muted-foreground"
+              href="/workspace/start-here"
+            >
+              <GraduationCap />
+              <span>Start Here / Academy</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+
         <SidebarMenuItem>
           <SidebarMenuButton
             isActive={pathname.startsWith(MOMO_DAILY_PATH)}
@@ -151,6 +213,20 @@ export function WorkspaceNavChatList() {
     <>
       <SidebarGroup className="pt-1">
         <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={pathname === "/workspace/control-panel"}
+              asChild
+            >
+              <Link
+                className="text-muted-foreground"
+                href="/workspace/control-panel"
+              >
+                <LayoutDashboard />
+                <span>Control Panel</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
           {maxAvailable && (
             <SidebarMenuItem>
               <SidebarMenuButton
@@ -191,6 +267,45 @@ export function WorkspaceNavChatList() {
           </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
+              isActive={pathname.startsWith("/workspace/accounts")}
+              asChild
+            >
+              <Link
+                className="text-muted-foreground"
+                href="/workspace/accounts"
+              >
+                <Briefcase />
+                <span>Accounts</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={pathname.startsWith("/workspace/reports")}
+              asChild
+            >
+              <Link className="text-muted-foreground" href="/workspace/reports">
+                <BarChart3 />
+                <span>Reports &amp; Leads</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={
+                pathname === "/workspace/tools" ||
+                pathname.startsWith("/workspace/tools/")
+              }
+              asChild
+            >
+              <Link className="text-muted-foreground" href="/workspace/tools">
+                <Wrench />
+                <span>Tools</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
               isActive={pathname.startsWith("/workspace/scheduled-tasks")}
               asChild
             >
@@ -200,6 +315,20 @@ export function WorkspaceNavChatList() {
               >
                 <CalendarClock />
                 <span>{t.sidebar.scheduledTasks}</span>
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={pathname === "/workspace/start-here"}
+              asChild
+            >
+              <Link
+                className="text-muted-foreground"
+                href="/workspace/start-here"
+              >
+                <GraduationCap />
+                <span>Start Here / Academy</span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>

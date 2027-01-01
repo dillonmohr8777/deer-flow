@@ -2,6 +2,15 @@ export type ApprovalActionType =
   | "slack_message"
   | "email"
   | "ad_change"
+  | "meta_ad_change"
+  | "buffer_post"
+  | "gbp_post"
+  | "gbp_review_reply"
+  | "gbp_photo"
+  | "gbp_qa_answer"
+  | "gbp_hours_update"
+  | "site_preview_deploy"
+  | "wordpress_draft"
   | "deploy_report"
   | "portal_publish"
   | "other";
@@ -47,6 +56,8 @@ export type Approval = {
   decided_at: string | null;
   executed_at: string | null;
   execution_result: Record<string, unknown> | null;
+  /** What the server says a Buffer post's receipt proves (`buffer_delivery`). Null when nothing was tried yet. */
+  delivery?: string | null;
   fact_check?: FactCheck | null;
   /** What the signed-in viewer may do with this row; absent on older servers. */
   capabilities?: ApprovalCapabilities;
@@ -55,6 +66,8 @@ export type Approval = {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Names the exact title, target and payload in this answer. Approve sends it back. Absent on older servers. */
+  version?: string;
 };
 
 export type ApprovalCapabilities = {

@@ -39,6 +39,8 @@ export function isRoleUnresolved(
 
 /** Workspace pages a client may open. Everything else shows "not available". */
 const CLIENT_PATHS: readonly RegExp[] = [
+  /^\/workspace\/control-panel$/,
+  /^\/workspace\/start-here$/,
   /^\/workspace\/inbox$/,
   // The chat list and existing chats. `/workspace/chats/new` is not here: it
   // would start a chat with the default agent, so it redirects instead.
@@ -48,6 +50,10 @@ const CLIENT_PATHS: readonly RegExp[] = [
   /^\/workspace\/agents\/[^/]+\/chats\/[^/]+$/,
   /^\/workspace\/lineup$/,
   /^\/workspace\/about$/,
+  // The client's own read-only report summary (`/api/client-reports/{id}/summary`).
+  /^\/workspace\/my-report$/,
+  // MomoBot Tools Hub (LinkedIn Dev, GHL APIs, RFP Builder, Upwork MRR) - open to every signed-in role.
+  /^\/workspace\/tools$/,
 ];
 
 export function isClientPath(pathname: string) {
