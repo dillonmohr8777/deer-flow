@@ -467,7 +467,18 @@ async def test_email_site_wordpress_and_google_ads_adapters(monkeypatch):
     assert legacy_ads.detail["state"] == "ready_to_send"
 
 
+@pytest.fixture
+def _umask_022():
+    """The outputs walk rejects group-writable ancestors; don't depend on the runner's umask."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
 @async_test
+@pytest.mark.usefixtures("_umask_022")
 async def test_generate_image_tool_durable_quota_png_suffix_and_unique_files(monkeypatch, tmp_path):
     # Long filename truncates stem BEFORE appending .png so suffix is never lost.
     long_name = _sanitize_filename("a" * 130 + ".png")
