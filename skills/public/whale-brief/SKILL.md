@@ -1,6 +1,6 @@
 ---
 name: whale-brief
-description: Generate a 1-page verified agency whale-hunting battlecard covering multi-location PE portfolio roll-ups, DOJ ADA Title II WCAG 2.1 AA public-sector deadlines (April 26, 2027 >=50k pop; April 26, 2028 <50k/special districts under the April 2026 DOJ Interim Final Rule), Legistar/WIOA/DMO pre-RFP triggers, SEC Form D growth capital, GEO AI search invisibility, or White-Label AMA partner pitches.
+description: Generate a 1-page verified agency whale-hunting battlecard covering multi-location PE portfolio roll-ups, DOJ ADA Title II WCAG 2.1 AA public-sector deadlines (April 26, 2027 for 50k+ pop; April 26, 2028 for under 50k/special districts under the April 2026 DOJ Interim Final Rule), Legistar/WIOA/DMO pre-RFP triggers, SEC Form D growth capital, GEO AI search invisibility, or White-Label AMA partner pitches.
 ---
 
 # Whale Brief Skill

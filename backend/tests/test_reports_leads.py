@@ -881,7 +881,8 @@ def test_cross_connector_canonical_lead_deduplication_and_same_connector_preserv
 async def test_live_fetchers_quarantine_invalid_categories_and_bind_sync_api(org_world, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
 
-    now = datetime(2026, 11, 24, 15, 0, tzinfo=UTC)
+    # The sync and summary routes use the real clock for last_30d, so the leads must be recent.
+    now = datetime.now(UTC).replace(microsecond=0)
 
     # 1. Default registry ships real live Plane 0 fetchers for WhatConverts and Google Sheets.
     assert DEFAULT_CONNECTOR_REGISTRY.get("whatconverts").live_fetch_supported is True
