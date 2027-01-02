@@ -61,6 +61,7 @@ from app.gateway.routers import (
     runs,
     scheduled_tasks,
     skills,
+    social_posting,
     subagent_batches,
     subagents,
     suggestions,
@@ -1450,6 +1451,9 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
 
     # Approvals inbox (agent-proposed outbound actions) is mounted at /api/approvals
     app.include_router(approvals.router)
+    # Social posting inside MomoBot (approve to publish on the workspace page; 404 while off)
+    app.include_router(social_posting.router)
+    app.include_router(social_posting.public_router)
     # Workspace autonomy governance, kill switch, 1-prompt connect & manager escalation
     from app.gateway.approval_adapters import execute_approved
     from app.gateway.routers import autonomy

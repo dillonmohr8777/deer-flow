@@ -527,7 +527,7 @@ async def test_migration_0055_applies_with_one_head(tmp_path):
             sync.dispose()
 
     try:
-        assert ScriptDirectory.from_config(cfg).get_heads() == ["0055_client_engagements"]
+        assert ScriptDirectory.from_config(cfg).get_heads() == ["0056_social_posts"]
         await asyncio.to_thread(command.upgrade, cfg, "head")
         assert "client_engagements" in tables()
         sync = sa.create_engine(f"sqlite:///{tmp_path / 'm.db'}")

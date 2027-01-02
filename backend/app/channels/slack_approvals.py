@@ -6,7 +6,8 @@ runs the same adapter path as the web Approve button (email/ad_change/other only
 mark the row ``ready_to_send``; nothing is emailed), Skip rejects the row, Edit
 just links to the item in the UI. Only Slack users in ``user_ids`` may act.
 
-Types in ``WEB_ONLY_TYPES`` (external Buffer social posts) require the workspace
+Types in ``WEB_ONLY_TYPES`` (social posts, on Buffer or on the workspace's own
+MomoBot page, and the other publishing types) require the workspace
 context, owner-or-admin role check, and edit fact-recheck of the web inbox,
 which a Slack DM button press does not carry: their DM has no Approve or Skip
 buttons, and a press on an older message returns a link to MomoBot without
@@ -29,7 +30,7 @@ ACTION_PREFIX = "momo_approval_"
 VERBS = ("approve", "edit", "skip")
 SUMMARY_CHARS = 600
 DEFAULT_BASE_URL = "http://127.0.0.1:2026"
-WEB_ONLY_TYPES = frozenset({"buffer_post", "gbp_post", "gbp_review_reply", "site_preview_deploy", "wordpress_draft"})
+WEB_ONLY_TYPES = frozenset({"buffer_post", "gbp_post", "gbp_review_reply", "site_preview_deploy", "social_post", "wordpress_draft"})
 
 
 def is_web_only_action_type(action_type: str | None) -> bool:

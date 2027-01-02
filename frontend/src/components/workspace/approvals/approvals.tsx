@@ -40,6 +40,7 @@ import {
   fieldsFor,
   hasUnmappedPublishablePayloadKeys,
   approvalTone,
+  socialPostLink,
   targetLabel,
   type PayloadField,
 } from "./approvals-data";
@@ -254,6 +255,8 @@ function formValues(
 
 function ApprovalDetail({ approval }: { approval: Approval }) {
   const fields = fieldsFor(approval.action_type);
+  const social = approval.action_type === "social_post";
+  const socialLink = socialPostLink(approval);
   const isPublishingAction =
     approval.action_type === "buffer_post" ||
     approval.action_type === "gbp_post" ||
@@ -420,17 +423,41 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
         </div>
       ) : null}
 
-      <div className={styles.field}>
-        <label htmlFor="approval-target" className={pageStyles.eyebrow}>
-          {targetLabel(approval.action_type)}
-        </label>
-        <Input
-          id="approval-target"
-          value={target}
-          disabled={!pending || !can.edit}
-          onChange={(event) => setTarget(event.target.value)}
-        />
-      </div>
+      {social ? (
+        <div className={styles.field} data-testid="social-post-destination">
+          <p className={pageStyles.eyebrow}>
+            {targetLabel(approval.action_type)}
+          </p>
+          <p>
+            Your MomoBot page only. Nothing is posted to Google, Facebook,
+            Instagram or LinkedIn.
+          </p>
+          {socialLink ? (
+            <a
+              className="text-sm underline"
+              href={socialLink}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {approval.status === "executed"
+                ? "See it live on your MomoBot page"
+                : "Open your MomoBot page"}
+            </a>
+          ) : null}
+        </div>
+      ) : (
+        <div className={styles.field}>
+          <label htmlFor="approval-target" className={pageStyles.eyebrow}>
+            {targetLabel(approval.action_type)}
+          </label>
+          <Input
+            id="approval-target"
+            value={target}
+            disabled={!pending || !can.edit}
+            onChange={(event) => setTarget(event.target.value)}
+          />
+        </div>
+      )}
 
       {isPublishingAction && fields ? (
         <div className={styles.field}>
@@ -602,7 +629,11 @@ function ApprovalDetail({ approval }: { approval: Approval }) {
               })
             }
           >
-            {approveMutation.isPending ? "Approving..." : "Approve and send"}
+            {approveMutation.isPending
+              ? "Approving..."
+              : social
+                ? "Approve and publish"
+                : "Approve and send"}
           </Button>
           <Button
             variant="outline"

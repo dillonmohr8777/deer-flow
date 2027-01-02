@@ -28,6 +28,7 @@ export const TYPE_LABEL: Record<ApprovalActionType, string> = {
   wordpress_draft: "WordPress draft",
   deploy_report: "Report deploy",
   portal_publish: "Portal reply",
+  social_post: "Social post",
   other: "Other",
 };
 
@@ -57,6 +58,23 @@ export function statusTone(status: ApprovalStatus): StatusTone {
     case "rejected":
       return "idle";
   }
+}
+
+/** A link this page may render: same-origin path or http(s) URL only. */
+function safeHref(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  return /^https?:\/\//.test(value) ? value : null;
+}
+
+/**
+ * Where a social post appears: the workspace page link the server computes from
+ * its slug. Payload and execution fields are never trusted for this link.
+ */
+export function socialPostLink(approval: Approval): string | null {
+  if (approval.action_type !== "social_post") return null;
+  if (approval.taken_down_at) return null;
+  return safeHref(approval.destination_url);
 }
 
 /** An approved row an adapter stubbed: reviewed, but nothing was sent. */
@@ -152,6 +170,12 @@ export function approvalStatusLabel(approval: Approval): string {
     }
   }
   if (
+    approval.action_type === "social_post" &&
+    approval.status === "executed"
+  ) {
+    return approval.taken_down_at ? "Taken down" : "Published";
+  }
+  if (
     approval.action_type === "portal_publish" &&
     approval.status === "executed"
   ) {
@@ -192,6 +216,11 @@ export function fieldsFor(type: ApprovalActionType): PayloadField[] | null {
       return [
         { key: "subject", label: "Subject", multiline: false },
         { key: "body", label: "Body", multiline: true },
+      ];
+    case "social_post":
+      return [
+        { key: "text", label: "Post", multiline: true },
+        { key: "link", label: "Link (optional)", multiline: false },
       ];
     case "buffer_post":
       return [
@@ -380,6 +409,8 @@ export function targetLabel(type: ApprovalActionType): string {
       return "Slack channel id";
     case "email":
       return "To";
+    case "social_post":
+      return "Appears on";
     case "buffer_post":
       return "Buffer channel id";
     case "gbp_post":

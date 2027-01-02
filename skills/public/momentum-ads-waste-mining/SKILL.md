@@ -1,6 +1,6 @@
 ---
 name: momentum-ads-waste-mining
-description: Run MomoBot Max weekly Google Ads and Meta Ads optimization: search-term mining, negative keywords, ad copy tests, audience/retargeting drafts, and budget moves within hard workspace spend caps.
+description: "Run MomoBot Max weekly Google Ads and Meta Ads optimization: search-term mining, negative keywords, ad copy tests, audience/retargeting drafts, and budget moves within hard workspace spend caps."
 ---
 
 # Momentum Ads Waste Mining & Budget-Capped Optimization

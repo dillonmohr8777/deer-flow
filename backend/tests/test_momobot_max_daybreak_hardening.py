@@ -195,6 +195,17 @@ def test_loop_isolated_async_httpx_client_works_with_non_weakref_loop(monkeypatc
     assert id(fake_loop) not in factory_module._LOOP_ASYNC_CLIENTS
 
 
+@pytest.fixture
+def _umask_022():
+    """The image tool rejects group-writable ancestors; don't depend on the runner's umask."""
+    old = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.usefixtures("_umask_022")
 def test_image_gen_default_model_quota_fail_closed_and_symlink_defense(tmp_path, monkeypatch):
     """Verify gpt-image-2.6-sunburst default, Daybreak DB-002/DB-003 symlink/thread defense, and DB-004 fail-closed quota."""
     assert DEFAULT_IMAGE_MODEL == "gpt-image-2.6-sunburst"
